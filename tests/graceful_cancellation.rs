@@ -626,3 +626,21 @@ fn signals_can_be_stopped_and_forced_by_thread_local_destructors() {
     .join()
     .unwrap();
 }
+
+#[test]
+fn enforce_deadline_releases_its_waker_when_dropped_or_already_cancelled() {
+    let clock = ManualClock::new(Instant::now());
+    let signal = Cancellation::new();
+    let (count, waker) = counter();
+    for _ in 0..16 {
+        let mut enforce = pin!(signal.enforce_deadline(&clock));
+        assert!(poll(enforce.as_mut(), &waker).is_pending());
+        assert!(poll(enforce.as_mut(), &waker).is_pending());
+    }
+    // Only this test's own handle remains: every dropped call released its clone.
+    assert_eq!(Arc::strong_count(&count), 2);
+
+    signal.cancel();
+    assert!(poll(pin!(signal.enforce_deadline(&clock)), &waker).is_ready());
+    assert_eq!(Arc::strong_count(&count), 2);
+}

@@ -80,14 +80,48 @@ struct Stop {
     // node stops, its deadline moves earlier, or it is forced. They are not
     // listeners on an event, which would let `event-listener` pass a dropped
     // listener's notification on to them while holding its lock.
-    enforcers: Mutex<Vec<Waker>>,
+    // Each call keeps a slot, which it removes when its future is dropped; a woken
+    // slot is empty until the call registers again.
+    enforcers: Mutex<Slots<Option<Waker>>>,
 }
 
 impl Stop {
-    fn enforcers(&self) -> MutexGuard<'_, Vec<Waker>> {
+    fn enforcers(&self) -> MutexGuard<'_, Slots<Option<Waker>>> {
         self.enforcers
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+// An `enforce_deadline` call's registration, removed when the call's future is dropped.
+struct Enforcer<'a> {
+    stop: &'a Stop,
+    slot: usize,
+}
+
+impl<'a> Enforcer<'a> {
+    fn new(stop: &'a Stop) -> Self {
+        let slot = stop.enforcers().insert(|_| None);
+        Self { stop, slot }
+    }
+
+    fn register(&self, waker: &Waker) {
+        let mut enforcers = self.stop.enforcers();
+        let entry = enforcers.slots[self.slot]
+            .as_mut()
+            .expect("a registered enforcer keeps its slot");
+        if !entry
+            .as_ref()
+            .is_some_and(|current| current.will_wake(waker))
+        {
+            *entry = Some(waker.clone());
+        }
+    }
+}
+
+impl Drop for Enforcer<'_> {
+    fn drop(&mut self) {
+        self.stop.enforcers().remove(self.slot);
     }
 }
 
@@ -220,7 +254,13 @@ impl Node {
     // Wake the `enforce_deadline` calls waiting on this node, if any.
     fn wake_enforcers(&self) {
         if let Some(stop) = self.stop.get() {
-            let wakers = std::mem::take(&mut *stop.enforcers());
+            let wakers: Vec<Waker> = stop
+                .enforcers()
+                .slots
+                .iter_mut()
+                .flatten()
+                .filter_map(Option::take)
+                .collect();
             wakers.into_iter().for_each(Waker::wake);
         }
     }
@@ -259,7 +299,7 @@ enum Notification {
     // Every wait for the node's cancellation, its watches and its stop waits.
     All,
     // Only `enforce_deadline` calls, for a deadline moving earlier.
-    Event,
+    Deadline,
     // Only stop waits, for a stop reaching a deferred node.
     Stop,
 }
@@ -280,7 +320,8 @@ thread_local! {
 // waker that panics during delivery loses the notifications queued behind it, as
 // `event-listener` loses those of the event it was woken by. Once this thread's
 // queue has been destroyed, as when a thread-local destructor cancels a signal at
-// thread exit, notifications are delivered directly.
+// thread exit, notifications are delivered directly, without that protection, as
+// they were before signals had a second transition.
 fn deliver(notifications: Notifications) {
     let mut notifications = Some(notifications);
     let queued = PENDING.try_with(|pending| {
@@ -325,7 +366,7 @@ fn notify_each(notifications: Notifications) {
     for (node, notification) in notifications {
         match notification {
             Notification::All => node.notify(),
-            Notification::Event => node.wake_enforcers(),
+            Notification::Deadline => node.wake_enforcers(),
             Notification::Stop => node.notify_stop(),
         }
     }
@@ -552,7 +593,7 @@ impl Cancellation {
     ///
     /// A stopping signal reports itself cancelled to [`is_cancelled`](Self::is_cancelled), [`check`](Self::check), [`cancelled`](Self::cancelled) and its watches, so ordinary work stops as it does on `cancel`. Its children follow the stop with the same deadline, except [deferred children](Self::deferred_child), which continue until the stop is forced. On a stopping signal, a call can only bring the deadline earlier; a later deadline, or `None`, changes nothing. On a cancelled signal it does nothing.
     ///
-    /// The signal never forces itself: each owner forces the signals it owns at their deadline, with [`enforce_deadline`](Self::enforce_deadline) or by calling `cancel`. Returns true when the call starts the stop or moves its deadline earlier. Waiters are woken after the family lock is released; a call made by a waker while it is being woken returns before its own waiters are woken, which happens once the wake that called it returns.
+    /// The signal never forces itself: each owner forces the signals it owns at their deadline, with [`enforce_deadline`](Self::enforce_deadline) or by calling `cancel`. Returns true when the call starts the stop or moves its deadline earlier. Waiters are woken after the family lock is released; a call made by a waker that a signal's notification is waking returns before its own waiters are woken, which happens once that wake returns.
     pub fn cancel_by(&self, deadline: Option<Instant>) -> bool {
         let Some(root) = &self.node else {
             return false;
@@ -600,7 +641,7 @@ impl Cancellation {
                 // Only `enforce_deadline` follows a stopping node's deadline.
                 let kind = match change {
                     Stopped::Started => Notification::All,
-                    _ => Notification::Event,
+                    _ => Notification::Deadline,
                 };
                 (node, kind)
             })
@@ -615,7 +656,7 @@ impl Cancellation {
         self.node.as_ref().and_then(|node| node.deadline())
     }
 
-    /// Force this signal and all its descendants to cancel, including [deferred children](Self::deferred_child). Returns true when it moves the signal from active or stopping to cancelled, so a stopping signal can still be forced, and false if it is already cancelled. Waiters are woken after the entire family lock is released; a call made by a waker while it is being woken returns before its own waiters are woken, which happens once the wake that called it returns. Concurrent observers may see propagation in progress, but all descendants are cancelled when this call returns. This does not wait for their work.
+    /// Force this signal and all its descendants to cancel, including [deferred children](Self::deferred_child). Returns true when it moves the signal from active or stopping to cancelled, so a stopping signal can still be forced, and false if it is already cancelled. Waiters are woken after the entire family lock is released; a call made by a waker that a signal's notification is waking returns before its own waiters are woken, which happens once that wake returns. Concurrent observers may see propagation in progress, but all descendants are cancelled when this call returns. This does not wait for their work.
     pub fn cancel(&self) -> bool {
         let Some(root) = &self.node else {
             return false;
@@ -727,18 +768,16 @@ impl Cancellation {
         let Some(node) = &self.node else {
             return pending().await;
         };
+        if node.state.load(Ordering::Acquire) == CANCELLED {
+            return;
+        }
         let stop = node.stop_state_for_waiting();
+        let enforcer = Enforcer::new(stop);
         let never = Self::never();
         let mut sleep = pin!(None);
         let mut sleeping_until = None;
         let reached = poll_fn(|context| {
-            let waker = context.waker();
-            {
-                let mut enforcers = stop.enforcers();
-                if !enforcers.iter().any(|enforcer| enforcer.will_wake(waker)) {
-                    enforcers.push(waker.clone());
-                }
-            }
+            enforcer.register(context.waker());
             // Read after registering, so that a stop or a deadline change is not missed.
             let state = node.state.load(Ordering::Acquire);
             if state == CANCELLED {
