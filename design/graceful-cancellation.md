@@ -1,6 +1,6 @@
 # Graceful cancellation
 
-Proposed 2026-12-04. The model was agreed in discussion with the user; this note records it for review before implementation. The [open questions](#open-questions) are not yet decided.
+Accepted 2026-12-05, for implementation in `base-scheduler` 0.6.5. The model was agreed in discussion with the user, who accepted this note and then [decided its four questions](#decisions) one at a time.
 
 ## Requirement
 
@@ -26,7 +26,7 @@ server.enforce_deadline(&clock).await; // forces the stop at its deadline
 ```
 
 - `Cancellation::cancel_by(&self, deadline: Option<Instant>) -> bool` requests a graceful stop of this signal and its descendants, to be forced no later than `deadline`, or only when the owner calls `cancel()` if it is `None`. It returns true when it changes the signal's state or moves its deadline earlier.
-- `Cancellation::deadline(&self) -> Option<Instant>` is the deadline of the stop this signal has been asked for, if any.
+- `Cancellation::deadline(&self) -> Option<Instant>` is the deadline of the stop this signal has been asked for, if any. On a deferred child that has not been asked to stop, it is the deadline of its nearest stopping ancestor, reported but not followed.
 - `Cancellation::deferred_child(&self) -> Cancellation` creates a child that ignores its ancestors' stop requests and is cancelled only when one of them is forced. A stop or cancellation requested on the deferred child itself applies as usual.
 - `Cancellation::cancel(&self) -> bool` forces the signal and its descendants, as today. It can now also escalate a stopping signal once, and returns true then too.
 - `Cancellation::enforce_deadline(&self, clock: &impl Clock)` waits until the signal is forced, forcing it itself when its deadline passes. Its waits are not cancelled by the signal, which is already cancelled as far as ordinary work is concerned.
@@ -90,12 +90,14 @@ Async's tasks can defer cancellation around a block, so that a stop requested du
 
 The hot paths do not change. `is_cancelled` loads one byte and compares it with active, as it now loads one flag. Watched and plain waits wait for the same transition as today, because a stop wakes them. `child()` registers the same weak reference, and a node grows by its deferred flag and its deadline. Stopping walks the descendants without detaching them, so that forcing can reach the deferred ones, and forcing then detaches them as `cancel()` does today. The echo and hello benchmarks will confirm that waits and checks are unchanged.
 
-## Open questions
+## Decisions
 
-1. **A deferred child's deadline.** Should `deadline()` on a deferred child report the deadline of its nearest stopping ancestor, so that its operations can bound a closing handshake such as WebSocket's? Recommendation: yes, reported but not followed. Being forced at that time is already guaranteed by its ancestor's owner.
-2. **The helper's name and shape.** Recommendation: `enforce_deadline(&self, clock: &impl Clock)` as described, returning when the signal is cancelled. An alternative is a free function in the scheduler crate taking the signal.
-3. **Exposing the state.** Should there be an `is_stopping()` or a state accessor, so that work can tell a stop from a forced cancellation? Recommendation: not until a user needs it; a deferred child already distinguishes them where it matters.
-4. **Release.** The change is additive, so it could be 0.6.5. Recommendation: release it as 0.6.5, separately from 0.7's removal of the `Placement` alias, so that base-http can adopt it without other changes.
+The user decided each question as recommended on 2026-12-05.
+
+1. **A deferred child reports its ancestor's deadline without following it.** `deadline()` on a deferred child that has not been asked to stop returns the deadline of its nearest stopping ancestor, so that draining work, such as a WebSocket close handshake or an HTTP/1 request body, can plan with the time left. The child is still cancelled only when the stop is forced, by its ancestor's owner. Reporting only its own deadline would make such work take the stop signal or the deadline separately, the pairing a deferred child avoids. Following the deadline would need a clock in the signal, contrary to rule 6. The walk up to the nearest stopping ancestor happens only in `deadline()`, which draining code calls, not in checks or waits.
+2. **The helper is a method, `enforce_deadline(&self, clock: &impl Clock)`,** as described in [Enforcing the deadline](#enforcing-the-deadline), returning once the signal is cancelled. It sits beside `cancel_by`, `deadline` and `cancel`, where it is found. A free function would behave the same but be less discoverable. Without a helper, every owner would have to handle a deadline moving earlier itself. An owner with its own event loop can still read `deadline()` and call `cancel()` directly.
+3. **No accessor for the stopping state, for now.** Work that should stop takes an ordinary signal, and work that should finish takes a deferred child, so no code needs to ask whether a stop was graceful. A third answer from checks would invite operations to treat stops differently case by case, which rule 1 avoids. An `is_stopping()` or `state()` can be added later without breaking anything, if a use appears.
+4. **Released alone as 0.6.5.** The change only adds: existing methods keep their signatures, `cancel()` behaves as today on a signal never given `cancel_by`, and `Cancellation` stays two pointers. Crates that depend on 0.6 adopt it through a lockfile update, so base-http's graceful shutdown can build on it at once. The removal of the `Placement` alias stays in 0.7, a separate release, rather than holding this change for a coordinated breaking release.
 
 ## Scope
 
