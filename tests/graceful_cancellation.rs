@@ -562,3 +562,67 @@ fn enforce_deadline_on_a_deferred_child_ignores_an_ancestors_deadline_until_forc
     root.cancel();
     assert!(poll(enforce.as_mut(), &waker).is_ready());
 }
+
+// A waker that forces a signal when woken.
+struct ForceOnWake(Mutex<Option<Cancellation>>);
+
+impl Wake for ForceOnWake {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        if let Some(signal) = self.0.lock().unwrap().take() {
+            signal.cancel();
+        }
+    }
+}
+
+#[test]
+fn an_enforcer_woken_when_a_stale_wait_is_dropped_can_force_its_signal() {
+    let signal = Cancellation::new();
+    // Cancelled only when the stop is forced.
+    let forced = signal.deferred_child();
+    let clock = ManualClock::new(Instant::now());
+    let (_, waker) = counter();
+    // A wait notified by the stop and then dropped without being polled again.
+    let mut stale = Box::pin(signal.cancelled());
+    assert!(poll(stale.as_mut(), &waker).is_pending());
+    signal.cancel_by(Some(Instant::now() + Duration::from_secs(3600)));
+    let forcing = Waker::from(Arc::new(ForceOnWake(Mutex::new(Some(signal.clone())))));
+    let mut enforce = pin!(signal.enforce_deadline(&clock));
+    assert!(poll(enforce.as_mut(), &forcing).is_pending());
+    drop(stale);
+    assert!(!forced.is_cancelled());
+    // A later deadline change wakes the enforcer, whose waker forces the signal.
+    signal.cancel_by(Some(Instant::now()));
+    assert!(forced.is_cancelled());
+    assert!(poll(enforce.as_mut(), &waker).is_ready());
+}
+
+struct CancelOnDrop(Cancellation);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        let child = self.0.child();
+        self.0.cancel_by(None);
+        assert!(self.0.cancel());
+        assert!(child.is_cancelled());
+    }
+}
+
+thread_local! {
+    static CANCEL_AT_EXIT: std::cell::RefCell<Option<CancelOnDrop>> = const { std::cell::RefCell::new(None) };
+}
+
+#[test]
+fn signals_can_be_stopped_and_forced_by_thread_local_destructors() {
+    std::thread::spawn(|| {
+        let signal = Cancellation::new();
+        // Registered before delivery's own thread-local, so destroyed after it.
+        CANCEL_AT_EXIT.with(|slot| *slot.borrow_mut() = Some(CancelOnDrop(signal)));
+        Cancellation::new().cancel();
+    })
+    .join()
+    .unwrap();
+}

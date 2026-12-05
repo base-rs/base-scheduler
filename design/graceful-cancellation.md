@@ -60,17 +60,17 @@ Each signal's node holds its state in one atomic byte in place of the present `A
 
 `cancel()` currently documents that "repeated requests never escalate". That remains true of repeated `cancel()` calls. The change is that `cancel()` after `cancel_by` escalates, which is the point of the two steps. A signal that is never given `cancel_by` behaves exactly as today, so existing callers see no difference, and the change is additive.
 
-A second transition means a second notification of the same events, and a waker woken by the stop may force it from inside its wake. `event-listener` wakes a task while holding its event's lock, so notifying that event again from the wake would deadlock. Notifications made while a thread is already delivering are therefore queued on that thread and delivered when the outer delivery finishes, which keeps wakers free to call any signal operation, as they could when a signal had one transition.
+A second transition means a second notification of the same events, and a waker woken by the stop may force it from inside its wake. `event-listener` wakes a task while holding its event's lock, so notifying that event again from the wake would deadlock. Notifications made while a thread is already delivering are therefore queued on that thread and delivered when the outer delivery finishes, which keeps wakers free to call any signal operation, as they could when a signal had one transition. Once the thread's queue has been destroyed, as when a thread-local destructor cancels a signal at thread exit, notifications are delivered directly, as before. A waker that panics during delivery loses the notifications queued behind it, as `event-listener` loses the rest of the event that woke it.
 
 ### Enforcing the deadline
 
-`enforce_deadline` waits on the signal's node for a change of deadline or state, and on the owner's clock for the current deadline:
+`enforce_deadline` waits for a change of the signal's deadline or state, and on the owner's clock for the current deadline:
 
 - While the signal is active, or stopping without a deadline, it waits for a deadline or for cancellation.
 - While it is stopping with a deadline, it sleeps until that deadline through `Clock::sleep_until` with `Cancellation::never()`, restarting the sleep if the deadline moves earlier, and then calls `cancel()`.
 - It returns once the signal is cancelled, by itself or by anyone else.
 
-Once a node starts stopping, its existing waiters have all been woken and later waits return at once. Notifying the node's event when its deadline moves or it is forced therefore wakes only `enforce_deadline`.
+Its wakers are kept in a list in the node's stop state, which a stop, a deadline moving earlier and forcing take and wake outside every lock, as watches' wakers are. They are not listeners on the node's event, which `cancelled()` waits on: dropping a notified listener without polling it makes `event-listener` pass its notification on to the next listener, waking it while holding the event's lock, and an enforcer's waker woken that way could not safely force the signal.
 
 A stop also notifies its deferred descendants, without changing their state, so that their `stop_requested` waits wake. It notifies a second event of each node, which only `stop_requested` waits on, so a deferred child's `cancelled()` waits and watches are not woken until it is forced. The second event allocates its state on its first wait, so nodes that no deferred work waits on pay one pointer for it.
 
