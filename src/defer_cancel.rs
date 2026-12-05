@@ -5,9 +5,9 @@ use crate::Cancellation;
 use std::future::{Future, poll_fn};
 use std::pin::pin;
 
-/// Notify protected work of cancellation and continue awaiting its completion.
+/// Notify protected work of cancellation, or of a stop request, and continue awaiting its completion.
 ///
-/// When cancellation is observed, call `on_cancel` exactly once before polling the protected future again. This includes an already-cancelled signal on the first poll. If completion and cancellation are both ready in that poll, the callback runs before returning the future's normal output. A callback panic propagates to the caller.
+/// When cancellation or a stop request is observed, through [`Cancellation::stop_requested`], call `on_cancel` exactly once before polling the protected future again. This includes an already-cancelled signal on the first poll. On a [deferred child](Cancellation::deferred_child), the callback runs when an ancestor it defers is asked to stop, while the child itself stays uncancelled, so the work can wind down before the stop is forced. If completion and cancellation are both ready in that poll, the callback runs before returning the future's normal output. A callback panic propagates to the caller.
 ///
 /// The callback is synchronous: request graceful shutdown and wake the work; keep asynchronous draining in the protected future. Its operations must use cancellation inputs which allow draining. This wrapper does not mask signals, prevent its own destruction, or intercept scheduler task cancellation.
 ///
@@ -34,7 +34,7 @@ where
     FutureType: Future,
     OnCancel: FnOnce(),
 {
-    let mut notification = pin!(cancellation.cancelled());
+    let mut notification = pin!(cancellation.stop_requested());
     let mut future = pin!(future);
     let mut on_cancel = Some(on_cancel);
     poll_fn(move |context| {

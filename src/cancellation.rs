@@ -1,16 +1,32 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-use crate::Cancelled;
+use crate::{Cancelled, Clock};
 use event_listener::Event;
-use std::future::{pending, poll_fn};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::future::{Future, pending, poll_fn};
+use std::pin::{Pin, pin};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::task::{Context, Poll, Waker};
+use std::time::Instant;
+
+// A signal's states. Transitions happen under the family lock and only move forward.
+const ACTIVE: u8 = 0;
+// A stop has been requested: ordinary work treats the signal as cancelled.
+const STOPPING: u8 = 1;
+// The stop was forced, or cancellation requested directly.
+const CANCELLED: u8 = 2;
 
 struct Node {
-    cancelled: AtomicBool,
+    state: AtomicU8,
+    // Whether this node ignores its ancestors' stop requests, following only forcing.
+    deferred: bool,
+    // The deadline of the stop this node was asked for, changed under the family lock.
+    deadline: Mutex<Option<Instant>>,
+    // Notified when this node stops, is forced, or its deadline moves earlier.
     event: Event,
+    // Notified when a stop reaches a deferred node from an ancestor, for `stop_requested`.
+    stop_event: Event,
     // Serialize child registration and cancellation across this signal family.
     tree: Arc<Mutex<()>>,
     // Children retain ancestors, but ancestors only hold weak child references.
@@ -54,19 +70,106 @@ impl Children {
 }
 
 impl Node {
-    fn new(tree: Arc<Mutex<()>>, parent: Option<Arc<Node>>, index: usize) -> Self {
+    fn new(
+        tree: Arc<Mutex<()>>,
+        parent: Option<Arc<Node>>,
+        index: usize,
+        deferred: bool,
+        state: u8,
+        deadline: Option<Instant>,
+    ) -> Self {
         let event = Event::new();
         // Allocate shared event state during setup, rather than on the first wait.
         event.notify(0);
         Self {
-            cancelled: AtomicBool::new(false),
+            state: AtomicU8::new(state),
+            deferred,
+            deadline: Mutex::new(deadline),
             event,
+            // Allocated by its first wait, since only deferred work waits on it.
+            stop_event: Event::new(),
             tree,
             parent,
             index,
             children: Mutex::new(Children::default()),
             watches: Mutex::new(Slots::default()),
         }
+    }
+
+    fn is_active(&self) -> bool {
+        self.state.load(Ordering::Acquire) == ACTIVE
+    }
+
+    fn deadline(&self) -> MutexGuard<'_, Option<Instant>> {
+        self.deadline.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn live_children(&self) -> Vec<Arc<Node>> {
+        self.children
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .slots
+            .iter()
+            .flatten()
+            .filter_map(Weak::upgrade)
+            .collect()
+    }
+
+    // Under the family lock: start stopping, or bring an existing stop's deadline
+    // forward. Returns whether anything changed; deadlines only move earlier.
+    fn stop(&self, deadline: Option<Instant>) -> bool {
+        match self.state.load(Ordering::Acquire) {
+            ACTIVE => {
+                *self.deadline() = deadline;
+                self.state.store(STOPPING, Ordering::Release);
+                true
+            }
+            STOPPING => {
+                let mut current = self.deadline();
+                match (*current, deadline) {
+                    (_, None) => false,
+                    (Some(current), Some(deadline)) if current <= deadline => false,
+                    (_, Some(deadline)) => {
+                        *current = Some(deadline);
+                        true
+                    }
+                }
+            }
+            _ => false,
+        }
+    }
+
+    // Whether a stop has reached this node: its own, or for a deferred node, one
+    // requested of an ancestor it is deferred from.
+    fn is_stop_requested(&self) -> bool {
+        if !self.is_active() {
+            return true;
+        }
+        // Every deferred node has a parent: a deferred child of `never` is independent.
+        let mut node = self;
+        while let Some(parent) = node.parent.as_deref().filter(|_| node.deferred) {
+            if !parent.is_active() {
+                return true;
+            }
+            node = parent;
+        }
+        false
+    }
+
+    // Wake every wait for this node's cancellation, and its watches.
+    fn notify(&self) {
+        self.event.notify(usize::MAX);
+        self.stop_event.notify(usize::MAX);
+        let wakers: Vec<Waker> = self
+            .watches
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .slots
+            .iter()
+            .flatten()
+            .flat_map(|watch| watch.take())
+            .collect();
+        wakers.into_iter().for_each(Waker::wake);
     }
 }
 
@@ -141,7 +244,14 @@ impl Cancellation {
     /// Create an independent, uncancelled signal.
     pub fn new() -> Self {
         Self {
-            node: Some(Arc::new(Node::new(Arc::new(Mutex::new(())), None, 0))),
+            node: Some(Arc::new(Node::new(
+                Arc::new(Mutex::new(())),
+                None,
+                0,
+                false,
+                ACTIVE,
+                None,
+            ))),
             watch: None,
         }
     }
@@ -160,7 +270,33 @@ impl Cancellation {
     }
 
     /// Create a signal cancelled by this signal or any of its ancestors. A child of an already-cancelled signal starts cancelled. A child of a never-cancelled signal is an independent, cancellable signal.
+    ///
+    /// The child follows stop requests too: when this signal is asked to stop with [`cancel_by`](Self::cancel_by), the child stops with the same deadline, and a child of a stopping signal starts stopping.
     pub fn child(&self) -> Self {
+        self.make_child(false)
+    }
+
+    /// Create a child that ignores its ancestors' stop requests, and is cancelled only when one of them is forced: by [`cancel`](Self::cancel), directly or at a stop's deadline. Give it to work that should finish what it started when its owner is asked to stop, such as a connection's exchange in progress. Work under it that never finishes by itself learns of the stop through [`stop_requested`](Self::stop_requested).
+    ///
+    /// A stop or cancellation requested of the deferred child itself applies as usual, and its own children follow it as any children do. A deferred child of [`never`](Self::never) is an independent, cancellable signal.
+    ///
+    /// ```
+    /// use base_scheduler::Cancellation;
+    ///
+    /// let server = Cancellation::new();
+    /// let stop = server.child();
+    /// let io = stop.deferred_child();
+    /// server.cancel_by(None);
+    /// assert!(stop.is_cancelled());
+    /// assert!(!io.is_cancelled());
+    /// assert!(server.cancel());
+    /// assert!(io.is_cancelled());
+    /// ```
+    pub fn deferred_child(&self) -> Self {
+        self.make_child(true)
+    }
+
+    fn make_child(&self, deferred: bool) -> Self {
         let Some(parent) = &self.node else {
             return Self::new();
         };
@@ -169,14 +305,21 @@ impl Cancellation {
             .children
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        let (state, deadline) = match parent.state.load(Ordering::Acquire) {
+            CANCELLED => (CANCELLED, None),
+            STOPPING if !deferred => (STOPPING, *parent.deadline()),
+            _ => (ACTIVE, None),
+        };
         let child = Arc::new(Node::new(
             Arc::clone(&parent.tree),
             Some(Arc::clone(parent)),
             children.next(),
+            deferred,
+            state,
+            deadline,
         ));
-        if parent.cancelled.load(Ordering::Acquire) {
-            child.cancelled.store(true, Ordering::Release);
-        } else {
+        // A cancelled parent has taken its children and registers no more.
+        if state != CANCELLED {
             children.insert(Arc::downgrade(&child));
         }
         Self {
@@ -247,19 +390,69 @@ impl Cancellation {
         }
     }
 
-    /// Request cancellation of this signal and all its descendants. Returns true only for the first request on this signal. Repeated requests never escalate. Waiters are woken after the entire family lock is released. Concurrent observers may see propagation in progress, but all descendants are cancelled when this call returns. This does not wait for their work.
+    /// Request a graceful stop of this signal and its descendants, to be forced no later than `deadline`, or only when its owner calls [`cancel`](Self::cancel) if `deadline` is `None`.
+    ///
+    /// A stopping signal reports itself cancelled to [`is_cancelled`](Self::is_cancelled), [`check`](Self::check), [`cancelled`](Self::cancelled) and its watches, so ordinary work stops as it does on `cancel`. Its children follow the stop with the same deadline, except [deferred children](Self::deferred_child), which continue until the stop is forced. On a stopping signal, a call can only bring the deadline earlier; a later deadline, or `None`, changes nothing. On a cancelled signal it does nothing.
+    ///
+    /// The signal never forces itself: each owner forces the signals it owns at their deadline, with [`enforce_deadline`](Self::enforce_deadline) or by calling `cancel`. Returns true when the call starts the stop or moves its deadline earlier. Waiters are woken after the family lock is released.
+    pub fn cancel_by(&self, deadline: Option<Instant>) -> bool {
+        let Some(root) = &self.node else {
+            return false;
+        };
+        let tree = root.tree.lock().unwrap_or_else(PoisonError::into_inner);
+        if !root.stop(deadline) {
+            return false;
+        }
+        let mut pending = vec![Arc::clone(root)];
+        let mut stopped = Vec::new();
+        let mut deferred = Vec::new();
+        while let Some(node) = pending.pop() {
+            for child in node.live_children() {
+                if child.deferred {
+                    // A deferred child and its deferred descendants observe the stop without following it.
+                    deferred.push(child);
+                } else if child.stop(deadline) {
+                    pending.push(child);
+                }
+            }
+            stopped.push(node);
+        }
+        let mut index = 0;
+        while let Some(node) = deferred.get(index) {
+            let descendants: Vec<_> = node
+                .live_children()
+                .into_iter()
+                .filter(|child| child.deferred)
+                .collect();
+            deferred.extend(descendants);
+            index += 1;
+        }
+        drop(tree);
+        stopped.iter().for_each(|node| node.notify());
+        for node in deferred {
+            node.stop_event.notify(usize::MAX);
+        }
+        true
+    }
+
+    /// The deadline of the stop this signal was asked for, by [`cancel_by`](Self::cancel_by) on it or an ancestor it follows, or `None` if it has not been asked to stop or was given no deadline. A deferred child reports only a stop requested of itself.
+    pub fn deadline(&self) -> Option<Instant> {
+        self.node.as_ref().and_then(|node| *node.deadline())
+    }
+
+    /// Force this signal and all its descendants to cancel, including [deferred children](Self::deferred_child). Returns true for the first request on this signal, and once more when it forces a signal that was only stopping; repeated requests never escalate further. Waiters are woken after the entire family lock is released. Concurrent observers may see propagation in progress, but all descendants are cancelled when this call returns. This does not wait for their work.
     pub fn cancel(&self) -> bool {
         let Some(root) = &self.node else {
             return false;
         };
         let tree = root.tree.lock().unwrap_or_else(PoisonError::into_inner);
-        if root.cancelled.load(Ordering::Acquire) {
+        if root.state.load(Ordering::Acquire) == CANCELLED {
             return false;
         }
         let mut pending = vec![Arc::clone(root)];
         let mut cancelled = Vec::new();
         while let Some(node) = pending.pop() {
-            node.cancelled.store(true, Ordering::Release);
+            node.state.store(CANCELLED, Ordering::Release);
             pending.extend(
                 std::mem::take(&mut *node.children.lock().unwrap_or_else(PoisonError::into_inner))
                     .slots
@@ -270,28 +463,16 @@ impl Cancellation {
             cancelled.push(node);
         }
         drop(tree);
-        for node in cancelled {
-            node.event.notify(usize::MAX);
-            let wakers: Vec<Waker> = node
-                .watches
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .slots
-                .iter()
-                .flatten()
-                .flat_map(|watch| watch.take())
-                .collect();
-            wakers.into_iter().for_each(Waker::wake);
-        }
+        cancelled.iter().for_each(|node| node.notify());
         true
     }
 
-    /// Whether cancellation has been requested.
+    /// Whether cancellation has been requested, or a stop that this signal follows.
     #[inline]
     pub fn is_cancelled(&self) -> bool {
         self.node
             .as_ref()
-            .is_some_and(|node| node.cancelled.load(Ordering::Acquire))
+            .is_some_and(|node| node.state.load(Ordering::Acquire) != ACTIVE)
     }
 
     /// Check for cancellation at an explicit cooperative cancellation point.
@@ -304,7 +485,7 @@ impl Cancellation {
         }
     }
 
-    /// Wait for cancellation using standard future polling and wakeups. This future is immediately ready if already cancelled. Dropping the wait unregisters its listener without cancelling the signal or other waiters. Listener storage is retained inline in the future, without a separate allocation. A watched signal's wait uses its watch instead, registering nothing of its own.
+    /// Wait for cancellation using standard future polling and wakeups. This future is immediately ready if already cancelled, and becomes ready when a stop this signal follows is requested. Dropping the wait unregisters its listener without cancelling the signal or other waiters. Listener storage is retained inline in the future, without a separate allocation. A watched signal's wait uses its watch instead, registering nothing of its own.
     pub async fn cancelled(&self) {
         let Some(node) = &self.node else {
             return pending().await;
@@ -314,8 +495,73 @@ impl Cancellation {
         }
         event_listener::listener!(node.event => listener);
         // Register before checking to preserve a racing cancellation notification.
-        if !node.cancelled.load(Ordering::Acquire) {
+        if node.is_active() {
             listener.await;
+        }
+    }
+
+    /// Wait until a stop is requested of this signal or, for a [deferred child](Self::deferred_child), of an ancestor it defers, or until it is cancelled. On any other signal this is [`cancelled`](Self::cancelled). On a deferred child it lets work that must finish, but never does by itself, wind down when asked, while the child stays uncancelled until the stop is forced. A deferred child's wait registers its own listener, even when watched.
+    ///
+    /// ```
+    /// use base_scheduler::Cancellation;
+    /// # futures_lite::future::block_on(async {
+    ///
+    /// let server = Cancellation::new();
+    /// let io = server.child().deferred_child();
+    /// server.cancel_by(None);
+    /// io.stop_requested().await;
+    /// assert!(!io.is_cancelled());
+    /// # });
+    /// ```
+    pub async fn stop_requested(&self) {
+        let Some(node) = &self.node else {
+            return pending().await;
+        };
+        if !node.deferred {
+            return self.cancelled().await;
+        }
+        loop {
+            event_listener::listener!(node.stop_event => listener);
+            // Register before checking to preserve a racing stop notification.
+            if node.is_stop_requested() {
+                return;
+            }
+            listener.await;
+        }
+    }
+
+    /// Force this signal at the deadline of the stop it was asked for, waiting on `clock` until then, and return once it is cancelled, whether by this call or by anyone else. Run it beside the work an owner supervises, on the child signal the owner made for that work.
+    ///
+    /// While the signal has no stop, or a stop without a deadline, this waits for one. When the deadline moves earlier, it waits for the earlier one. Its waits on `clock` are not cancellable, since the signal it enforces already reads as cancelled; a wait that fails, as when the scheduler has closed, forces the signal at once. For [`never`](Self::never), this never completes.
+    pub async fn enforce_deadline(&self, clock: &impl Clock) {
+        let Some(node) = &self.node else {
+            return pending().await;
+        };
+        let never = Self::never();
+        loop {
+            event_listener::listener!(node.event => listener);
+            // Read after registering, so that a stop or a deadline change is not missed.
+            let state = node.state.load(Ordering::Acquire);
+            if state == CANCELLED {
+                return;
+            }
+            let deadline = *node.deadline();
+            let Some(deadline) = deadline.filter(|_| state == STOPPING) else {
+                listener.await;
+                continue;
+            };
+            let mut sleep = pin!(clock.sleep_until(deadline, &never));
+            let reached = poll_fn(|context| {
+                if sleep.as_mut().poll(context).is_ready() {
+                    return Poll::Ready(true);
+                }
+                Pin::new(&mut listener).poll(context).map(|()| false)
+            })
+            .await;
+            if reached {
+                self.cancel();
+                return;
+            }
         }
     }
 }
@@ -404,7 +650,7 @@ impl Watch {
         // the registered wakers, under their lock, to wake them: either it finds
         // this waker, or this observes the flag. The owner is woken at most once,
         // and its next poll observes the flag.
-        if node.cancelled.load(Ordering::Acquire) {
+        if !node.is_active() {
             Poll::Ready(())
         } else {
             Poll::Pending
