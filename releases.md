@@ -1,5 +1,9 @@
 # Releases
 
+## v0.6.5
+
+- Add graceful cancellation, so that a stop request ends ordinary work at once while deferred work finishes until its owner forces the stop at a deadline. ([#153](https://github.com/base-rs/base-scheduler/pull/153))
+
 ## v0.6.4
 
 - Add `Cancellation::watch`, whose waits share one registration with the task that waits, so a connection that watches its cancellation waits on it about as cheaply as on `never`. ([#148](https://github.com/base-rs/base-scheduler/pull/148))
