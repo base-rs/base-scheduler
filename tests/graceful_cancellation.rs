@@ -425,3 +425,140 @@ fn enforce_deadline_forces_at_once_when_its_clock_fails() {
     block_on(signal.enforce_deadline(&ClosedClock));
     assert!(!signal.cancel());
 }
+
+#[test]
+fn a_stop_racing_ordinary_and_watched_waits_on_another_thread_is_observed() {
+    for _ in 0..200 {
+        let root = Cancellation::new();
+        let plain = root.child();
+        let watched = root.child().watch();
+        let barrier = Arc::new(Barrier::new(2));
+        let stopper = {
+            let root = root.clone();
+            let barrier = Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                barrier.wait();
+                root.cancel_by(Some(Instant::now()));
+            })
+        };
+        barrier.wait();
+        block_on(plain.cancelled());
+        block_on(watched.cancelled());
+        stopper.join().unwrap();
+    }
+}
+
+// A waker that runs token operations when woken, as a waker may re-enter the signal.
+struct Reentrant(Cancellation, AtomicUsize);
+
+impl Wake for Reentrant {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.1.fetch_add(1, Ordering::SeqCst);
+        let child = self.0.child();
+        let deferred = self.0.deferred_child();
+        child.cancel_by(Some(Instant::now()));
+        deferred.cancel();
+        self.0.cancel_by(Some(Instant::now()));
+        self.0.cancel();
+    }
+}
+
+#[test]
+fn wakers_can_reenter_token_operations_during_a_stop_and_its_escalation() {
+    let root = Cancellation::new();
+    let child = root.child();
+    let io = root.deferred_child();
+    let reentrant = Arc::new(Reentrant(root.clone(), AtomicUsize::new(0)));
+    let waker = Waker::from(Arc::clone(&reentrant));
+    let mut stop = pin!(child.cancelled());
+    let mut force = pin!(io.cancelled());
+    assert!(poll(stop.as_mut(), &waker).is_pending());
+    assert!(poll(force.as_mut(), &waker).is_pending());
+
+    // The stop wakes the first wait, whose waker forces the family from inside the wake.
+    assert!(root.cancel_by(None));
+    assert!(reentrant.1.load(Ordering::SeqCst) >= 2);
+    assert!(io.is_cancelled());
+    assert!(!root.cancel());
+}
+
+#[test]
+fn a_child_made_during_a_stop_follows_its_deadline_moving_earlier() {
+    let now = Instant::now();
+    let root = Cancellation::new();
+    root.cancel_by(Some(now + Duration::from_secs(30)));
+    let child = root.child();
+    let grandchild = child.child();
+    assert!(root.cancel_by(Some(now + Duration::from_secs(5))));
+    assert_eq!(child.deadline(), Some(now + Duration::from_secs(5)));
+    assert_eq!(grandchild.deadline(), Some(now + Duration::from_secs(5)));
+}
+
+#[test]
+fn a_child_stopping_by_its_parent_can_still_be_forced_alone() {
+    let root = Cancellation::new();
+    let child = root.child();
+    let io = child.deferred_child();
+    root.cancel_by(None);
+    assert!(child.cancel());
+    assert!(io.is_cancelled());
+    assert!(!child.cancel());
+    // The parent is still only stopping.
+    assert!(root.cancel());
+}
+
+#[test]
+fn a_stop_does_not_reach_deferred_work_below_an_ordinary_child_of_deferred_work() {
+    let (_, waker) = counter();
+    let root = Cancellation::new();
+    let outer = root.deferred_child();
+    let middle = outer.child();
+    let inner = middle.deferred_child();
+    let mut inner_wait = pin!(inner.stop_requested());
+    assert!(poll(inner_wait.as_mut(), &waker).is_pending());
+
+    root.cancel_by(None);
+    assert!(poll(pin!(outer.stop_requested()), &waker).is_ready());
+    assert!(poll(inner_wait.as_mut(), &waker).is_pending());
+
+    // A stop of the ordinary child it defers does reach it.
+    middle.cancel_by(None);
+    assert!(poll(inner_wait.as_mut(), &waker).is_ready());
+    assert!(!inner.is_cancelled());
+}
+
+#[test]
+fn enforce_deadline_forces_at_an_earlier_deadline_before_the_old_one() {
+    let start = Instant::now();
+    let clock = ManualClock::new(start);
+    let signal = Cancellation::new();
+    let (_, waker) = counter();
+    signal.cancel_by(Some(start + Duration::from_secs(30)));
+    let mut enforce = pin!(signal.enforce_deadline(&clock));
+    assert!(poll(enforce.as_mut(), &waker).is_pending());
+    signal.cancel_by(Some(start + Duration::from_secs(5)));
+    assert!(poll(enforce.as_mut(), &waker).is_pending());
+    clock.advance_to(start + Duration::from_secs(10));
+    assert!(poll(enforce.as_mut(), &waker).is_ready());
+    assert!(!signal.cancel());
+}
+
+#[test]
+fn enforce_deadline_on_a_deferred_child_ignores_an_ancestors_deadline_until_forced() {
+    let start = Instant::now();
+    let clock = ManualClock::new(start);
+    let root = Cancellation::new();
+    let io = root.deferred_child();
+    let (_, waker) = counter();
+    let mut enforce = pin!(io.enforce_deadline(&clock));
+    root.cancel_by(Some(start + Duration::from_secs(1)));
+    clock.advance_to(start + Duration::from_secs(2));
+    assert!(poll(enforce.as_mut(), &waker).is_pending());
+    assert!(!io.is_cancelled());
+    root.cancel();
+    assert!(poll(enforce.as_mut(), &waker).is_ready());
+}

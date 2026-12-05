@@ -21,7 +21,7 @@ while !stop.is_cancelled() {
 }
 
 // Work under `io` that never ends by itself winds down when asked:
-io.stop_requested().await;           // then close, bounded by io.deadline()
+io.stop_requested().await;           // then close; forcing bounds the close
 
 // To stop the server:
 server.cancel_by(Some(clock.now() + Duration::from_secs(30)));
@@ -45,7 +45,7 @@ A signal is in one of three states:
 - **Stopping**: a stop has been requested, with an optional deadline.
 - **Cancelled**: the stop has been forced, or cancellation requested directly.
 
-Each signal's node holds its state in one atomic byte in place of the present `AtomicBool`, its deadline beside it under the family lock, and whether it is deferred.
+Each signal's node holds its state in one atomic byte in place of the present `AtomicBool`, and whether it is deferred. Its deadline, and the event that deferred work waits on for a stop, live in a box allocated when the node is first given a deadline or deferred work first waits on it, as [the implementation measured](#the-implementation-measured) explains.
 
 ### Rules
 
@@ -59,6 +59,8 @@ Each signal's node holds its state in one atomic byte in place of the present `A
 ### Escalation
 
 `cancel()` currently documents that "repeated requests never escalate". That remains true of repeated `cancel()` calls. The change is that `cancel()` after `cancel_by` escalates, which is the point of the two steps. A signal that is never given `cancel_by` behaves exactly as today, so existing callers see no difference, and the change is additive.
+
+A second transition means a second notification of the same events, and a waker woken by the stop may force it from inside its wake. `event-listener` wakes a task while holding its event's lock, so notifying that event again from the wake would deadlock. Notifications made while a thread is already delivering are therefore queued on that thread and delivered when the outer delivery finishes, which keeps wakers free to call any signal operation, as they could when a signal had one transition.
 
 ### Enforcing the deadline
 
@@ -94,7 +96,7 @@ Async's tasks can defer cancellation around a block, so that a stop requested du
 
 ### The cost
 
-The hot paths do not change. `is_cancelled` loads one byte and compares it with active, as it now loads one flag. Watched and plain waits on ordinary signals wait for the same transition as today, because a stop wakes them. `child()` registers the same weak reference, and a node grows by its deferred flag and its deadline. Stopping walks the descendants without detaching them, so that forcing can reach the deferred ones, and forcing then detaches them as `cancel()` does today. The echo and hello benchmarks will confirm that waits and checks are unchanged.
+The hot paths do not change. `is_cancelled` loads one byte and compares it with active, as it now loads one flag. Watched and plain waits on ordinary signals wait for the same transition as today, because a stop wakes them. `child()` registers the same weak reference, and a node grows by one pointer-sized slot for its stop state. Stopping walks the descendants without detaching them, so that forcing can reach the deferred ones, and forcing then detaches them as `cancel()` does today. [The implementation measured](#the-implementation-measured) records what this costs a client that creates a child per exchange. `defer_cancel`'s future is 16 bytes larger, since `stop_requested()` holds a little more state than `cancelled()`.
 
 ### The implementation measured
 

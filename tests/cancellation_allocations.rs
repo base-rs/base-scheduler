@@ -160,3 +160,63 @@ fn the_owners_waits_on_a_watched_signal_do_not_allocate() {
     });
     assert_eq!(allocations.count_total, 0);
 }
+
+#[test]
+fn checks_and_waits_on_stopping_signals_do_not_allocate() {
+    let root = Cancellation::new();
+    let child = root.child();
+    let watched = child.watch();
+    let io = root.deferred_child();
+    root.cancel_by(None);
+    let waker = Waker::from(Arc::new(WakeCounter::default()));
+
+    let allocations = allocation_counter::measure(|| {
+        for _ in 0..16 {
+            for token in [&root, &child, &watched] {
+                assert!(token.is_cancelled());
+                assert!(token.check().is_err());
+                let mut cancelled = pin!(token.cancelled());
+                let mut stop = pin!(token.stop_requested());
+                let mut context = Context::from_waker(&waker);
+                assert!(cancelled.as_mut().poll(&mut context).is_ready());
+                assert!(stop.as_mut().poll(&mut context).is_ready());
+            }
+            assert!(!io.is_cancelled());
+            let mut cancelled = pin!(io.cancelled());
+            assert!(
+                cancelled
+                    .as_mut()
+                    .poll(&mut Context::from_waker(&waker))
+                    .is_pending()
+            );
+        }
+    });
+    assert_eq!(allocations.count_total, 0);
+}
+
+#[test]
+fn a_deferred_childs_stop_waits_allocate_its_stop_state_once() {
+    let root = Cancellation::new();
+    let io = root.deferred_child();
+    let waker = Waker::from(Arc::new(WakeCounter::default()));
+    let first = allocation_counter::measure(|| {
+        let mut stop = pin!(io.stop_requested());
+        assert!(
+            stop.as_mut()
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+    });
+    let later = allocation_counter::measure(|| {
+        for _ in 0..16 {
+            let mut stop = pin!(io.stop_requested());
+            assert!(
+                stop.as_mut()
+                    .poll(&mut Context::from_waker(&waker))
+                    .is_pending()
+            );
+        }
+    });
+    assert!(first.count_total >= 1);
+    assert_eq!(later.count_total, 0);
+}

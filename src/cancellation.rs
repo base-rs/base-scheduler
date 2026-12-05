@@ -3,6 +3,7 @@
 
 use crate::{Cancelled, Clock};
 use event_listener::Event;
+use std::cell::RefCell;
 use std::future::{Future, pending, poll_fn};
 use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -72,8 +73,19 @@ impl Children {
 struct Stop {
     // The deadline of the stop this node was asked for, changed under the family lock.
     deadline: Mutex<Option<Instant>>,
-    // Notified when a stop reaches a deferred node from an ancestor, for `stop_requested`.
+    // Notified when a stop reaches the node, its own or, for a deferred node, an
+    // ancestor's, and when it is forced, for `stop_requested`.
     event: Event,
+}
+
+// What a call to `Node::stop` changed.
+#[derive(Clone, Copy, PartialEq)]
+enum Stopped {
+    Unchanged,
+    // The node went from active to stopping.
+    Started,
+    // An existing stop's deadline moved earlier.
+    Earlier,
 }
 
 impl Node {
@@ -132,28 +144,39 @@ impl Node {
     }
 
     // Under the family lock: start stopping, or bring an existing stop's deadline
-    // forward. Returns whether anything changed; deadlines only move earlier.
-    fn stop(&self, deadline: Option<Instant>) -> bool {
-        let mut current = self
-            .stop_state()
-            .deadline
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        match self.state.load(Ordering::Acquire) {
-            ACTIVE => {
-                *current = deadline;
-                self.state.store(STOPPING, Ordering::Release);
-                true
-            }
-            STOPPING => match (*current, deadline) {
-                (_, None) => false,
-                (Some(current), Some(deadline)) if current <= deadline => false,
-                (_, Some(deadline)) => {
-                    *current = Some(deadline);
-                    true
+    // forward; deadlines only move earlier. A stop without a deadline allocates no
+    // stop state, which reads as no deadline.
+    fn stop(&self, deadline: Option<Instant>) -> Stopped {
+        match (self.state.load(Ordering::Acquire), deadline) {
+            (ACTIVE, None) => {
+                if let Some(stop) = self.stop.get() {
+                    *stop.deadline.lock().unwrap_or_else(PoisonError::into_inner) = None;
                 }
-            },
-            _ => false,
+                self.state.store(STOPPING, Ordering::Release);
+                Stopped::Started
+            }
+            (ACTIVE, Some(deadline)) => {
+                *self
+                    .stop_state()
+                    .deadline
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) = Some(deadline);
+                self.state.store(STOPPING, Ordering::Release);
+                Stopped::Started
+            }
+            (STOPPING, Some(deadline)) => {
+                let mut current = self
+                    .stop_state()
+                    .deadline
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if current.is_some_and(|current| current <= deadline) {
+                    return Stopped::Unchanged;
+                }
+                *current = Some(deadline);
+                Stopped::Earlier
+            }
+            _ => Stopped::Unchanged,
         }
     }
 
@@ -195,6 +218,76 @@ impl Node {
             .flat_map(|watch| watch.take())
             .collect();
         wakers.into_iter().for_each(Waker::wake);
+    }
+}
+
+// Which of a node's waits a notification wakes.
+#[derive(Clone, Copy)]
+enum Notification {
+    // Every wait for the node's cancellation, its watches and its stop waits.
+    All,
+    // Only waits on its event, for a deadline moving earlier.
+    Event,
+    // Only stop waits, for a stop reaching a deferred node.
+    Stop,
+}
+
+// Nodes to notify, and which of their waits.
+type Notifications = Vec<(Arc<Node>, Notification)>;
+
+thread_local! {
+    // Notifications made while this thread is already delivering, as by a waker
+    // that stops or forces a signal when woken.
+    static PENDING: RefCell<Option<Notifications>> = const { RefCell::new(None) };
+}
+
+// Deliver notifications after the family lock is released. `event-listener` wakes
+// a task while holding its event's lock, so a waker that notifies the same event
+// again, as by forcing the stop that woke it, would deadlock: notifications made
+// during delivery on this thread are queued and delivered after it instead.
+fn deliver(notifications: Notifications) {
+    let Some(notifications) = PENDING.with(|pending| {
+        let mut pending = pending.borrow_mut();
+        match pending.as_mut() {
+            Some(queue) => {
+                queue.extend(notifications);
+                None
+            }
+            None => {
+                *pending = Some(Vec::new());
+                Some(notifications)
+            }
+        }
+    }) else {
+        return;
+    };
+    // Leaves this thread free to deliver again however delivery ends, as by a waker's panic.
+    struct Delivering;
+    impl Drop for Delivering {
+        fn drop(&mut self) {
+            PENDING.with(|pending| pending.borrow_mut().take());
+        }
+    }
+    let _delivering = Delivering;
+    let mut batch = notifications;
+    while !batch.is_empty() {
+        for (node, notification) in batch {
+            match notification {
+                Notification::All => node.notify(),
+                Notification::Event => {
+                    node.event.notify(usize::MAX);
+                }
+                Notification::Stop => node.notify_stop(),
+            }
+        }
+        batch = PENDING.with(|pending| {
+            std::mem::take(
+                pending
+                    .borrow_mut()
+                    .as_mut()
+                    .expect("delivery is in progress"),
+            )
+        });
     }
 }
 
@@ -425,22 +518,30 @@ impl Cancellation {
             return false;
         };
         let tree = root.tree.lock().unwrap_or_else(PoisonError::into_inner);
-        if !root.stop(deadline) {
+        let change = root.stop(deadline);
+        if change == Stopped::Unchanged {
             return false;
         }
-        let mut pending = vec![Arc::clone(root)];
-        let mut stopped = Vec::new();
+        // A node's deadline is never later than its stopping parent's, so the walk
+        // stops at children the stop does not change.
+        let mut pending = vec![(Arc::clone(root), change)];
+        let mut changed = Vec::new();
         let mut deferred = Vec::new();
-        while let Some(node) = pending.pop() {
+        while let Some((node, change)) = pending.pop() {
             for child in node.live_children() {
                 if child.deferred {
-                    // A deferred child and its deferred descendants observe the stop without following it.
-                    deferred.push(child);
-                } else if child.stop(deadline) {
-                    pending.push(child);
+                    // A deferred child and its deferred descendants observe a new stop without following it.
+                    if change == Stopped::Started {
+                        deferred.push(child);
+                    }
+                } else {
+                    match child.stop(deadline) {
+                        Stopped::Unchanged => {}
+                        change => pending.push((child, change)),
+                    }
                 }
             }
-            stopped.push(node);
+            changed.push((node, change));
         }
         let mut index = 0;
         while let Some(node) = deferred.get(index) {
@@ -453,17 +554,28 @@ impl Cancellation {
             index += 1;
         }
         drop(tree);
-        stopped.iter().for_each(|node| node.notify());
-        deferred.iter().for_each(|node| node.notify_stop());
+        let mut notifications: Vec<_> = changed
+            .into_iter()
+            .map(|(node, change)| {
+                // Only `enforce_deadline` waits on a stopping node's event.
+                let kind = match change {
+                    Stopped::Started => Notification::All,
+                    _ => Notification::Event,
+                };
+                (node, kind)
+            })
+            .collect();
+        notifications.extend(deferred.into_iter().map(|node| (node, Notification::Stop)));
+        deliver(notifications);
         true
     }
 
-    /// The deadline of the stop this signal was asked for, by [`cancel_by`](Self::cancel_by) on it or an ancestor it follows, or `None` if it has not been asked to stop or was given no deadline. A deferred child reports only a stop requested of itself.
+    /// The deadline of the stop this signal was asked for, by [`cancel_by`](Self::cancel_by) on it or an ancestor it follows, or `None` if it has not been asked to stop or was given no deadline. A deferred child reports only a stop requested of itself. A forced signal keeps reporting its stop's deadline, while signals created after the forcing report none.
     pub fn deadline(&self) -> Option<Instant> {
         self.node.as_ref().and_then(|node| node.deadline())
     }
 
-    /// Force this signal and all its descendants to cancel, including [deferred children](Self::deferred_child). Returns true for the first request on this signal, and once more when it forces a signal that was only stopping; repeated requests never escalate further. Waiters are woken after the entire family lock is released. Concurrent observers may see propagation in progress, but all descendants are cancelled when this call returns. This does not wait for their work.
+    /// Force this signal and all its descendants to cancel, including [deferred children](Self::deferred_child). Returns true when it moves the signal from active or stopping to cancelled, so a stopping signal can still be forced, and false if it is already cancelled. Waiters are woken after the entire family lock is released. Concurrent observers may see propagation in progress, but all descendants are cancelled when this call returns. This does not wait for their work.
     pub fn cancel(&self) -> bool {
         let Some(root) = &self.node else {
             return false;
@@ -486,7 +598,12 @@ impl Cancellation {
             cancelled.push(node);
         }
         drop(tree);
-        cancelled.iter().for_each(|node| node.notify());
+        deliver(
+            cancelled
+                .into_iter()
+                .map(|node| (node, Notification::All))
+                .collect(),
+        );
         true
     }
 
@@ -523,7 +640,7 @@ impl Cancellation {
         }
     }
 
-    /// Wait until a stop is requested of this signal or, for a [deferred child](Self::deferred_child), of an ancestor it defers, or until it is cancelled. On any other signal this is [`cancelled`](Self::cancelled). On a deferred child it lets work that must finish, but never does by itself, wind down when asked, while the child stays uncancelled until the stop is forced. A deferred child's wait registers its own listener, even when watched.
+    /// Wait until a stop is requested of this signal or, for a [deferred child](Self::deferred_child), of an ancestor it defers, or until it is cancelled. On any other signal this is [`cancelled`](Self::cancelled). On a deferred child it lets work that must finish, but never does by itself, wind down when asked, while the child stays uncancelled until the stop is forced. A deferred child's wait registers its own listener, even when watched, and its first wait allocates the child's stop state.
     ///
     /// ```
     /// use base_scheduler::Cancellation;
@@ -540,11 +657,23 @@ impl Cancellation {
         let Some(node) = &self.node else {
             return pending().await;
         };
-        if !node.deferred {
-            return self.cancelled().await;
+        if node.deferred {
+            if node.stop.get().is_none() {
+                // Created under the family lock, so that a stop either finds the stop
+                // state to notify or happens before this wait's check, which then sees it.
+                let _tree = node.tree.lock().unwrap_or_else(PoisonError::into_inner);
+                node.stop_state();
+            }
+        } else if let Some(watch) = &self.watch {
+            return poll_fn(|context| watch.poll(node, context)).await;
         }
         loop {
-            event_listener::listener!(node.stop_state().event => listener);
+            let event = if node.deferred {
+                &node.stop_state().event
+            } else {
+                &node.event
+            };
+            event_listener::listener!(event => listener);
             // Register before checking to preserve a racing stop notification.
             if node.is_stop_requested() {
                 return;
