@@ -1,6 +1,6 @@
 # Graceful cancellation
 
-Accepted 2026-12-05, for implementation in `base-scheduler` 0.6.5. The model was agreed in discussion with the user, who accepted this note and then [decided its four questions](#decisions) one at a time. Designing base-http's graceful shutdown on it the same day found two points of friction, and the user revised the third decision and rule 6 to remove them.
+Accepted 2026-12-05, implemented for `base-scheduler` 0.6.5 and measured the same day. The model was agreed in discussion with the user, who accepted this note and then [decided its four questions](#decisions) one at a time. Designing base-http's graceful shutdown on it the same day found two points of friction, and the user revised the third decision and rule 6 to remove them.
 
 ## Requirement
 
@@ -95,6 +95,14 @@ Async's tasks can defer cancellation around a block, so that a stop requested du
 ### The cost
 
 The hot paths do not change. `is_cancelled` loads one byte and compares it with active, as it now loads one flag. Watched and plain waits on ordinary signals wait for the same transition as today, because a stop wakes them. `child()` registers the same weak reference, and a node grows by its deferred flag and its deadline. Stopping walks the descendants without detaching them, so that forcing can reach the deferred ones, and forcing then detaches them as `cancel()` does today. The echo and hello benchmarks will confirm that waits and checks are unchanged.
+
+### The implementation measured
+
+base-http's client benchmark creates a child signal for every exchange, then checks and waits on it, so it is the most sensitive use. On hana, its client built with base-http at `3ef69cf` against `base-scheduler` 0.6.4 and against this implementation, `base-open` and `base-call` over HTTP, 10 interleaved `perf stat` rounds at 1 and 32 connections, then 15 more at 32:
+
+- User instructions per response rose by 0.13–0.19%, about 30, in every round: a child's node initializes and drops its new fields.
+- A first version kept the deadline and the second event in each node, growing it from 152 to 184 bytes, 200 with its reference counts, so that it spanned four cache lines instead of three. L1 fills per response rose by 1.1–2.0% at 32 connections, in every round. Both are needed only during a stop, so they now live in a box allocated when a node first stops or deferred work first waits for one, and the node is 168 bytes, 184 with its counts.
+- With the box, L1 fills, user cycles, user CPU and throughput changed by amounts of opposite sign on the two paths, which run the same cancellation code, within the host's run-to-run spread of about 3%: for example, at 32 connections over 15 rounds, user cycles +1.3% and +0.2%, and L1 fills +1.1% and −0.7%.
 
 ## Decisions
 
