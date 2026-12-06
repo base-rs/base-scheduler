@@ -43,7 +43,7 @@ pub trait SocketStreamWriter: Send {
 
     /// Wait for accepted output to complete, as [`flush`](Self::flush) does, then shut down the socket's write direction, so the peer reads the end of the stream after that output, while readers of the socket keep reading.
     ///
-    /// If the wait fails or is cancelled, nothing is shut down and the call can be repeated. Cancellation governs only that wait; the shutdown itself does not wait. Afterwards writes fail with `BrokenPipe`, and a `submit` is accepted but reports its failure at the next `flush` or `submit`. The shutdown applies to the whole socket, so other writers of it lose their output too, without their pending output being awaited. Shutting down again, or after the peer has reset the connection, may fail, as with `ENOTCONN`, depending on the platform.
+    /// If the wait fails or is cancelled, nothing is shut down: a cancelled wait can be repeated, while a failed one leaves the writer failed. Cancellation governs only that wait; the shutdown itself does not wait. Afterwards writes fail, typically with `BrokenPipe`, and a `submit` is accepted but reports its failure at the next `flush` or `submit`. The shutdown applies to the whole socket, so other writers of it lose their output too, without their pending output being awaited. Shutting down again, or after the peer has reset the connection, may fail, as with `ENOTCONN`, depending on the platform.
     ///
     /// This is a half-close: a protocol that ends its output but still reads its peer, as a server lingering before it closes does, calls it before closing the socket. A writer that cannot half-close returns `Unsupported`, which is the default, so a writer that wraps another must forward this method.
     fn shutdown_write(

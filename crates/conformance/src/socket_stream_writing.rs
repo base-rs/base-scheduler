@@ -267,17 +267,27 @@ pub async fn shutdown_write_awaits_output<S>(
     S::Socket: 'static,
 {
     let never = Cancellation::never();
-    // Larger than the socket buffers, so it cannot drain while the peer is not reading.
-    let size = 32 * 1024 * 1024;
     let mut writer = scheduler
         .socket_stream_writer_with_buffer::<Vec<u8>>(sender)
         .unwrap();
     let mut peer_reader = scheduler.socket_stream_reader(receiver).unwrap();
-    writer
-        .submit(vec![0x5a; size], &never)
-        .await
-        .map_err(|(error, _)| error)
-        .unwrap();
+    // Submit until output stalls on the peer, which is not reading, however
+    // large the platform's socket buffers grow.
+    let chunk = 8 * 1024 * 1024;
+    let mut size = 0;
+    loop {
+        writer
+            .submit(vec![0x5a; chunk], &never)
+            .await
+            .map_err(|(error, _)| error)
+            .unwrap();
+        size += chunk;
+        let stalled = poll_once(writer.flush(&never)).await.is_none();
+        assert!(stalled || size < 256 * 1024 * 1024, "output never stalled");
+        if stalled {
+            break;
+        }
+    }
     let cancelled = Cancellation::new();
     cancelled.cancel();
     crate::socket_resources::cancelled(writer.shutdown_write(&cancelled).await);
