@@ -237,9 +237,17 @@ where
         received.extend_from_slice(&bytes[..count]);
     }
     assert_eq!(received, b"last");
-    assert_eq!(peer_writer.write(b"reply", &never).await.unwrap(), 5);
-    let count = reader.read_into(&mut bytes, &never).await.unwrap();
-    assert_eq!(&bytes[..count], b"reply");
+    // A read already waiting when the peer replies and ends its own output, so
+    // that both directions end, receives the reply and then the end.
+    {
+        let mut read = std::pin::pin!(reader.read_into(&mut bytes, &never));
+        assert!(poll_once(read.as_mut()).await.is_none());
+        assert_eq!(peer_writer.write(b"reply", &never).await.unwrap(), 5);
+        peer_writer.shutdown_write(&never).await.unwrap();
+        assert_eq!(read.await.unwrap(), 5);
+    }
+    assert_eq!(&bytes[..5], b"reply");
+    assert_eq!(reader.read_into(&mut bytes, &never).await.unwrap(), 0);
     assert!(writer.write(b"more", &never).await.is_err());
     reader.close().await.unwrap();
     writer.close().await.unwrap();
@@ -247,6 +255,52 @@ where
     assert!(writer.shutdown_write(&never).await.is_err());
     peer_reader.close().await.unwrap();
     peer_writer.close().await.unwrap();
+}
+
+/// Output still draining is delivered in full before the end of the stream. A cancelled wait shuts nothing down, and a later call completes the half-close.
+pub async fn shutdown_write_awaits_output<S>(
+    scheduler: &S,
+    sender: &S::Socket,
+    receiver: &S::Socket,
+) where
+    S: SocketStreamWriting + SocketTestScheduler + Sync,
+    S::Socket: 'static,
+{
+    let never = Cancellation::never();
+    // Larger than the socket buffers, so it cannot drain while the peer is not reading.
+    let size = 32 * 1024 * 1024;
+    let mut writer = scheduler
+        .socket_stream_writer_with_buffer::<Vec<u8>>(sender)
+        .unwrap();
+    let mut peer_reader = scheduler.socket_stream_reader(receiver).unwrap();
+    writer
+        .submit(vec![0x5a; size], &never)
+        .await
+        .map_err(|(error, _)| error)
+        .unwrap();
+    let cancelled = Cancellation::new();
+    cancelled.cancel();
+    crate::socket_resources::cancelled(writer.shutdown_write(&cancelled).await);
+    let ((), received) = zip(
+        async { writer.shutdown_write(&never).await.unwrap() },
+        async {
+            let mut bytes = vec![0; 64 * 1024];
+            let mut received = 0;
+            loop {
+                let count = peer_reader.read_into(&mut bytes, &never).await.unwrap();
+                if count == 0 {
+                    break received;
+                }
+                assert!(bytes[..count].iter().all(|byte| *byte == 0x5a));
+                received += count;
+            }
+        },
+    )
+    .await;
+    // The end of the stream followed every accepted byte, so it was not sent early.
+    assert_eq!(received, size);
+    writer.close().await.unwrap();
+    peer_reader.close().await.unwrap();
 }
 
 async fn receive<S: SocketTestScheduler>(scheduler: &S, socket: &S::Socket, expected: &[u8]) {

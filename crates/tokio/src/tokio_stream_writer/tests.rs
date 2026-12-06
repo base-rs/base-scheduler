@@ -26,7 +26,8 @@ conformance!(
     overlapped_read_write,
     abandoned_admission,
     bound_io,
-    shutdown_write
+    shutdown_write,
+    shutdown_write_awaits_output
 );
 
 #[test]
