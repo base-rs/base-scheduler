@@ -159,6 +159,7 @@ macro_rules! ordered_writer_tests {
             case!(abandoned_admission);
             case!(shutdown_write);
             case!(shutdown_write_awaits_output);
+            case!(shutdown_write_cancelled_while_output_waits);
             #[test]
             fn close_pending() {
                 $run(async |fixture| {

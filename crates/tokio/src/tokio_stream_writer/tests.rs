@@ -29,6 +29,8 @@ conformance!(
     shutdown_write,
     shutdown_write_awaits_output
 );
+#[cfg(unix)]
+conformance!(shutdown_write_cancelled_while_output_waits);
 
 #[test]
 fn close_pending() {

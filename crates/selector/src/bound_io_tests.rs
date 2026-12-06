@@ -58,6 +58,12 @@ fn stream_output_shutdown_awaits_accepted_output() {
     stream_case(socket_stream_writing::shutdown_write_awaits_output);
 }
 
+#[cfg(unix)]
+#[test]
+fn stream_output_shutdown_cancelled_while_output_waits_shuts_nothing_down() {
+    stream_case(socket_stream_writing::shutdown_write_cancelled_while_output_waits);
+}
+
 #[test]
 fn stream_output_supports_borrowed_and_owned_transfers() {
     stream_case(socket_stream_writing::bound_io);
