@@ -382,6 +382,16 @@ impl<B: IoBuf> SocketStreamWriter for ReadinessSocketStreamWriter<'_, B> {
         self.check_open()?;
         self.wait(cancellation).await
     }
+    async fn shutdown_write(&mut self, cancellation: &Cancellation) -> OperationResult<()> {
+        self.flush(cancellation).await?;
+        base_scheduler::SocketShutdown::socket_shutdown(
+            self.scheduler,
+            &self.socket,
+            std::net::Shutdown::Write,
+        )
+        .await
+        .map_err(Into::into)
+    }
     async fn close(&mut self) -> io::Result<()> {
         self.closed = true;
         self.stopping.cancel();

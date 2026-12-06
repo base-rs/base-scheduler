@@ -157,6 +157,7 @@ macro_rules! ordered_writer_tests {
             case!(independent_progress);
             case!(overlapped_read_write);
             case!(abandoned_admission);
+            case!(shutdown_write);
             #[test]
             fn close_pending() {
                 $run(async |fixture| {

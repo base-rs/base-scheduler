@@ -49,6 +49,11 @@ fn stream_output_close_retires_pending_work() {
 }
 
 #[test]
+fn stream_output_shuts_down_its_write_direction() {
+    stream_case(socket_stream_writing::shutdown_write);
+}
+
+#[test]
 fn stream_output_supports_borrowed_and_owned_transfers() {
     stream_case(socket_stream_writing::bound_io);
 }

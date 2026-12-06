@@ -25,7 +25,8 @@ conformance!(
     independent_progress,
     overlapped_read_write,
     abandoned_admission,
-    bound_io
+    bound_io,
+    shutdown_write
 );
 
 #[test]

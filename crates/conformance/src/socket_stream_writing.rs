@@ -208,6 +208,47 @@ where
     assert!(pool.try_acquire().is_some());
 }
 
+/// Shutting down the write direction delivers accepted output and then the end of the stream, while a reader of the same socket keeps reading, and later writes fail.
+pub async fn shutdown_write<S>(scheduler: &S, sender: &S::Socket, receiver: &S::Socket)
+where
+    S: SocketStreamWriting + SocketTestScheduler + Sync,
+    S::Socket: 'static,
+{
+    let never = Cancellation::never();
+    let mut writer = scheduler
+        .socket_stream_writer_with_buffer::<Vec<u8>>(sender)
+        .unwrap();
+    let mut reader = scheduler.socket_stream_reader(sender).unwrap();
+    let mut peer_reader = scheduler.socket_stream_reader(receiver).unwrap();
+    let mut peer_writer = scheduler.socket_stream_writer(receiver).unwrap();
+    writer
+        .submit(b"last".to_vec(), &never)
+        .await
+        .map_err(|(error, _)| error)
+        .unwrap();
+    writer.shutdown_write(&never).await.unwrap();
+    let mut bytes = [0; 16];
+    let mut received = Vec::new();
+    loop {
+        let count = peer_reader.read_into(&mut bytes, &never).await.unwrap();
+        if count == 0 {
+            break;
+        }
+        received.extend_from_slice(&bytes[..count]);
+    }
+    assert_eq!(received, b"last");
+    assert_eq!(peer_writer.write(b"reply", &never).await.unwrap(), 5);
+    let count = reader.read_into(&mut bytes, &never).await.unwrap();
+    assert_eq!(&bytes[..count], b"reply");
+    assert!(writer.write(b"more", &never).await.is_err());
+    reader.close().await.unwrap();
+    writer.close().await.unwrap();
+    // A closed writer has no output left to end.
+    assert!(writer.shutdown_write(&never).await.is_err());
+    peer_reader.close().await.unwrap();
+    peer_writer.close().await.unwrap();
+}
+
 async fn receive<S: SocketTestScheduler>(scheduler: &S, socket: &S::Socket, expected: &[u8]) {
     let mut buffer = vec![0; expected.len().min(64 * 1024)];
     let mut received = 0;

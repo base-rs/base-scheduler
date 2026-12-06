@@ -41,6 +41,23 @@ pub trait SocketStreamWriter: Send {
         cancellation: &Cancellation,
     ) -> impl Future<Output = OperationResult<()>> + Send;
 
+    /// Wait for accepted output to complete, as [`flush`](Self::flush) does, then shut down the socket's write direction, so the peer reads the end of the stream after that output, while readers of the socket keep reading. Later writes fail. Cancellation governs only the wait for accepted output; the shutdown, once started, completes. A writer that cannot shut down its direction returns `Unsupported`, which is the default.
+    ///
+    /// This is a half-close: a protocol that ends its output but still reads its peer, as a server lingering before it closes does, calls it before closing the socket.
+    fn shutdown_write(
+        &mut self,
+        cancellation: &Cancellation,
+    ) -> impl Future<Output = OperationResult<()>> + Send {
+        let _ = cancellation;
+        async {
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "this stream writer cannot shut down its write direction",
+            )
+            .into())
+        }
+    }
+
     /// Perform one borrowed transfer with explicit portable flags. Payload access ends before each poll returns; successful progress is returned in that poll.
     fn write_with_flags(
         &mut self,
