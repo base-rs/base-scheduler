@@ -191,6 +191,15 @@ impl<B: IoBuf> SocketStreamWriter for IoUringSocketStreamWriter<'_, B> {
             )
             .await
     }
+    async fn shutdown_write(&mut self, cancellation: &Cancellation) -> OperationResult<()> {
+        self.flush(cancellation).await?;
+        // Shutting down a stream's write direction does not block, so it runs inline.
+        self.monitor
+            .socket()
+            .get_ref()
+            .shutdown(std::net::Shutdown::Write)
+            .map_err(Into::into)
+    }
     async fn close(&mut self) -> io::Result<()> {
         self.closed = true;
         self.operations.close().await;

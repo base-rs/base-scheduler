@@ -246,6 +246,16 @@ impl<B: IoBuf> SocketStreamWriter for TokioStreamWriter<'_, B> {
         self.state.flush(cancellation).await
     }
 
+    async fn shutdown_write(&mut self, cancellation: &Cancellation) -> OperationResult<()> {
+        self.flush(cancellation).await?;
+        // Shutting down a stream's write direction does not block, so it runs
+        // inline rather than waiting for the cleanup pool that closes sockets.
+        self.socket
+            .get_ref()
+            .shutdown(std::net::Shutdown::Write)
+            .map_err(Into::into)
+    }
+
     async fn close(&mut self) -> io::Result<()> {
         self.state.stop();
         self.state.close().await

@@ -590,6 +590,9 @@ fn native_preserves_all_public_factories_without_backend_capabilities() {
             );
             assert_eq!(typed.flush(token).await.is_ok(), !token.is_cancelled());
         }
+        // A writer that does not provide a half-close reports it unsupported.
+        let error = typed.shutdown_write(&never).await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
         output.flush(&never).await.unwrap();
         output.close().await.unwrap();
         typed.close().await.unwrap();
