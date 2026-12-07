@@ -1,5 +1,9 @@
 # Releases
 
+## v0.6.6
+
+- Add SocketStreamWriter::shutdown_write, so that a protocol can end its output while it keeps reading the peer. ([#155](https://github.com/base-rs/base-scheduler/pull/155))
+
 ## v0.6.5
 
 - Add graceful cancellation, so that a stop request ends ordinary work at once while deferred work finishes until its owner forces the stop at a deadline. ([#153](https://github.com/base-rs/base-scheduler/pull/153))

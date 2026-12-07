@@ -40,6 +40,10 @@ Prepare a release from a clean checkout of `main` with `cargo bake cargo:release
 
 See [releases.md](releases.md) for the full release history.
 
+### v0.6.6
+
+- Add SocketStreamWriter::shutdown_write, so that a protocol can end its output while it keeps reading the peer. ([#155](https://github.com/base-rs/base-scheduler/pull/155))
+
 ### v0.6.5
 
 - Add graceful cancellation, so that a stop request ends ordinary work at once while deferred work finishes until its owner forces the stop at a deadline. ([#153](https://github.com/base-rs/base-scheduler/pull/153))
@@ -47,10 +51,6 @@ See [releases.md](releases.md) for the full release history.
 ### v0.6.4
 
 - Add `Cancellation::watch`, whose waits share one registration with the task that waits, so a connection that watches its cancellation waits on it about as cheaply as on `never`. ([#148](https://github.com/base-rs/base-scheduler/pull/148))
-
-### v0.6.3
-
-- Rename `Placement` to `Parent`, as Async's `parent:` names what owns the tasks a library starts, keeping `Placement` as an alias until 0.7. ([#145](https://github.com/base-rs/base-scheduler/pull/145))
 
 <!-- bake-readme:releases:end -->
 
