@@ -2,7 +2,7 @@
 name = "base-scheduler-selector"
 version = "0.6.6"
 edition = "2024"
-rust-version = "1.87"
+rust-version = "1.88"
 license = "MIT"
 repository = "https://github.com/base-rs/base-scheduler"
 description = "Independent native I/O selectors and lifecycle contracts"
