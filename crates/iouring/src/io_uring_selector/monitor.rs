@@ -120,11 +120,11 @@ impl<'a> Wait<'a> {
 }
 impl Drop for Wait<'_> {
     fn drop(&mut self) {
-        if let Some(generation) = self.generation {
-            if self.registration.readiness.load(Ordering::Acquire) == generation {
-                let previous = self.registration.status.lock().unwrap().waker.take();
-                discard(previous);
-            }
+        if let Some(generation) = self.generation
+            && self.registration.readiness.load(Ordering::Acquire) == generation
+        {
+            let previous = self.registration.status.lock().unwrap().waker.take();
+            discard(previous);
         }
     }
 }

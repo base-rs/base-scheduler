@@ -313,11 +313,11 @@ impl IoUringSelector {
         let registration = &mut *monitor;
         // Keep only the current registration; unfinished or failed releases remain observable until close.
         registration.retiring.retain(|file| !file.released());
-        if !registration.files.matches(&controller) {
-            if let Some(previous) = registration.files.take_current() {
-                previous.retire();
-                registration.retiring.push(previous);
-            }
+        if !registration.files.matches(&controller)
+            && let Some(previous) = registration.files.take_current()
+        {
+            previous.retire();
+            registration.retiring.push(previous);
         }
         let file = &registration.file;
         request.file = Some(Arc::clone(

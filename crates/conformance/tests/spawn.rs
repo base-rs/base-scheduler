@@ -57,10 +57,10 @@ impl<T: Send + 'static> Runnable for Task<T> {
         };
         future.take();
         *self.result.lock().unwrap() = Some(result);
-        if let Some(waker) = self.waiter.lock().unwrap().take() {
-            if self.fault != Fault::NoHandleWake {
-                waker.wake();
-            }
+        if let Some(waker) = self.waiter.lock().unwrap().take()
+            && self.fault != Fault::NoHandleWake
+        {
+            waker.wake();
         }
         false
     }

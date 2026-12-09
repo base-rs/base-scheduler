@@ -1458,10 +1458,10 @@ fn dropping_a_task_retires_its_cached_waker_without_socket_activity() {
             let mut ready = Some((ready, inspect));
             poll_fn(|context| {
                 let result = reading.as_mut().poll(context);
-                if result.is_pending() {
-                    if let Some((ready, inspect)) = ready.take() {
-                        ready.send(inspect).unwrap();
-                    }
+                if result.is_pending()
+                    && let Some((ready, inspect)) = ready.take()
+                {
+                    ready.send(inspect).unwrap();
                 }
                 result
             })

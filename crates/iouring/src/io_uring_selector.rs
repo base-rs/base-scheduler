@@ -1190,15 +1190,14 @@ impl Reactor {
                     .submit_with_args(1, &types::SubmitArgs::new().timespec(&timespec))
             }
         });
-        if let Err(error) = result {
-            if error.kind() != io::ErrorKind::Interrupted
-                && !matches!(
-                    error.raw_os_error(),
-                    Some(libc::ETIME | libc::EBUSY | libc::EAGAIN)
-                )
-            {
-                return Err(error);
-            }
+        if let Err(error) = result
+            && error.kind() != io::ErrorKind::Interrupted
+            && !matches!(
+                error.raw_os_error(),
+                Some(libc::ETIME | libc::EBUSY | libc::EAGAIN)
+            )
+        {
+            return Err(error);
         }
         // Publish the completion snapshot produced by this wait before returning. Its wakeups enter the executor's ready queue without another idle turn.
         self.collect_completions()?;

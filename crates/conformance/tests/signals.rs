@@ -34,10 +34,10 @@ struct Subscription {
 }
 impl Drop for Subscription {
     fn drop(&mut self) {
-        if let Some(scheduler) = self.scheduler.upgrade() {
-            if scheduler.fault != Fault::DetachSubscription {
-                scheduler.subscriptions.lock().unwrap().remove(&self.id);
-            }
+        if let Some(scheduler) = self.scheduler.upgrade()
+            && scheduler.fault != Fault::DetachSubscription
+        {
+            scheduler.subscriptions.lock().unwrap().remove(&self.id);
         }
     }
 }

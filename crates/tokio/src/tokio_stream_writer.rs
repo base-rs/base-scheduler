@@ -124,10 +124,10 @@ impl<B: IoBuf> SocketStreamWriter for TokioStreamWriter<'_, B> {
         if let Err(error) = self.state.check_open() {
             return (Err(error), buffers);
         }
-        if self.state.is_pending() {
-            if let Err(error) = self.state.flush(cancellation).await {
-                return (Err(error), buffers);
-            }
+        if self.state.is_pending()
+            && let Err(error) = self.state.flush(cancellation).await
+        {
+            return (Err(error), buffers);
         }
         if let Err(error) = cancellation.check() {
             return (Err(error.into()), buffers);
@@ -151,10 +151,10 @@ impl<B: IoBuf> SocketStreamWriter for TokioStreamWriter<'_, B> {
         if let Err(error) = self.state.check_open() {
             return (Err(error), buffer);
         }
-        if self.state.is_pending() {
-            if let Err(error) = self.state.flush(cancellation).await {
-                return (Err(error), buffer);
-            }
+        if self.state.is_pending()
+            && let Err(error) = self.state.flush(cancellation).await
+        {
+            return (Err(error), buffer);
         }
         if let Err(error) = cancellation.check() {
             return (Err(error.into()), buffer);
