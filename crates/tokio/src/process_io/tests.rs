@@ -183,10 +183,8 @@ pub(crate) fn starting(pid: ProcessId) -> std::sync::mpsc::Receiver<()> {
     receiver
 }
 pub(crate) fn before_wait(pid: ProcessId, nonblocking: bool) {
-    if !nonblocking {
-        if let Some(sender) = STARTED.lock().unwrap().remove(&pid) {
-            sender.send(()).unwrap();
-        }
+    if !nonblocking && let Some(sender) = STARTED.lock().unwrap().remove(&pid) {
+        sender.send(()).unwrap();
     }
 }
 

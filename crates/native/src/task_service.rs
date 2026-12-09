@@ -200,10 +200,10 @@ impl Shared {
         if self.idle_workers.load(Ordering::SeqCst) == 0 {
             return;
         }
-        if let Some(worker) = self.workers.get(preferred) {
-            if worker.wake() {
-                return;
-            }
+        if let Some(worker) = self.workers.get(preferred)
+            && worker.wake()
+        {
+            return;
         }
         for worker in &self.workers {
             if worker.wake() {

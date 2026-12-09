@@ -233,10 +233,10 @@ impl<B: IoBuf> SocketStreamWriter for ReadinessSocketStreamWriter<'_, B> {
         if let Err(error) = self.check_open() {
             return (Err(error), buffers);
         }
-        if self.pending.is_some() {
-            if let Err(error) = self.wait(cancellation).await {
-                return (Err(error), buffers);
-            }
+        if self.pending.is_some()
+            && let Err(error) = self.wait(cancellation).await
+        {
+            return (Err(error), buffers);
         }
         // Every send completes synchronously within readiness, so the owned
         // sequence shares the bound path and cached registration like a
@@ -261,10 +261,10 @@ impl<B: IoBuf> SocketStreamWriter for ReadinessSocketStreamWriter<'_, B> {
         if let Err(error) = self.check_open() {
             return (Err(error), buffer);
         }
-        if self.pending.is_some() {
-            if let Err(error) = self.wait(cancellation).await {
-                return (Err(error), buffer);
-            }
+        if self.pending.is_some()
+            && let Err(error) = self.wait(cancellation).await
+        {
+            return (Err(error), buffer);
         }
         // A direct owned write completes synchronously within readiness, like a
         // borrowed write, so it shares the bound path and cached registration.

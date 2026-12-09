@@ -501,10 +501,10 @@ impl<B: IoBuf> IoUringStreamWriter<B> {
 
 impl<B: IoBuf> Drop for IoUringStreamWriter<B> {
     fn drop(&mut self) {
-        if let Some(running) = &self.running {
-            if !self.shared.ready.load(Ordering::Acquire) {
-                let _ = running.controller.send(Command::Cancel(running.state));
-            }
+        if let Some(running) = &self.running
+            && !self.shared.ready.load(Ordering::Acquire)
+        {
+            let _ = running.controller.send(Command::Cancel(running.state));
         }
     }
 }

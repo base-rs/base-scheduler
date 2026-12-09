@@ -31,10 +31,10 @@ struct Notification {
 
 impl Notification {
     fn send(&self) {
-        if !self.pending.swap(true, AtomicOrdering::AcqRel) {
-            if let Some(thread) = self.thread.get() {
-                thread.unpark();
-            }
+        if !self.pending.swap(true, AtomicOrdering::AcqRel)
+            && let Some(thread) = self.thread.get()
+        {
+            thread.unpark();
         }
     }
 

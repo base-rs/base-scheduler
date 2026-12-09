@@ -45,11 +45,11 @@ impl Calls {
         {
             let index = self.index;
             self.index += 1;
-            if let Some((failing, error)) = OPTION_FAILURE.with(|slot| slot.get()) {
-                if failing == index {
-                    OPTION_FAILURE.with(|slot| slot.take());
-                    return Err(error.into());
-                }
+            if let Some((failing, error)) = OPTION_FAILURE.with(|slot| slot.get())
+                && failing == index
+            {
+                OPTION_FAILURE.with(|slot| slot.take());
+                return Err(error.into());
             }
         }
         call()

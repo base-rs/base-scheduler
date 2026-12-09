@@ -239,11 +239,12 @@ impl<Value> State<Value> {
             }
         }
         #[cfg(feature = "sharded")]
-        if value.is_some() && (self.live == 0 || self.occupied() == self.capacity()) {
-            if let Some(publication) = &self.publication {
-                // Request assistance for empty queues or capacity pressure even when the cancelled timer's deadline is still in the future.
-                publication.lower(publication.epoch);
-            }
+        if value.is_some()
+            && (self.live == 0 || self.occupied() == self.capacity())
+            && let Some(publication) = &self.publication
+        {
+            // Request assistance for empty queues or capacity pressure even when the cancelled timer's deadline is still in the future.
+            publication.lower(publication.epoch);
         }
         value
     }
