@@ -67,15 +67,17 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
 name = "bake"
-version = "0.20.2"
+version = "0.24.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1963b930d78d5529b040d1ceab2f1d33609ec686eec9a6541cdcddfe43fd31b8"
+checksum = "b392faa54f8bdfee4e98b3e7b692ad9676604658ba61bf0b70cda25c2999d21a"
 dependencies = [
  "bake-macros",
+ "base-console",
  "linkme",
  "serde",
  "serde_json",
- "toml_edit",
+ "tracing",
+ "unicode-width",
 ]
 
 [[package]]
@@ -133,9 +135,9 @@ dependencies = [
 
 [[package]]
 name = "bake-macros"
-version = "0.20.2"
+version = "0.24.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "72934bb3e986147f6ef851d2147cf092d353b7091e9b6fb9fec46f67036abfb6"
+checksum = "16d89548ca307074bd8230738a3ba59e9df5be10e7bd6c087bc74167873e6080"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -199,6 +201,19 @@ dependencies = [
  "sha2",
  "signal-hook",
  "toml",
+]
+
+[[package]]
+name = "base-console"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "29de434bc531459bbc4a639223f691dbf3c874ff4bda6838a3fd167e7fc4d15d"
+dependencies = [
+ "serde_json",
+ "tracing",
+ "tracing-error",
+ "tracing-log",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -1505,6 +1520,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "tracing-error"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8b1581020d7a273442f5b45074a6a57d5757ad0a47dac0e9f0bd57b81936f3db"
+dependencies = [
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "tracing-log"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1550,6 +1575,12 @@ name = "unicode-properties"
 version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "993ad287eb20e8ba755312801cfe1413e0f25d604075863acaddca10b04c1833"
+
+[[package]]
+name = "unicode-width"
+version = "0.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ca718471876992059f251e33aafc334346ada08042b7661dd1fe313a9bced557"
 
 [[package]]
 name = "untrusted"
