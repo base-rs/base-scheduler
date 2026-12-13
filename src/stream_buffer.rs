@@ -229,10 +229,11 @@ impl StreamBuffer {
     /// 0.
     #[inline]
     pub fn spare_up_to(&mut self, limit: usize) -> &mut [u8] {
-        self.settle();
         let size = self.read_size(limit);
-        if self.end - self.tail < size {
-            self.make_room(size);
+        // One branch while writing a head or reading: room after the data,
+        // and no segment given after it.
+        if self.end - self.tail < size || !self.back.is_empty() {
+            self.prepare(size);
         }
         debug_assert!(self.end - self.tail >= size);
         self.initialize(self.tail + size);
@@ -249,6 +250,18 @@ impl StreamBuffer {
             .max(self.reserved)
             .min(limit.max(1))
             .min(self.read_limit)
+    }
+
+    // Before writing `size` bytes of own data: settle, unless nothing is
+    // written, and find room for them.
+    #[cold]
+    fn prepare(&mut self, size: usize) {
+        if size != 0 {
+            self.settle();
+        }
+        if self.end - self.tail < size {
+            self.make_room(size);
+        }
     }
 
     // Before own data is written: segments kept after the own data move to
@@ -495,10 +508,12 @@ impl StreamBuffer {
     /// Copy `bytes` after the data.
     #[inline]
     pub fn extend(&mut self, bytes: &[u8]) {
-        self.settle();
         let length = bytes.len();
-        if self.end - self.tail < length {
-            self.make_room(length);
+        if self.end - self.tail < length || !self.back.is_empty() {
+            if length == 0 {
+                return;
+            }
+            self.prepare(length);
         }
         self.write(bytes);
     }
@@ -603,19 +618,29 @@ impl StreamBuffer {
         SharedBytes::from_holder(Holder::Block(block), address, n)
     }
 
-    // Whether a piece of `n` bytes of stream buffer storage of `capacity`
-    // bytes is handed out shared, keeping at most about twice its length
-    // alive, rather than copied.
+    // Whether a piece of `n` bytes of the own storage, of `capacity` bytes,
+    // is handed out shared, keeping at most about twice its length alive,
+    // rather than copied: the floor keeps small pieces from small storage
+    // copies, which cost little.
     #[inline]
     fn shares(n: usize, capacity: usize) -> bool {
-        n >= SHARE_FLOOR && n.saturating_mul(SHARE_DIVISOR) >= capacity
+        n >= SHARE_FLOOR && Self::bounded(n, capacity)
     }
 
-    // A piece taken from a queue: as it is, unless it is a small piece of
-    // stream buffer storage, which is copied into a block of its own.
+    // Whether a piece of `n` bytes keeps at most about twice its length of
+    // storage of `capacity` bytes alive.
+    #[inline]
+    fn bounded(n: usize, capacity: usize) -> bool {
+        n.saturating_mul(SHARE_DIVISOR) >= capacity
+    }
+
+    // A piece taken from a queue: as it is, unless it is a small part of
+    // stream buffer storage, which is copied into a block of its own. No
+    // floor applies, so a small piece already copied into a block its size
+    // moves on without another copy.
     fn hand_out(piece: SharedBytes) -> SharedBytes {
         match piece.holder_capacity() {
-            Some(capacity) if !Self::shares(piece.len(), capacity) => {
+            Some(capacity) if !Self::bounded(piece.len(), capacity) => {
                 let block = Block::allocate(piece.len());
                 let address = block.bytes().0;
                 // SAFETY: the new block holds the piece's bytes.
@@ -640,11 +665,14 @@ impl StreamBuffer {
     }
 
     /// Take up to `limit` bytes from the front of the data: a segment, split
-    /// when it is longer, or data from the own storage. Given data is handed
-    /// out without a copy; stream buffer storage, this buffer's or another's,
-    /// is shared only when the piece is at least 512 bytes and half of the
-    /// storage, so that a piece kept alive keeps at most about twice its
-    /// length of storage, and copied otherwise. `None` when the buffer is
+    /// when it is longer, or data from the own storage, so that a piece kept
+    /// alive keeps at most about twice its length of storage. The own data is
+    /// shared when the piece is at least 512 bytes and half of the storage,
+    /// and copied otherwise; a segment that is part of a heap block or pool
+    /// slot, another buffer's storage or a pool view converted from a
+    /// `FrozenBuffer`, is shared when it is at least half of that storage,
+    /// and copied otherwise; any other given data is handed out without a
+    /// copy. `None` when the buffer is
     /// empty or `limit` is 0. A writable body that queues data takes it this
     /// way.
     pub fn take_front(&mut self, limit: usize) -> Option<SharedBytes> {
@@ -742,6 +770,10 @@ impl StreamBuffer {
     /// the own storage's data, whichever comes first.
     #[inline]
     pub fn data(&self) -> &[u8] {
+        // Nothing queued, as while reading or writing a head: the own data.
+        if self.queued == 0 {
+            return self.own();
+        }
         match self.front.front() {
             Some(front) => front,
             None if self.tail > self.head || self.back.is_empty() => self.own(),
@@ -905,11 +937,11 @@ impl StreamBuffer {
 
     /// As [`lend`](Self::lend), for a read that needs at most `limit` bytes.
     pub fn lend_up_to(&mut self, limit: usize) -> StreamBufferLoan {
-        self.settle();
         let size = self.read_size(limit);
         if size == 0 {
             return StreamBufferLoan::new(None, BytePointer::DANGLING, 0, self.tail);
         }
+        self.settle();
         // One loan at a time: an earlier one not restored keeps its storage.
         if self.lent.is_some() || self.end - self.tail < size {
             self.make_room(size);

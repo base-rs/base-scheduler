@@ -59,6 +59,51 @@ fn long_pieces_share_and_short_ones_copy() {
     assert!(!shares(&buffer, &piece));
 }
 
+// Writing nothing after a given segment, or offering no room, leaves the own
+// data unshared.
+#[test]
+fn empty_writes_after_given_data_share_nothing() {
+    let mut buffer = StreamBuffer::with_read_size(R);
+    read(&mut buffer, b"head");
+    buffer.give(SharedBytes::from(vec![1; R]));
+    buffer.extend(&[]);
+    buffer.set_read_limit(0);
+    assert!(buffer.spare().is_empty());
+    assert_eq!(buffer.lend().as_ref().len(), 0);
+    assert_eq!(buffer.shared_end, 0);
+    assert_eq!(buffer.segments().count(), 2);
+}
+
+// A small piece copied into a block of its own moves through further
+// buffers without another copy, while a small part of a large storage given
+// on is still copied.
+#[test]
+fn a_copied_piece_moves_on_without_another_copy() {
+    let mut first = StreamBuffer::with_read_size(R);
+    read(&mut first, &[4; 10]);
+    let piece = first.take_front(10).unwrap();
+    assert!(!shares(&first, &piece));
+    let address = piece.as_ptr();
+    let mut second = StreamBuffer::new().with_threshold(0);
+    second.give(piece);
+    let mut third = StreamBuffer::new().with_threshold(0);
+    third.give(second.take_front(usize::MAX).unwrap());
+    let moved = third.take_front(usize::MAX).unwrap();
+    assert_eq!(moved.as_ptr(), address);
+    assert_eq!(moved, [4; 10]);
+    // Ten bytes of a shared storage of R bytes are copied when taken.
+    let mut source = StreamBuffer::with_read_size(R);
+    read(&mut source, &vec![5; R]);
+    let whole = source.take_front(R).unwrap();
+    let mut next = StreamBuffer::new().with_threshold(0);
+    next.give(whole.clone());
+    let small = next.take_front(10).unwrap();
+    assert!(small.as_ptr() != whole.as_ptr());
+    // The rest, at least half of the storage, is shared.
+    let rest = next.take_front(usize::MAX).unwrap();
+    assert_eq!(rest.as_ptr(), whole[10..].as_ptr());
+}
+
 #[test]
 fn shared_data_is_not_overwritten_and_storage_is_reclaimed() {
     let mut buffer = StreamBuffer::with_read_size(R);
