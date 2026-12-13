@@ -3,7 +3,7 @@
 
 use crate::{
     HeapBufferPool, SharedBytes, StreamBufferLoan,
-    stream_storage::{Block, BytePointer, Holder, SlotClaim},
+    stream_storage::{Block, BytePointer, HEADER, Holder, SlotClaim},
 };
 use std::{collections::VecDeque, fmt};
 
@@ -628,10 +628,13 @@ impl StreamBuffer {
     }
 
     // Whether a piece of `n` bytes keeps at most about twice its length of
-    // storage of `capacity` bytes alive.
+    // storage of `capacity` bytes alive. A block's capacity is rounded up to
+    // a multiple of its header's 8 bytes, so a piece of up to 7 bytes copied into a block
+    // of its own is not half of it; a piece that is all of its storage but
+    // that rounding counts as all of it, so that it moves on without a copy.
     #[inline]
     fn bounded(n: usize, capacity: usize) -> bool {
-        n.saturating_mul(SHARE_DIVISOR) >= capacity
+        n.saturating_mul(SHARE_DIVISOR) >= capacity || capacity - n < HEADER
     }
 
     // A piece taken from a queue: as it is, unless it is a small part of
@@ -968,8 +971,11 @@ impl StreamBuffer {
     /// When `n` is more than the lent room.
     pub fn restore(&mut self, loan: StreamBufferLoan, n: usize) {
         assert!(n <= loan.length, "restored past the lent room");
-        // Segments given since the loan precede what was read into it.
-        self.settle();
+        // Segments given since the loan precede what was read into it;
+        // restoring nothing writes nothing after them.
+        if n > 0 {
+            self.settle();
+        }
         if let Some(holder) = &loan.holder
             && self.lent == Some(loan.offset)
             && self.tail == loan.offset

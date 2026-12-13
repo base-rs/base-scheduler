@@ -74,23 +74,47 @@ fn empty_writes_after_given_data_share_nothing() {
     assert_eq!(buffer.segments().count(), 2);
 }
 
+// Restoring nothing after a given segment shares nothing, and still ends the
+// loan in place.
+#[test]
+fn restoring_nothing_after_given_data_shares_nothing() {
+    let mut buffer = StreamBuffer::with_read_size(R);
+    read(&mut buffer, b"head");
+    let loan = buffer.lend();
+    buffer.give(SharedBytes::from(vec![1; R]));
+    buffer.restore(loan, 0);
+    assert_eq!(buffer.shared_end, 0);
+    assert!(buffer.lent.is_none());
+    assert_eq!(buffer.segments().count(), 2);
+    // Writing after the given data then shares the head, as it must.
+    read(&mut buffer, b"tail");
+    let data: Vec<u8> = buffer.segments().flatten().copied().collect();
+    let mut expected = b"head".to_vec();
+    expected.extend(vec![1; R]);
+    expected.extend(b"tail");
+    assert_eq!(data, expected);
+}
+
 // A small piece copied into a block of its own moves through further
 // buffers without another copy, while a small part of a large storage given
 // on is still copied.
 #[test]
 fn a_copied_piece_moves_on_without_another_copy() {
-    let mut first = StreamBuffer::with_read_size(R);
-    read(&mut first, &[4; 10]);
-    let piece = first.take_front(10).unwrap();
-    assert!(!shares(&first, &piece));
-    let address = piece.as_ptr();
-    let mut second = StreamBuffer::new().with_threshold(0);
-    second.give(piece);
-    let mut third = StreamBuffer::new().with_threshold(0);
-    third.give(second.take_front(usize::MAX).unwrap());
-    let moved = third.take_front(usize::MAX).unwrap();
-    assert_eq!(moved.as_ptr(), address);
-    assert_eq!(moved, [4; 10]);
+    // Every length, including those below a block's 8-byte rounding.
+    for length in 1..=10 {
+        let mut first = StreamBuffer::with_read_size(R);
+        read(&mut first, &vec![4; length]);
+        let piece = first.take_front(length).unwrap();
+        assert!(!shares(&first, &piece));
+        let address = piece.as_ptr();
+        let mut second = StreamBuffer::new().with_threshold(0);
+        second.give(piece);
+        let mut third = StreamBuffer::new().with_threshold(0);
+        third.give(second.take_front(usize::MAX).unwrap());
+        let moved = third.take_front(usize::MAX).unwrap();
+        assert_eq!(moved.as_ptr(), address, "{length} bytes copied again");
+        assert_eq!(moved, vec![4; length]);
+    }
     // Ten bytes of a shared storage of R bytes are copied when taken.
     let mut source = StreamBuffer::with_read_size(R);
     read(&mut source, &vec![5; R]);

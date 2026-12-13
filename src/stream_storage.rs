@@ -66,7 +66,7 @@ struct Header {
     units: u32,
 }
 
-const HEADER: usize = size_of::<Header>();
+pub(crate) const HEADER: usize = size_of::<Header>();
 
 // Blocks are allocated as vectors of header-sized units, so that the standard
 // allocator's growth, shrinking and failure handling apply: the last unit is
