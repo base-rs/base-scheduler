@@ -4,23 +4,19 @@
 //! What a piece taken from a stream buffer keeps alive, counted by an
 //! allocator: a small piece is copied, whether it was the buffer's own data
 //! or a segment of its storage shared to keep data in order, so it never
-//! holds the buffer's storage. The allocator counts live bytes, so this is
-//! its own test binary, and its cases run one at a time.
+//! holds the buffer's storage. The allocator counts the process's live bytes,
+//! so this is its own test binary with one test, which runs the cases in
+//! turn while nothing else in the binary allocates.
 
 use base_scheduler::{HeapBufferPool, SharedBytes, StreamBuffer};
 use std::{
     alloc::{GlobalAlloc, Layout, System},
-    sync::{
-        Mutex,
-        atomic::{AtomicUsize, Ordering},
-    },
+    sync::atomic::{AtomicUsize, Ordering},
 };
 
 struct Counting;
 
 static LIVE: AtomicUsize = AtomicUsize::new(0);
-// The cases share the count, so they run one at a time.
-static SERIAL: Mutex<()> = Mutex::new(());
 
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
@@ -51,9 +47,7 @@ fn kept(mut buffer: StreamBuffer, take: impl FnOnce(&mut StreamBuffer) -> Shared
     kept
 }
 
-#[test]
 fn a_small_piece_of_own_data_keeps_little_alive() {
-    let _serial = SERIAL.lock().unwrap();
     let mut buffer = StreamBuffer::new();
     buffer.reserve(1 << 20);
     buffer.extend(&[7; 10]);
@@ -63,9 +57,7 @@ fn a_small_piece_of_own_data_keeps_little_alive() {
     assert!(kept < 256, "{kept} bytes kept by 10");
 }
 
-#[test]
 fn a_small_piece_of_shared_own_data_keeps_little_alive() {
-    let _serial = SERIAL.lock().unwrap();
     let mut buffer = StreamBuffer::new();
     buffer.extend(&[7; 1]);
     buffer.give(SharedBytes::from(vec![8; StreamBuffer::READ_SIZE]));
@@ -76,9 +68,23 @@ fn a_small_piece_of_shared_own_data_keeps_little_alive() {
     assert!(kept < 256, "{kept} bytes kept by 1");
 }
 
-#[test]
+fn a_small_piece_taken_through_two_buffers_keeps_little_alive() {
+    let before = LIVE.load(Ordering::Relaxed);
+    let mut first = StreamBuffer::new();
+    first.extend(&[7; 16 * 1024]);
+    let whole = first.take_front(usize::MAX).unwrap();
+    let mut second = StreamBuffer::new().with_threshold(0);
+    second.give(whole);
+    let mut third = StreamBuffer::new().with_threshold(0);
+    third.give(second.take_front(10).unwrap());
+    let piece = third.take_front(10).unwrap();
+    drop((first, second, third));
+    let kept = LIVE.load(Ordering::Relaxed).saturating_sub(before);
+    assert_eq!(piece, [7; 10]);
+    assert!(kept < 256, "{kept} bytes kept by 10");
+}
+
 fn a_small_pooled_piece_holds_no_slot() {
-    let _serial = SERIAL.lock().unwrap();
     let pool = HeapBufferPool::new(1, StreamBuffer::READ_SIZE).unwrap();
     let mut buffer = StreamBuffer::new().with_pool(pool.clone());
     buffer.extend(&[7; 3]);
@@ -88,4 +94,12 @@ fn a_small_pooled_piece_holds_no_slot() {
     drop(buffer);
     assert_eq!(piece, [7; 3]);
     assert!(pool.try_acquire().is_some(), "a 3-byte piece held the slot");
+}
+
+#[test]
+fn small_pieces_keep_little_alive() {
+    a_small_piece_of_own_data_keeps_little_alive();
+    a_small_piece_of_shared_own_data_keeps_little_alive();
+    a_small_piece_taken_through_two_buffers_keeps_little_alive();
+    a_small_pooled_piece_holds_no_slot();
 }
