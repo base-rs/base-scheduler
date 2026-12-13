@@ -18,6 +18,12 @@ impl FrozenBuffer {
         Self { slab, index, range }
     }
 
+    // Give up this view's slot claim, without releasing it, to a new owner.
+    pub(crate) fn into_claim(self) -> (NonNull<Slab>, usize, Range<usize>) {
+        let frozen = std::mem::ManuallyDrop::new(self);
+        (frozen.slab, frozen.index, frozen.range.clone())
+    }
+
     /// Retain an independently owned range without copying payload bytes or allocating a reference-count wrapper.
     pub fn view(&self, range: impl RangeBounds<usize>) -> BufferSlice<Self> {
         self.clone().slice(range)

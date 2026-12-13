@@ -47,7 +47,7 @@ const COUNT_LIMIT: usize = isize::MAX as usize;
 #[cfg(test)]
 const COUNT_LIMIT: usize = 128;
 
-// Each physical slot has one persistent strong ownership claim. Its availability bit, mutable lease, or complete group of frozen views owns that claim. Pool handles retain a separate owner while acquisition is possible. Closing the pool retires idle claims; outstanding leases retire theirs when returned.
+// Each physical slot has one persistent strong ownership claim. Its availability bit, mutable lease, or complete group of holders counted in `readers` owns that claim. The group is frozen views, and at most one stream buffer that took the slot by freezing a lease: it writes only after the ranges it shared with the group's other holders, and reuses those ranges only once `readers` shows it is the last holder. The slot returns when the group's last holder drops. Pool handles retain a separate owner while acquisition is possible. Closing the pool retires idle claims; outstanding leases retire theirs when returned.
 pub(crate) struct Slab {
     pub(crate) slots: Box<[Slot]>,
     bytes: Box<[UnsafeCell<u8>]>,
@@ -60,7 +60,7 @@ pub(crate) struct Slab {
     alignment: usize,
 }
 
-// SAFETY: A set availability bit, one mutable lease, or immutable views counted in readers exclusively owns each slot. Only the mutable lease can mutate bytes. Clearing an availability bit acquires the final owner's release before accessing that slot. Slots and the byte slab never move or resize.
+// SAFETY: A set availability bit, one mutable lease, or the holders counted in readers exclusively owns each slot. Only the mutable lease, or a stream buffer among the counted holders, can mutate bytes, and the stream buffer only bytes no other holder can reach. Clearing an availability bit acquires the final owner's release before accessing that slot. Slots and the byte slab never move or resize.
 unsafe impl Sync for Slab {}
 
 impl HeapBufferPool {
@@ -227,6 +227,11 @@ impl Drop for PoolWaiter<'_> {
 }
 
 impl Slab {
+    /// The usable length of each slot.
+    pub(crate) fn size(&self) -> usize {
+        self.size
+    }
+
     pub(crate) fn pointer(&self, index: usize) -> *mut u8 {
         assert!(index < self.slots.len());
         // SAFETY: Every slot's complete payload fits in this stable allocation. UnsafeCell permits mutation of the individually leased range without forming a mutable reference covering other slots.

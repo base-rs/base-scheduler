@@ -1,11 +1,29 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-use crate::{Lent, Shared};
-use std::{collections::VecDeque, fmt, ptr::NonNull, sync::Arc};
+use crate::{
+    HeapBufferPool, SharedBytes, StreamBufferLoan,
+    stream_storage::{Block, BytePointer, Holder, SlotClaim},
+};
+use std::{collections::VecDeque, fmt};
 
-/// A reusable buffer for a stream's data, which its owner keeps across reads
-/// and writes: [`Shared`] segments, followed by the data in its own storage.
+// Own data taken with `take_front` is shared only when the piece is at least
+// this long and at least this fraction, as a divisor, of its storage, so that
+// a shared piece keeps alive at most about twice its own length; shorter
+// pieces are copied. Set by measurement; see design/buffers.md.
+const SHARE_FLOOR: usize = 512;
+const SHARE_DIVISOR: usize = 2;
+
+// The segment queue keeps room for this many segments when cleared.
+const QUEUE_KEPT: usize = 8;
+
+/// A reusable buffer for the data of a sequential byte source, which its
+/// owner keeps across reads and writes: [`SharedBytes`] segments, followed by
+/// the data in its own storage.
+///
+/// Any sequential source or sink of bytes can use it: a socket stream
+/// reader's `read_into`, a pipe or file read, a TLS session, or a protocol
+/// body; it is not tied to any reader type.
 ///
 /// Producers add to the back: they read into [`spare`](Self::spare) and record
 /// what they read with [`filled`](Self::filled), copy with
@@ -16,23 +34,34 @@ use std::{collections::VecDeque, fmt, ptr::NonNull, sync::Arc};
 /// time, with [`data`](Self::data) and [`advance`](Self::advance), send every
 /// segment at once from [`segments`](Self::segments), or keep data beyond the
 /// buffer's next use with [`take_front`](Self::take_front), which shares the
-/// own storage's data rather than copying it.
+/// own storage's data or copies it, at the buffer's choice, so that a small
+/// piece kept long does not keep much more storage alive.
 ///
-/// The own storage is read into [`READ_SIZE`](Self::READ_SIZE) bytes at a time
-/// unless its owner sets another size. It is reused in place while nothing
-/// shares it; once data it holds is shared, the buffer writes only after that
-/// data, and moves to new storage when it needs room it cannot reuse, leaving
-/// the shared data with its holders. Its spare room can also be
-/// [lent](Self::lend) to an owned read, as completion-based I/O requires.
+/// The own storage is a heap allocation, or a slot of a [`HeapBufferPool`]
+/// given with [`with_pool`](Self::with_pool). It is read into
+/// [`READ_SIZE`](Self::READ_SIZE) bytes at a time unless its owner sets
+/// another size, and reused in place while nothing else holds it; once data it
+/// holds is shared, the buffer writes only after that data, and moves to new
+/// storage when it needs room it cannot reuse, leaving the shared data with
+/// its holders. Its spare room can also be [lent](Self::lend) to an owned
+/// read, as completion-based I/O requires, and [restored](Self::restore)
+/// once the read completes.
+///
+/// A pool's [`FrozenBuffer`](crate::FrozenBuffer) and
+/// [`BufferSlice`](crate::BufferSlice) are views typed by their storage;
+/// data a stream buffer hands out is a `SharedBytes` whatever its storage,
+/// and a `FrozenBuffer` converts into one without an allocation. A
+/// [`ReceiveBuffer`](crate::ReceiveBuffer) is one owned read's chunk; a
+/// stream buffer keeps reading after the data it holds.
 ///
 /// ```rust
-/// use base_scheduler::{Buffer, Shared};
+/// use base_scheduler::{SharedBytes, StreamBuffer};
 ///
-/// let mut buffer = Buffer::new();
+/// let mut buffer = StreamBuffer::new();
 /// let spare = buffer.spare();
 /// spare[..5].copy_from_slice(b"hello");
 /// buffer.filled(5);
-/// buffer.give(Shared::from_static(&[b'!'; 32 * 1024]));
+/// buffer.give(SharedBytes::from_static(&[b'!'; 32 * 1024]));
 /// assert_eq!(buffer.len(), 5 + 32 * 1024);
 /// assert_eq!(buffer.data(), b"hello");
 /// buffer.advance(5);
@@ -40,15 +69,20 @@ use std::{collections::VecDeque, fmt, ptr::NonNull, sync::Arc};
 /// buffer.advance(32 * 1024);
 /// assert!(buffer.is_empty());
 /// ```
-pub struct Buffer {
+pub struct StreamBuffer {
     // Segments before the own storage's data, in order; none is empty.
-    queue: VecDeque<Shared>,
+    queue: VecDeque<SharedBytes>,
     // The length of the queue's data.
     queued: usize,
-    storage: Storage,
+    // The own storage. Others hold it only while `shared_end > 0`, for the
+    // ranges shared, or while `lent` is set, for the one loan.
+    storage: Option<Holder>,
     // The storage's first byte, through which the buffer reads and writes it,
-    // without borrowing the storage as a whole while other owners share it.
-    base: NonNull<u8>,
+    // without a reference to the storage as a whole.
+    base: BytePointer,
+    capacity: usize,
+    // The storage before this offset is initialized.
+    initialized: usize,
     // The end of the room the buffer may write: the storage's length, or the
     // start of room lent to an owned read.
     end: usize,
@@ -60,6 +94,9 @@ pub struct Buffer {
     shared_end: usize,
     // Where room lent to an owned read starts, until it is restored.
     lent: Option<usize>,
+    // What `filled` may still record of the last spare room offered.
+    offered: usize,
+    pool: Option<HeapBufferPool>,
     read_size: usize,
     // What one read may add, which a flow-controlled owner sets per read.
     read_limit: usize,
@@ -69,53 +106,31 @@ pub struct Buffer {
     threshold: usize,
 }
 
-// The own storage, initialized throughout. Shared once any of its data is.
-enum Storage {
-    Unique(Vec<u8>),
-    Shared(Arc<Vec<u8>>),
-}
-
-impl Storage {
-    #[inline]
-    fn len(&self) -> usize {
-        match self {
-            Self::Unique(storage) => storage.len(),
-            Self::Shared(storage) => storage.len(),
-        }
-    }
-}
-
-// SAFETY: the buffer owns its storage, or shares it through an `Arc` whose
-// holders only read ranges the buffer no longer writes; the address is only
-// used through the buffer's own borrows, so the buffer may be sent and shared
-// as its storage and segments may.
-unsafe impl Send for Buffer {}
-// SAFETY: as for `Send`; a shared borrow of the buffer only reads.
-unsafe impl Sync for Buffer {}
-
-impl Default for Buffer {
+impl Default for StreamBuffer {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl From<Vec<u8>> for Buffer {
-    /// A buffer holding `data` without a copy, as a producer gives it.
+impl From<Vec<u8>> for StreamBuffer {
+    /// A buffer holding `data` without a copy, as a producer gives it, with a
+    /// threshold of 0, so that it keeps whatever else it is given too.
     fn from(data: Vec<u8>) -> Self {
-        Self::from(Shared::from(data))
+        Self::from(SharedBytes::from(data))
     }
 }
 
-impl From<Shared> for Buffer {
-    /// A buffer holding `data` without a copy, as a producer gives it.
-    fn from(data: Shared) -> Self {
+impl From<SharedBytes> for StreamBuffer {
+    /// A buffer holding `data` without a copy, as a producer gives it, with a
+    /// threshold of 0, so that it keeps whatever else it is given too.
+    fn from(data: SharedBytes) -> Self {
         let mut buffer = Self::new().with_threshold(0);
         buffer.give(data);
         buffer
     }
 }
 
-impl Buffer {
+impl StreamBuffer {
     /// The default read size, which is also the default threshold for keeping
     /// given data without a copy.
     pub const READ_SIZE: usize = 16 * 1024;
@@ -138,13 +153,17 @@ impl Buffer {
         Self {
             queue: VecDeque::new(),
             queued: 0,
-            storage: Storage::Unique(Vec::new()),
-            base: NonNull::dangling(),
+            storage: None,
+            base: BytePointer::DANGLING,
+            capacity: 0,
+            initialized: 0,
             end: 0,
             head: 0,
             tail: 0,
             shared_end: 0,
             lent: None,
+            offered: 0,
+            pool: None,
             read_size,
             read_limit: usize::MAX,
             reserved: 0,
@@ -161,6 +180,16 @@ impl Buffer {
         self
     }
 
+    /// Take storage from `pool` when the room needed fits one of its slots
+    /// and a slot is free, without waiting; otherwise, and for room larger
+    /// than a slot, allocate from the heap. The buffer returns its slot to
+    /// the pool when [cleared](Self::clear) or dropped, once nothing it
+    /// shared or lent holds the slot.
+    pub fn with_pool(mut self, pool: HeapBufferPool) -> Self {
+        self.pool = Some(pool);
+        self
+    }
+
     // The own data.
     #[inline]
     fn own(&self) -> &[u8] {
@@ -168,7 +197,7 @@ impl Buffer {
         // segment shares, since sharing moves `head` past what it shares, and
         // which no lent room covers, since lent room starts at `tail`.
         unsafe {
-            std::slice::from_raw_parts(self.base.as_ptr().add(self.head), self.tail - self.head)
+            std::slice::from_raw_parts(self.base.add(self.head).as_ptr(), self.tail - self.head)
         }
     }
 
@@ -176,7 +205,7 @@ impl Buffer {
     fn own_mut(&mut self) -> &mut [u8] {
         // SAFETY: as for `own`, borrowed exclusively through the buffer.
         unsafe {
-            std::slice::from_raw_parts_mut(self.base.as_ptr().add(self.head), self.tail - self.head)
+            std::slice::from_raw_parts_mut(self.base.add(self.head).as_ptr(), self.tail - self.head)
         }
     }
 
@@ -198,9 +227,12 @@ impl Buffer {
         if self.end - self.tail < size {
             self.make_room(size);
         }
-        // SAFETY: `make_room` left at least `size` bytes of initialized room
-        // after the data, which nothing shares or borrows.
-        unsafe { std::slice::from_raw_parts_mut(self.base.as_ptr().add(self.tail), size) }
+        debug_assert!(self.end - self.tail >= size);
+        self.initialize(self.tail + size);
+        self.offered = size;
+        // SAFETY: there are `size` initialized bytes of room after the data,
+        // which nothing shares or borrows.
+        unsafe { std::slice::from_raw_parts_mut(self.base.add(self.tail).as_ptr(), size) }
     }
 
     // What one read offers, for a producer needing at most `limit` bytes.
@@ -212,15 +244,34 @@ impl Buffer {
             .min(self.read_limit)
     }
 
-    /// Record that `n` bytes were written at the start of
-    /// [`spare`](Self::spare).
+    // Initialize the room before `until`, which is within the room the buffer
+    // may write; the bytes before `initialized` already are.
+    #[inline]
+    fn initialize(&mut self, until: usize) {
+        if until > self.initialized {
+            // SAFETY: `initialized..until` lies after the data, within `end`.
+            unsafe {
+                std::ptr::write_bytes(
+                    self.base.add(self.initialized).as_ptr(),
+                    0,
+                    until - self.initialized,
+                );
+            }
+            self.initialized = until;
+        }
+    }
+
+    /// Record that `n` bytes were written at the start of the room the last
+    /// [`spare`](Self::spare) offered.
     ///
     /// # Panics
     ///
-    /// When `n` is more than the spare room.
+    /// When `n` is more than what remains of that room, or the buffer changed
+    /// since it was offered.
     #[inline]
     pub fn filled(&mut self, n: usize) {
-        assert!(n <= self.end - self.tail, "filled past the spare room");
+        assert!(n <= self.offered, "filled past the spare room");
+        self.offered -= n;
         self.tail += n;
     }
 
@@ -228,25 +279,28 @@ impl Buffer {
     // holds it, so shared ranges and lent room are no longer read or written.
     #[inline]
     fn reclaim(&mut self) -> bool {
+        // Others hold the storage only for shared ranges or the one loan.
         if self.shared_end == 0 && self.lent.is_none() {
+            debug_assert!(self.storage.as_ref().is_none_or(Holder::is_unique));
             return true;
         }
-        if let Storage::Shared(storage) = &mut self.storage
-            && Arc::get_mut(storage).is_some()
+        if let Some(storage) = &self.storage
+            && storage.is_unique()
         {
             self.shared_end = 0;
             self.lent = None;
-            self.end = storage.len();
+            self.end = self.capacity;
             return true;
         }
         false
     }
 
     // Room for `room` bytes after the own data: moving the data to the front
-    // of what the buffer may write, growing unique storage in place, or else
-    // moving the data to new storage.
+    // of what the buffer may write, growing a unique heap block in place, or
+    // else moving the data to new storage.
     #[cold]
     fn make_room(&mut self, room: usize) {
+        self.offered = 0;
         let reclaimed = self.reclaim();
         if !reclaimed && self.lent.is_some() {
             // Room lent and not restored stays with its reader.
@@ -260,8 +314,8 @@ impl Buffer {
             // from `floor`, and `copy` allows them to overlap.
             unsafe {
                 std::ptr::copy(
-                    self.base.as_ptr().add(self.head),
-                    self.base.as_ptr().add(floor),
+                    self.base.add(self.head).as_ptr(),
+                    self.base.add(floor).as_ptr(),
                     length,
                 );
             }
@@ -271,33 +325,27 @@ impl Buffer {
         if self.end - self.tail >= room {
             return;
         }
-        let needed = self.tail + room;
-        if floor != 0 {
+        let needed = self.tail.checked_add(room).expect("buffer size overflow");
+        if floor == 0
+            && let Some(Holder::Block(block)) = &mut self.storage
+        {
+            // Grown as a vector grows, so that data added in small pieces
+            // grows the storage in few steps; no further than `shrink` keeps,
+            // so that emptying the buffer does not shrink what the next read
+            // grows again.
+            let kept = self
+                .read_size
+                .saturating_mul(2)
+                .max(self.reserved.max(self.retained));
+            block.resize(needed.max(self.capacity.saturating_mul(2).min(kept)));
+            self.base = block.bytes();
+            self.capacity = block.capacity();
+            self.end = self.capacity;
+        } else if self.storage.is_none() {
+            // A new buffer's first storage is what was asked for.
+            self.relocate(needed);
+        } else {
             self.replace(room);
-            return;
-        }
-        // Grown as a vector grows, and initialized to its capacity, so that
-        // data added in small pieces grows the storage in few steps; new
-        // storage is allocated as asked. No further than `shrink` keeps, so
-        // that emptying the buffer does not shrink what the next read grows
-        // again.
-        let kept = self
-            .read_size
-            .saturating_mul(2)
-            .max(self.reserved.max(self.retained));
-        let storage = self.unique_storage();
-        storage.reserve(needed - storage.len());
-        storage.resize(storage.capacity().min(kept).max(needed), 0);
-        let (base, end) = (storage.as_mut_ptr(), storage.len());
-        self.base = NonNull::new(base).expect("allocated storage");
-        self.end = end;
-    }
-
-    // The storage as a vector, once `reclaim` found nothing else holds it.
-    fn unique_storage(&mut self) -> &mut Vec<u8> {
-        match &mut self.storage {
-            Storage::Unique(storage) => storage,
-            Storage::Shared(storage) => Arc::get_mut(storage).expect("unique storage"),
         }
     }
 
@@ -305,22 +353,73 @@ impl Buffer {
     // and at least the read size, leaving the old storage to whoever shares
     // or borrows it.
     fn replace(&mut self, room: usize) {
-        let length = self.tail - self.head;
-        let size = (length + room).max(self.read_size.max(self.reserved));
-        let mut storage = vec![0; size];
-        storage[..length].copy_from_slice(self.own());
-        self.adopt(storage, length);
+        let size = (self.tail - self.head)
+            .checked_add(room)
+            .expect("buffer size overflow")
+            .max(self.read_size.max(self.reserved));
+        self.relocate(size);
     }
 
-    // Use `storage` as the own storage, holding `length` bytes of data.
-    fn adopt(&mut self, mut storage: Vec<u8>, length: usize) {
-        self.base = NonNull::new(storage.as_mut_ptr()).expect("allocated storage");
-        self.end = storage.len();
-        self.storage = Storage::Unique(storage);
+    // New storage of at least `size` bytes: a free pool slot when one fits,
+    // or a heap block; its initialized length.
+    fn allocate(&self, size: usize) -> (Holder, usize) {
+        if let Some(pool) = &self.pool
+            && size <= pool.buffer_size()
+            && let Some(lease) = pool.try_acquire()
+        {
+            // Freezing makes the buffer the slot's first counted holder.
+            let (slab, index, _) = lease.freeze().into_claim();
+            let slot = SlotClaim::new(slab, index);
+            let capacity = slot.capacity();
+            return (Holder::Slot(slot), capacity);
+        }
+        (Holder::Block(Block::allocate(size)), 0)
+    }
+
+    // Move the own data to new storage of at least `size` bytes.
+    fn relocate(&mut self, size: usize) {
+        let length = self.tail - self.head;
+        let (storage, initialized) = self.allocate(size);
+        // SAFETY: the new storage holds at least `size >= length` bytes,
+        // nothing else reaches it, and the old data stays valid until the old
+        // storage is dropped below.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                self.base.add(self.head).as_ptr(),
+                storage.bytes().0.as_ptr(),
+                length,
+            );
+        }
+        self.adopt(storage, initialized.max(length), length);
+    }
+
+    // Use `storage` as the own storage, holding `length` bytes of data, with
+    // `initialized` bytes initialized.
+    fn adopt(&mut self, storage: Holder, initialized: usize, length: usize) {
+        self.base = storage.bytes();
+        self.capacity = storage.capacity();
+        self.storage = Some(storage);
+        self.initialized = initialized;
+        self.end = self.capacity;
         self.head = 0;
         self.tail = length;
         self.shared_end = 0;
         self.lent = None;
+        self.offered = 0;
+    }
+
+    // Let the storage go, holding no data.
+    fn release_storage(&mut self) {
+        self.storage = None;
+        self.base = BytePointer::DANGLING;
+        self.capacity = 0;
+        self.initialized = 0;
+        self.end = 0;
+        self.head = 0;
+        self.tail = 0;
+        self.shared_end = 0;
+        self.lent = None;
+        self.offered = 0;
     }
 
     // The own data is now empty: start again at the front of the storage
@@ -330,6 +429,7 @@ impl Buffer {
     // every message.
     #[inline]
     fn emptied(&mut self) {
+        self.offered = 0;
         if self.shared_end == 0 && self.lent.is_none() {
             self.head = 0;
             self.tail = 0;
@@ -348,18 +448,19 @@ impl Buffer {
     fn shrink(&mut self) {
         if !self.reclaim() {
             // Others hold the storage; it goes once they let it go.
-            self.adopt(Vec::new(), 0);
+            self.release_storage();
             return;
         }
         self.head = 0;
         self.tail = 0;
-        let keep = self.read_size.max(self.reserved.max(self.retained));
-        let storage = self.unique_storage();
-        storage.truncate(keep);
-        storage.shrink_to(keep);
-        let (base, end) = (storage.as_mut_ptr(), storage.len());
-        self.base = NonNull::new(base).expect("allocated storage");
-        self.end = end;
+        if let Some(Holder::Block(block)) = &mut self.storage {
+            let keep = self.read_size.max(self.reserved.max(self.retained));
+            block.resize(keep);
+            self.base = block.bytes();
+            self.capacity = block.capacity();
+            self.end = self.capacity;
+            self.initialized = self.initialized.min(self.capacity);
+        }
     }
 
     /// Copy `bytes` after the data.
@@ -369,34 +470,34 @@ impl Buffer {
         if self.end - self.tail < length {
             self.make_room(length);
         }
-        // SAFETY: there is room for `length` bytes after the data, which
-        // nothing shares or borrows, and `bytes` cannot be in that room while
-        // the buffer is borrowed exclusively.
+        self.write(bytes);
+    }
+
+    // Copy `bytes` into the room after the data, which holds them.
+    #[inline(always)]
+    fn write(&mut self, bytes: &[u8]) {
+        debug_assert!(self.end - self.tail >= bytes.len());
+        // SAFETY: there is room for the bytes after the data, which nothing
+        // shares or borrows, and `bytes` cannot be in that room while the
+        // buffer is borrowed exclusively.
         unsafe {
             std::ptr::copy_nonoverlapping(
                 bytes.as_ptr(),
-                self.base.as_ptr().add(self.tail),
-                length,
+                self.base.add(self.tail).as_ptr(),
+                bytes.len(),
             );
         }
-        self.tail += length;
+        self.tail += bytes.len();
+        self.initialized = self.initialized.max(self.tail);
+        self.offered = 0;
     }
 
     // Copy small data after the data when it has room, the batching case,
     // reporting whether it did.
     #[inline(always)]
     fn batch(&mut self, bytes: &[u8]) -> bool {
-        let length = bytes.len();
-        if length < self.threshold && self.end - self.tail >= length {
-            // SAFETY: as for `extend`.
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    bytes.as_ptr(),
-                    self.base.as_ptr().add(self.tail),
-                    length,
-                );
-            }
-            self.tail += length;
+        if bytes.len() < self.threshold && self.end - self.tail >= bytes.len() {
+            self.write(bytes);
             return true;
         }
         false
@@ -407,7 +508,7 @@ impl Buffer {
     /// storage otherwise. Data in the own storage before it is shared into a
     /// segment first, without a copy, so the data stays in order.
     #[inline]
-    pub fn give(&mut self, data: impl Into<Shared>) {
+    pub fn give(&mut self, data: impl Into<SharedBytes>) {
         let data = data.into();
         if !self.batch(&data) {
             self.keep(data);
@@ -417,13 +518,13 @@ impl Buffer {
     /// As [`give`](Self::give), cloning the handle only when the buffer keeps
     /// it, so that small data is copied without touching the handle.
     #[inline]
-    pub fn give_ref(&mut self, data: &Shared) {
+    pub fn give_ref(&mut self, data: &SharedBytes) {
         if !self.batch(data) {
             self.keep(data.clone());
         }
     }
 
-    fn keep(&mut self, data: Shared) {
+    fn keep(&mut self, data: SharedBytes) {
         let length = data.len();
         if length == 0 {
             return;
@@ -441,32 +542,36 @@ impl Buffer {
         self.queue.push_back(data);
     }
 
-    // The storage, shared from now on: a handle to it.
-    fn shared_storage(&mut self) -> Arc<Vec<u8>> {
-        // Moving the vector into the `Arc` does not move its bytes.
-        let storage = match std::mem::replace(&mut self.storage, Storage::Unique(Vec::new())) {
-            Storage::Unique(storage) => Arc::new(storage),
-            Storage::Shared(storage) => storage,
-        };
-        self.storage = Storage::Shared(storage.clone());
-        storage
-    }
-
     // The first `n` bytes of the own data, shared without a copy.
-    fn share(&mut self, n: usize) -> Shared {
-        let storage = self.shared_storage();
+    fn share(&mut self, n: usize) -> SharedBytes {
+        let holder = self.storage.as_ref().expect("storage holding data").share();
         // SAFETY: `head` is within the storage.
-        let address = unsafe { self.base.as_ptr().add(self.head) };
+        let address = unsafe { self.base.add(self.head) };
         self.head += n;
         self.shared_end = self.head;
-        Shared::from_storage(storage, address, n)
+        self.offered = 0;
+        SharedBytes::from_holder(holder, address, n)
     }
 
-    /// Take up to `limit` bytes from the front of the data without a copy: a
-    /// segment, split when it is longer, or the own storage's data, which is
-    /// shared. `None` when the buffer is empty or `limit` is 0. A writable
+    // The first `n` bytes of the own data, copied into a block of their own.
+    fn copy_front(&mut self, n: usize) -> SharedBytes {
+        let block = Block::allocate(n);
+        let address = block.bytes().0;
+        // SAFETY: the new block holds `n` bytes, which the own data has.
+        unsafe {
+            std::ptr::copy_nonoverlapping(self.base.add(self.head).as_ptr(), address.as_ptr(), n);
+        }
+        self.head += n;
+        SharedBytes::from_holder(Holder::Block(block), address, n)
+    }
+
+    /// Take up to `limit` bytes from the front of the data: a segment, split
+    /// when it is longer, without a copy, or data from the own storage,
+    /// which the buffer shares or copies at its choice, sharing only pieces
+    /// long enough that the storage they keep alive is not much larger than
+    /// they are. `None` when the buffer is empty or `limit` is 0. A writable
     /// body that queues data takes it this way.
-    pub fn take_front(&mut self, limit: usize) -> Option<Shared> {
+    pub fn take_front(&mut self, limit: usize) -> Option<SharedBytes> {
         if limit == 0 {
             return None;
         }
@@ -482,7 +587,12 @@ impl Buffer {
         if self.tail == self.head {
             return None;
         }
-        let taken = self.share((self.tail - self.head).min(limit));
+        let n = (self.tail - self.head).min(limit);
+        let taken = if n >= SHARE_FLOOR && n.saturating_mul(SHARE_DIVISOR) >= self.capacity {
+            self.share(n)
+        } else {
+            self.copy_front(n)
+        };
         if self.head == self.tail {
             self.emptied();
         }
@@ -515,10 +625,18 @@ impl Buffer {
     /// Limit what [`spare`](Self::spare) offers, as a flow-controlled writer
     /// limits a read to its credit, without changing the read size; 0 means
     /// not to read. Given data is not limited, so such a writer sends at most
-    /// its credit and keeps the rest. The limit stays until it is set again.
+    /// its credit and keeps the rest. The limit stays, through
+    /// [`clear`](Self::clear), until its owner sets it again, to `usize::MAX`
+    /// for none.
     #[inline]
     pub fn set_read_limit(&mut self, limit: usize) {
         self.read_limit = limit;
+    }
+
+    /// The current read limit, `usize::MAX` when there is none.
+    #[inline]
+    pub fn read_limit(&self) -> usize {
+        self.read_limit
     }
 
     /// Keep up to `room` bytes of the own storage when it shrinks, so that an
@@ -531,7 +649,7 @@ impl Buffer {
     /// The length of the own storage, which the buffer keeps between uses.
     #[inline]
     pub fn capacity(&self) -> usize {
-        self.storage.len()
+        self.capacity
     }
 
     /// The length of all the data.
@@ -558,15 +676,15 @@ impl Buffer {
 
     /// All the data, contiguous and mutable: gathered into new own storage
     /// first when it is in several segments, or shared with others. A single
-    /// vector given to the buffer, which nothing else shares, is changed in
-    /// place.
+    /// segment that is the only holder of its bytes, such as a vector given
+    /// to the buffer, is changed in place.
     pub fn data_mut(&mut self) -> &mut [u8] {
         if self.queued != 0 {
             if self.tail == self.head
                 && self.queue.len() == 1
                 && self.queue[0].as_mut_slice().is_some()
             {
-                return self.queue[0].as_mut_slice().expect("an unshared vector");
+                return self.queue[0].as_mut_slice().expect("an unshared segment");
             }
             self.gather();
         }
@@ -576,13 +694,23 @@ impl Buffer {
     // Move all the data into new own storage, in order.
     fn gather(&mut self) {
         let length = self.len();
-        let mut storage = Vec::with_capacity(length);
+        let block = Block::allocate(length);
+        let address = block.bytes();
+        let mut offset = 0;
         for segment in self.segments() {
-            storage.extend_from_slice(segment);
+            // SAFETY: the new block holds every segment's bytes, in order.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    segment.as_ptr(),
+                    address.add(offset).as_ptr(),
+                    segment.len(),
+                );
+            }
+            offset += segment.len();
         }
         self.queue.clear();
         self.queued = 0;
-        self.adopt(storage, length);
+        self.adopt(Holder::Block(block), length, length);
     }
 
     /// All the data, in order: each segment, then the own storage's data;
@@ -591,7 +719,7 @@ impl Buffer {
     #[inline]
     pub fn segments(&self) -> impl Iterator<Item = &[u8]> {
         let own = (self.tail > self.head).then(|| self.own());
-        self.queue.iter().map(Shared::as_slice).chain(own)
+        self.queue.iter().map(SharedBytes::as_slice).chain(own)
     }
 
     /// Drop `n` bytes from the front, as a writer does with what it sent.
@@ -634,72 +762,97 @@ impl Buffer {
         }
     }
 
-    /// Drop all the data, keeping the own storage, and the room reserved.
-    #[inline]
+    /// Drop all the data and the room reserved, keeping the read size, read
+    /// limit, threshold and retained room. Heap storage is kept for the next
+    /// use; a pool slot returns to the pool once nothing shared or lent holds
+    /// it.
     pub fn clear(&mut self) {
         self.queue.clear();
+        if self.queue.capacity() > QUEUE_KEPT {
+            self.queue.shrink_to(QUEUE_KEPT);
+        }
         self.queued = 0;
         self.reserved = 0;
         self.head = self.tail;
-        self.emptied();
+        if let Some(Holder::Slot(_)) = self.storage {
+            self.release_storage();
+        } else {
+            self.emptied();
+        }
     }
 
     /// Lend the spare room, as [`spare`](Self::spare) offers it, to an owned
     /// read, such as a completion-based receive, which may keep it after its
     /// future is dropped. [`restore`](Self::restore) adds what was read in it.
-    /// Until then the buffer does not write that room; if it needs room, or the
-    /// loan is never restored, it moves to new storage, unless the loan was
-    /// dropped and nothing else holds the storage.
+    /// Until then the buffer does not write that room; if it needs room, or
+    /// lends again, while the loan is out, it moves to new storage, unless
+    /// the loan was dropped and nothing else holds the storage. Each loan of
+    /// nonempty room takes one count on the storage, which restoring or
+    /// dropping it gives back; an empty loan, as with a read limit of 0, holds
+    /// no storage.
     #[inline]
-    pub fn lend(&mut self) -> Lent {
+    pub fn lend(&mut self) -> StreamBufferLoan {
         self.lend_up_to(usize::MAX)
     }
 
     /// As [`lend`](Self::lend), for a read that needs at most `limit` bytes.
-    pub fn lend_up_to(&mut self, limit: usize) -> Lent {
+    pub fn lend_up_to(&mut self, limit: usize) -> StreamBufferLoan {
         let size = self.read_size(limit);
+        if size == 0 {
+            return StreamBufferLoan::new(None, BytePointer::DANGLING, 0, self.tail);
+        }
         // One loan at a time: an earlier one not restored keeps its storage.
         if self.lent.is_some() || self.end - self.tail < size {
             self.make_room(size);
         }
-        let storage = self.shared_storage();
+        debug_assert!(self.end - self.tail >= size && self.lent.is_none());
+        self.initialize(self.tail + size);
+        let holder = self.storage.as_ref().expect("storage with room").share();
         // SAFETY: `tail` is within the storage.
-        let address = unsafe { NonNull::new_unchecked(self.base.as_ptr().add(self.tail)) };
+        let address = BytePointer(unsafe { self.base.add(self.tail) });
         self.lent = Some(self.tail);
         self.end = self.tail;
-        Lent::new(storage, address, size, self.tail)
+        self.offered = 0;
+        StreamBufferLoan::new(Some(holder), address, size, self.tail)
     }
 
     /// Add the first `n` bytes of lent room, which an owned read filled, after
     /// the data: in place when the buffer has not moved on since lending it,
-    /// and copied otherwise.
+    /// and copied otherwise, as for a loan from another buffer.
     ///
     /// # Panics
     ///
     /// When `n` is more than the lent room.
-    pub fn restore(&mut self, lent: Lent, n: usize) {
-        assert!(n <= lent.length, "restored past the lent room");
-        if self.lent == Some(lent.offset)
-            && self.tail == lent.offset
-            && let Storage::Shared(storage) = &self.storage
-            && Arc::ptr_eq(storage, &lent.storage)
+    pub fn restore(&mut self, loan: StreamBufferLoan, n: usize) {
+        assert!(n <= loan.length, "restored past the lent room");
+        if let Some(holder) = &loan.holder
+            && self.lent == Some(loan.offset)
+            && self.tail == loan.offset
+            && self
+                .storage
+                .as_ref()
+                .is_some_and(|storage| storage.same(holder))
         {
-            drop(lent);
+            drop(loan);
             self.lent = None;
-            self.end = self.storage.len();
+            self.end = self.capacity;
             self.tail += n;
+            self.offered = 0;
             return;
         }
-        self.extend(&lent.as_ref()[..n]);
+        self.extend(&loan.as_ref()[..n]);
     }
 }
 
-impl fmt::Debug for Buffer {
+impl fmt::Debug for StreamBuffer {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
-            .debug_struct("Buffer")
+            .debug_struct("StreamBuffer")
             .field("segments", &self.queue)
             .field("own", &self.own())
-            .finish()
+            .finish_non_exhaustive()
     }
 }
+
+#[cfg(test)]
+mod tests;
