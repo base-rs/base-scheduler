@@ -1,5 +1,14 @@
 # Releases
 
+## v0.6.7
+
+- Cap stream vectored transfers at the system's vector limit, so that more slices give a short count rather than an error. ([#163](https://github.com/base-rs/base-scheduler/pull/163))
+- Add Clock::timeout_local, which bounds operations that are not Send. ([#162](https://github.com/base-rs/base-scheduler/pull/162))
+- Update the task tooling to bake 0.25, bake-cargo 0.13.1, and base-project 0.1.16. ([#161](https://github.com/base-rs/base-scheduler/pull/161))
+- Run tasks with bake::main(), which reports errors through base-console. ([#160](https://github.com/base-rs/base-scheduler/pull/160))
+- Declare Rust 1.88 as the minimum supported version, as the Bake development tooling requires. ([#159](https://github.com/base-rs/base-scheduler/pull/159))
+- Update the timers benchmark to base-benchmark 0.4 and bake-benchmark 0.3. ([#158](https://github.com/base-rs/base-scheduler/pull/158))
+
 ## v0.6.6
 
 - Add SocketStreamWriter::shutdown_write, so that a protocol can end its output while it keeps reading the peer. ([#155](https://github.com/base-rs/base-scheduler/pull/155))
