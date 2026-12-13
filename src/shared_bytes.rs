@@ -110,6 +110,15 @@ impl SharedBytes {
         }
     }
 
+    // The capacity of the stream buffer storage these bytes are a range of,
+    // or `None` for bytes held any other way.
+    pub(crate) fn holder_capacity(&self) -> Option<usize> {
+        match &self.owner {
+            Owner::Holder(holder) => Some(holder.capacity()),
+            _ => None,
+        }
+    }
+
     /// The bytes.
     #[inline]
     pub fn as_slice(&self) -> &[u8] {

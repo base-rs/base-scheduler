@@ -340,6 +340,70 @@ fn growth_too_large_for_a_block_panics_and_leaves_the_buffer_whole() {
     assert_eq!(buffer.data(), b"xy");
 }
 
+// Data given after the own data follows it without sharing it; own data
+// written after the given data shares what came before into a segment.
+#[test]
+fn given_data_follows_own_data_until_own_data_is_written_after_it() {
+    let mut buffer = StreamBuffer::with_read_size(R);
+    read(&mut buffer, b"head");
+    let body = SharedBytes::from(vec![1; R]);
+    buffer.give(body.clone());
+    // Room offered before the given data is no longer after the data.
+    assert!(catch_unwind(AssertUnwindSafe(|| buffer.filled(1))).is_err());
+    assert_eq!(buffer.data(), b"head");
+    assert_eq!(buffer.segments().count(), 2);
+    assert_eq!(buffer.shared_end, 0);
+    buffer.advance(4);
+    assert_eq!(buffer.data().as_ptr(), body.as_ptr());
+    // The given data alone, after the own data emptied, is changed in place
+    // only when unshared.
+    assert!(buffer.data_mut().as_ptr() != body.as_ptr());
+    buffer.clear();
+    read(&mut buffer, b"a");
+    buffer.give(SharedBytes::from(vec![2; R]));
+    buffer.give(SharedBytes::from(vec![3; R]));
+    read(&mut buffer, b"z");
+    let parts: Vec<usize> = buffer.segments().map(<[u8]>::len).collect();
+    assert_eq!(parts, [1, R, R, 1]);
+    assert!(buffer.shared_end > 0);
+    // Taking hands out the shared byte as a copy, and given data as it is.
+    let first = buffer.take_front(usize::MAX).unwrap();
+    assert!(!shares(&buffer, &first));
+    assert_eq!(first, [b'a']);
+    assert_eq!(buffer.take_front(usize::MAX).unwrap(), vec![2; R]);
+    buffer.advance(R + 1);
+    assert!(buffer.is_empty());
+    drop(first);
+    // Emptied, with nothing else holding it, the storage is reused from its
+    // start.
+    assert_eq!(buffer.shared_end, 0);
+    assert_eq!(buffer.head, 0);
+}
+
+// A buffer whose only data is given after emptied own data takes its front
+// from the given data; a loan restored after data was given follows it.
+#[test]
+fn given_data_after_emptied_own_data_and_loans_stay_in_order() {
+    let mut buffer = StreamBuffer::with_read_size(R);
+    read(&mut buffer, b"ab");
+    buffer.give(SharedBytes::from(vec![5; R]));
+    buffer.advance(2);
+    assert_eq!(buffer.data(), &vec![5; R][..]);
+    let unique = buffer.data_mut().as_ptr();
+    assert_eq!(buffer.data().as_ptr(), unique);
+    assert_eq!(buffer.take_front(R).unwrap(), vec![5; R]);
+    read(&mut buffer, b"cd");
+    let loan = buffer.lend();
+    buffer.give(SharedBytes::from(vec![6; R]));
+    let (n, loan) = owned_read(loan, b"ef");
+    buffer.restore(loan, n);
+    let data: Vec<u8> = buffer.segments().flatten().copied().collect();
+    let mut expected = b"cd".to_vec();
+    expected.extend(vec![6; R]);
+    expected.extend(b"ef");
+    assert_eq!(data, expected);
+}
+
 #[test]
 fn frozen_pool_views_become_shared_bytes_without_an_allocation() {
     let pool = HeapBufferPool::new(1, 8).unwrap();
@@ -398,7 +462,7 @@ fn model_check(seed: u64, steps: usize, pool: Option<HeapBufferPool>) {
             .collect()
     };
     for _ in 0..steps {
-        match random.below(12) {
+        match random.below(13) {
             0 => {
                 let data = fresh(random.below(2 * R));
                 read(&mut buffer, &data);
@@ -467,6 +531,15 @@ fn model_check(seed: u64, steps: usize, pool: Option<HeapBufferPool>) {
                 }
             }
             9 => buffer.reserve(random.below(3 * R)),
+            // A piece of stream buffer storage given back, which taking
+            // splits and copies or shares by the rule.
+            12 => {
+                if !held.is_empty() {
+                    let (piece, expected) = &held[random.below(held.len())];
+                    buffer.give(piece.clone());
+                    model.extend(expected);
+                }
+            }
             10 => {
                 let data = fresh(random.below(8));
                 buffer.give_ref(&SharedBytes::from(data.clone()));
@@ -480,6 +553,8 @@ fn model_check(seed: u64, steps: usize, pool: Option<HeapBufferPool>) {
         }
         let all: Vec<u8> = buffer.segments().flatten().copied().collect();
         assert_eq!(all, model);
+        assert!(model.starts_with(buffer.data()));
+        assert_eq!(buffer.data().is_empty(), model.is_empty());
         assert_eq!(buffer.len(), model.len());
         for (piece, expected) in &held {
             assert_eq!(piece, expected);

@@ -256,7 +256,8 @@ fn debug_shows_segments_and_own_data() {
     let mut buffer = StreamBuffer::new().with_threshold(0);
     buffer.give(SharedBytes::from_static(b"a"));
     read(&mut buffer, b"b");
+    buffer.give(SharedBytes::from_static(b"c"));
     let debug = format!("{buffer:?}");
-    assert!(debug.contains("segments") && debug.contains("own"));
+    assert!(debug.contains("front") && debug.contains("own") && debug.contains("back"));
     let _: fn(StreamBufferLoan) = drop;
 }

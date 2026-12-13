@@ -14,12 +14,12 @@ use std::{collections::VecDeque, fmt};
 const SHARE_FLOOR: usize = 512;
 const SHARE_DIVISOR: usize = 2;
 
-// The segment queue keeps room for this many segments when cleared.
+// Each segment queue keeps room for this many segments when cleared.
 const QUEUE_KEPT: usize = 8;
 
 /// A reusable buffer for the data of a sequential byte source, which its
-/// owner keeps across reads and writes: [`SharedBytes`] segments, followed by
-/// the data in its own storage.
+/// owner keeps across reads and writes: [`SharedBytes`] segments and the data
+/// in its own storage, in the order they were added.
 ///
 /// Any sequential source or sink of bytes can use it: a socket stream
 /// reader's `read_into`, a pipe or file read, a TLS session, or a protocol
@@ -30,12 +30,13 @@ const QUEUE_KEPT: usize = 8;
 /// [`extend`](Self::extend), or give data they hold with
 /// [`give`](Self::give), which copies data shorter than the buffer's threshold
 /// into its own storage, as a writer batches, and keeps longer data as a
-/// segment without a copy. Consumers take from the front, a segment at a
-/// time, with [`data`](Self::data) and [`advance`](Self::advance), send every
-/// segment at once from [`segments`](Self::segments), or keep data beyond the
-/// buffer's next use with [`take_front`](Self::take_front), which shares the
-/// own storage's data or copies it, at the buffer's choice, so that a small
-/// piece kept long does not keep much more storage alive.
+/// segment without a copy, after the data, own or given, already there.
+/// Consumers take from the front, a segment at a time, with
+/// [`data`](Self::data) and [`advance`](Self::advance), send every segment at
+/// once from [`segments`](Self::segments), or keep data beyond the buffer's
+/// next use with [`take_front`](Self::take_front), which shares stream buffer
+/// storage or copies it, at the buffer's choice, so that a small piece kept
+/// long does not keep much more storage alive.
 ///
 /// The own storage is a heap allocation, or a slot of a [`HeapBufferPool`]
 /// given with [`with_pool`](Self::with_pool). It is read into
@@ -71,8 +72,12 @@ const QUEUE_KEPT: usize = 8;
 /// ```
 pub struct StreamBuffer {
     // Segments before the own storage's data, in order; none is empty.
-    queue: VecDeque<SharedBytes>,
-    // The length of the queue's data.
+    front: VecDeque<SharedBytes>,
+    // Segments after the own storage's data, in order; none is empty. Own
+    // data is never written while there are any: the own data and these move
+    // to `front` first, so the data stays in order.
+    back: VecDeque<SharedBytes>,
+    // The length of both queues' data, 0 when the own data is all there is.
     queued: usize,
     // The own storage. Others hold it only while `shared_end > 0`, for the
     // ranges shared, or while `lent` is set, for the one loan.
@@ -151,7 +156,8 @@ impl StreamBuffer {
     pub const fn with_read_size(read_size: usize) -> Self {
         assert!(read_size > 0, "a buffer's read size must be positive");
         Self {
-            queue: VecDeque::new(),
+            front: VecDeque::new(),
+            back: VecDeque::new(),
             queued: 0,
             storage: None,
             base: BytePointer::DANGLING,
@@ -223,6 +229,7 @@ impl StreamBuffer {
     /// 0.
     #[inline]
     pub fn spare_up_to(&mut self, limit: usize) -> &mut [u8] {
+        self.settle();
         let size = self.read_size(limit);
         if self.end - self.tail < size {
             self.make_room(size);
@@ -242,6 +249,25 @@ impl StreamBuffer {
             .max(self.reserved)
             .min(limit.max(1))
             .min(self.read_limit)
+    }
+
+    // Before own data is written: segments kept after the own data move to
+    // the front, with the own data before them shared into a segment of its
+    // own, so that what is written follows them.
+    #[inline(always)]
+    fn settle(&mut self) {
+        if !self.back.is_empty() {
+            self.settle_back();
+        }
+    }
+
+    #[cold]
+    fn settle_back(&mut self) {
+        if self.tail > self.head {
+            let own = self.share(self.tail - self.head);
+            self.front.push_back(own);
+        }
+        self.front.append(&mut self.back);
     }
 
     // Initialize the room before `until`, which is within the room the buffer
@@ -430,7 +456,10 @@ impl StreamBuffer {
     #[inline]
     fn emptied(&mut self) {
         self.offered = 0;
-        if self.shared_end == 0 && self.lent.is_none() {
+        // Storage shared or lent is reused from its start once nothing else
+        // holds it, one atomic load, so that the head does not slide through
+        // the storage and the next write needs no reclaiming.
+        if self.reclaim() {
             self.head = 0;
             self.tail = 0;
         }
@@ -466,6 +495,7 @@ impl StreamBuffer {
     /// Copy `bytes` after the data.
     #[inline]
     pub fn extend(&mut self, bytes: &[u8]) {
+        self.settle();
         let length = bytes.len();
         if self.end - self.tail < length {
             self.make_room(length);
@@ -496,7 +526,10 @@ impl StreamBuffer {
     // reporting whether it did.
     #[inline(always)]
     fn batch(&mut self, bytes: &[u8]) -> bool {
-        if bytes.len() < self.threshold && self.end - self.tail >= bytes.len() {
+        if bytes.len() < self.threshold
+            && self.back.is_empty()
+            && self.end - self.tail >= bytes.len()
+        {
             self.write(bytes);
             return true;
         }
@@ -505,8 +538,9 @@ impl StreamBuffer {
 
     /// Add data the producer holds: kept as a segment without a copy, after
     /// the data, when it is at least the threshold, and copied into the own
-    /// storage otherwise. Data in the own storage before it is shared into a
-    /// segment first, without a copy, so the data stays in order.
+    /// storage otherwise. Own data written after a kept segment follows it:
+    /// the own data before the segment is then shared into a segment of its
+    /// own, without a copy, so the data stays in order.
     #[inline]
     pub fn give(&mut self, data: impl Into<SharedBytes>) {
         let data = data.into();
@@ -533,17 +567,20 @@ impl StreamBuffer {
             self.extend(&data);
             return;
         }
-        if self.tail > self.head {
-            let own = self.share(self.tail - self.head);
-            self.queued += own.len();
-            self.queue.push_back(own);
-        }
         self.queued += length;
-        self.queue.push_back(data);
+        // Room offered before is no longer after the data.
+        self.offered = 0;
+        if self.tail > self.head || !self.back.is_empty() {
+            self.back.push_back(data);
+        } else {
+            self.front.push_back(data);
+        }
     }
 
-    // The first `n` bytes of the own data, shared without a copy.
+    // The first `n` bytes of the own data, shared without a copy, counted as
+    // queued, since it leaves the own data for a segment.
     fn share(&mut self, n: usize) -> SharedBytes {
+        self.queued += n;
         let holder = self.storage.as_ref().expect("storage holding data").share();
         // SAFETY: `head` is within the storage.
         let address = unsafe { self.base.add(self.head) };
@@ -562,41 +599,78 @@ impl StreamBuffer {
             std::ptr::copy_nonoverlapping(self.base.add(self.head).as_ptr(), address.as_ptr(), n);
         }
         self.head += n;
+        self.queued += n;
         SharedBytes::from_holder(Holder::Block(block), address, n)
     }
 
+    // Whether a piece of `n` bytes of stream buffer storage of `capacity`
+    // bytes is handed out shared, keeping at most about twice its length
+    // alive, rather than copied.
+    #[inline]
+    fn shares(n: usize, capacity: usize) -> bool {
+        n >= SHARE_FLOOR && n.saturating_mul(SHARE_DIVISOR) >= capacity
+    }
+
+    // A piece taken from a queue: as it is, unless it is a small piece of
+    // stream buffer storage, which is copied into a block of its own.
+    fn hand_out(piece: SharedBytes) -> SharedBytes {
+        match piece.holder_capacity() {
+            Some(capacity) if !Self::shares(piece.len(), capacity) => {
+                let block = Block::allocate(piece.len());
+                let address = block.bytes().0;
+                // SAFETY: the new block holds the piece's bytes.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(piece.as_ptr(), address.as_ptr(), piece.len());
+                }
+                SharedBytes::from_holder(Holder::Block(block), address, piece.len())
+            }
+            _ => piece,
+        }
+    }
+
+    // Take up to `limit` bytes from the front of `queue`.
+    fn take_segment(queue: &mut VecDeque<SharedBytes>, limit: usize) -> Option<SharedBytes> {
+        let front = queue.front_mut()?;
+        let taken = if front.len() <= limit {
+            queue.pop_front().expect("a front segment")
+        } else {
+            front.split_to(limit)
+        };
+        Some(taken)
+    }
+
     /// Take up to `limit` bytes from the front of the data: a segment, split
-    /// when it is longer, without a copy, or data from the own storage,
-    /// which the buffer shares or copies at its choice, sharing only pieces
-    /// long enough that the storage they keep alive is not much larger than
-    /// they are. `None` when the buffer is empty or `limit` is 0. A writable
-    /// body that queues data takes it this way.
+    /// when it is longer, or data from the own storage. Given data is handed
+    /// out without a copy; stream buffer storage, this buffer's or another's,
+    /// is shared only when the piece is at least 512 bytes and half of the
+    /// storage, so that a piece kept alive keeps at most about twice its
+    /// length of storage, and copied otherwise. `None` when the buffer is
+    /// empty or `limit` is 0. A writable body that queues data takes it this
+    /// way.
     pub fn take_front(&mut self, limit: usize) -> Option<SharedBytes> {
         if limit == 0 {
             return None;
         }
-        if let Some(front) = self.queue.front_mut() {
-            let taken = if front.len() <= limit {
-                self.queue.pop_front().expect("a front segment")
-            } else {
-                front.split_to(limit)
-            };
+        if let Some(taken) = Self::take_segment(&mut self.front, limit) {
             self.queued -= taken.len();
+            return Some(Self::hand_out(taken));
+        }
+        if self.tail > self.head {
+            let n = (self.tail - self.head).min(limit);
+            let taken = if Self::shares(n, self.capacity) {
+                self.share(n)
+            } else {
+                self.copy_front(n)
+            };
+            self.queued -= n;
+            if self.head == self.tail {
+                self.emptied();
+            }
             return Some(taken);
         }
-        if self.tail == self.head {
-            return None;
-        }
-        let n = (self.tail - self.head).min(limit);
-        let taken = if n >= SHARE_FLOOR && n.saturating_mul(SHARE_DIVISOR) >= self.capacity {
-            self.share(n)
-        } else {
-            self.copy_front(n)
-        };
-        if self.head == self.tail {
-            self.emptied();
-        }
-        Some(taken)
+        let taken = Self::take_segment(&mut self.back, limit)?;
+        self.queued -= taken.len();
+        Some(Self::hand_out(taken))
     }
 
     /// Keep room for at least `room` bytes after the data, past the read
@@ -664,13 +738,14 @@ impl StreamBuffer {
         self.len() == 0
     }
 
-    /// The front segment of the data: the first given or shared segment, or
-    /// else the own storage's data.
+    /// The front segment of the data: the first segment, given or shared, or
+    /// the own storage's data, whichever comes first.
     #[inline]
     pub fn data(&self) -> &[u8] {
-        match self.queue.front() {
+        match self.front.front() {
             Some(front) => front,
-            None => self.own(),
+            None if self.tail > self.head || self.back.is_empty() => self.own(),
+            None => &self.back[0],
         }
     }
 
@@ -680,15 +755,25 @@ impl StreamBuffer {
     /// to the buffer, is changed in place.
     pub fn data_mut(&mut self) -> &mut [u8] {
         if self.queued != 0 {
-            if self.tail == self.head
-                && self.queue.len() == 1
-                && self.queue[0].as_mut_slice().is_some()
-            {
-                return self.queue[0].as_mut_slice().expect("an unshared segment");
+            if self.tail == self.head && self.front.len() + self.back.len() == 1 {
+                let in_front = !self.front.is_empty();
+                if Self::only(self, in_front).as_mut_slice().is_some() {
+                    return Self::only(self, in_front)
+                        .as_mut_slice()
+                        .expect("an unshared segment");
+                }
             }
             self.gather();
         }
         self.own_mut()
+    }
+
+    // The one segment, in the front queue or the back one.
+    fn only(&mut self, in_front: bool) -> &mut SharedBytes {
+        match in_front {
+            true => &mut self.front[0],
+            false => &mut self.back[0],
+        }
     }
 
     // Move all the data into new own storage, in order.
@@ -708,18 +793,23 @@ impl StreamBuffer {
             }
             offset += segment.len();
         }
-        self.queue.clear();
+        self.front.clear();
+        self.back.clear();
         self.queued = 0;
         self.adopt(Holder::Block(block), length, length);
     }
 
-    /// All the data, in order: each segment, then the own storage's data;
-    /// none is empty. A writer sends them in one vectored write, then
-    /// advances past what was accepted.
+    /// All the data, in order, a segment at a time; none is empty. A writer
+    /// sends them in one vectored write, then advances past what was
+    /// accepted.
     #[inline]
     pub fn segments(&self) -> impl Iterator<Item = &[u8]> {
         let own = (self.tail > self.head).then(|| self.own());
-        self.queue.iter().map(SharedBytes::as_slice).chain(own)
+        self.front
+            .iter()
+            .map(SharedBytes::as_slice)
+            .chain(own)
+            .chain(self.back.iter().map(SharedBytes::as_slice))
     }
 
     /// Drop `n` bytes from the front, as a writer does with what it sent.
@@ -740,36 +830,54 @@ impl StreamBuffer {
         self.advance_segments(n);
     }
 
-    fn advance_segments(&mut self, mut n: usize) {
+    fn advance_segments(&mut self, n: usize) {
         assert!(n <= self.len(), "advancing past the data");
+        let mut n = self.advance_queue(Queue::Front, n);
+        if n > 0 && self.tail > self.head {
+            let own = n.min(self.tail - self.head);
+            self.head += own;
+            n -= own;
+            if self.head == self.tail {
+                self.emptied();
+            }
+        }
+        self.advance_queue(Queue::Back, n);
+    }
+
+    // Drop up to `n` bytes from the front of a queue, returning what is left
+    // of `n`.
+    fn advance_queue(&mut self, queue: Queue, mut n: usize) -> usize {
+        let queue = match queue {
+            Queue::Front => &mut self.front,
+            Queue::Back => &mut self.back,
+        };
         while n > 0
-            && let Some(front) = self.queue.front_mut()
+            && let Some(front) = queue.front_mut()
         {
             let taken = front.len().min(n);
             if taken == front.len() {
-                self.queue.pop_front();
+                queue.pop_front();
             } else {
                 front.advance(taken);
             }
             self.queued -= taken;
             n -= taken;
         }
-        if n > 0 {
-            self.head += n;
-            if self.head == self.tail {
-                self.emptied();
-            }
-        }
+        n
     }
 
     /// Drop all the data and the room reserved, keeping the read size, read
     /// limit, threshold and retained room. Heap storage is kept for the next
     /// use; a pool slot returns to the pool once nothing shared or lent holds
     /// it.
+    /// A loan still out is not cancelled: restoring it after `clear` adds
+    /// what was read as the buffer's data, in place or by copy.
     pub fn clear(&mut self) {
-        self.queue.clear();
-        if self.queue.capacity() > QUEUE_KEPT {
-            self.queue.shrink_to(QUEUE_KEPT);
+        for queue in [&mut self.front, &mut self.back] {
+            queue.clear();
+            if queue.capacity() > QUEUE_KEPT {
+                queue.shrink_to(QUEUE_KEPT);
+            }
         }
         self.queued = 0;
         self.reserved = 0;
@@ -797,6 +905,7 @@ impl StreamBuffer {
 
     /// As [`lend`](Self::lend), for a read that needs at most `limit` bytes.
     pub fn lend_up_to(&mut self, limit: usize) -> StreamBufferLoan {
+        self.settle();
         let size = self.read_size(limit);
         if size == 0 {
             return StreamBufferLoan::new(None, BytePointer::DANGLING, 0, self.tail);
@@ -818,13 +927,17 @@ impl StreamBuffer {
 
     /// Add the first `n` bytes of lent room, which an owned read filled, after
     /// the data: in place when the buffer has not moved on since lending it,
-    /// and copied otherwise, as for a loan from another buffer.
+    /// and copied otherwise, as for a loan from another buffer. Bytes are added
+    /// even when the buffer was [cleared](Self::clear) since, after whatever
+    /// data it holds now.
     ///
     /// # Panics
     ///
     /// When `n` is more than the lent room.
     pub fn restore(&mut self, loan: StreamBufferLoan, n: usize) {
         assert!(n <= loan.length, "restored past the lent room");
+        // Segments given since the loan precede what was read into it.
+        self.settle();
         if let Some(holder) = &loan.holder
             && self.lent == Some(loan.offset)
             && self.tail == loan.offset
@@ -848,10 +961,18 @@ impl fmt::Debug for StreamBuffer {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("StreamBuffer")
-            .field("segments", &self.queue)
+            .field("front", &self.front)
             .field("own", &self.own())
+            .field("back", &self.back)
             .finish_non_exhaustive()
     }
+}
+
+// Which queue of segments.
+#[derive(Clone, Copy)]
+enum Queue {
+    Front,
+    Back,
 }
 
 #[cfg(test)]
