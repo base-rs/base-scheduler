@@ -566,7 +566,9 @@ fn model_check(seed: u64, steps: usize, pool: Option<HeapBufferPool>) {
 }
 
 // Miri runs one seed of fewer steps, chosen with MIRI_SEED, so that many
-// seeds run as separate processes.
+// seeds run as separate processes. Miri isolates the program from the
+// environment, so the variable reaches it only with
+// `MIRIFLAGS=-Zmiri-env-forward=MIRI_SEED`; without it, every run is seed 1.
 #[cfg(miri)]
 fn runs() -> (usize, std::ops::RangeInclusive<u64>) {
     let seed = std::env::var("MIRI_SEED").map_or(1, |seed| seed.parse().unwrap());
