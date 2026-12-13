@@ -88,6 +88,14 @@ Native spawns through `async_task::Builder::spawn_unchecked`. Each scoped task c
 
 `Clock::timeout` is a default composition of an arbitrary `Send` operation future and relative sleep, implemented with standard future polling and inline storage. It polls the operation first on every poll. An immediately ready operation reads no clock and registers no timer, including with zero or overflowing durations; otherwise the duration starts when the operation first reports `Pending`. Operation completion wins simultaneous expiry or clock failure, preserving the operation's output unchanged inside `Ok`. `TimeoutError` distinguishes expiry from a clock operation error. Completion drops the losing future before returning. Timeout requests no cooperative cancellation and does not await backend retirement; accepted I/O can continue after its future is dropped. Use explicit cancellation and completion when protocol recovery requires them. Dropping the wrapper drops both futures. A timeout cannot preempt a long-running poll. The helper adds no backend requirement or production dependency; more general compositions can live in companion crates.
 
+### Local timeouts
+
+`Clock::timeout_local` is the counterpart of `Clock::timeout` for operations that are not `Send`, such as an application closure holding an `Rc` across `.await` while it runs on the current thread. Its returned future is not promised to be `Send`. It has the same semantics as `timeout`: the operation is polled first and wins ties, the timer starts on the operation's first `Pending`, nothing is polled until the timeout is, the loser is dropped, and no allocation is needed.
+
+It exists so that operations which are not `Send`, such as application code run on the current thread, can be bounded by their own timeout rather than by an external watchdog that can only stop the scheduler.
+
+A separate method keeps `timeout`'s `Send` promise in its signature, so generic callers can still rely on it without naming the operation's type. Both methods share one private implementation, whose future is `Send` exactly when the operation is.
+
 ### Experimental reusable timers
 
 `Timers` is an optional experimental capability extending `Clock`, rather than changing one-shot sleep semantics. Its associated `Timer: Send` retains backend timer state between calls to `timer_wait_until`. Construct it with `scheduler.timer()`, following the explicit service-construction convention used by I/O handles. Each wait explicitly receives the scheduler, absolute deadline, cancellation, and an exclusive mutable timer reference. Constructing an unpolled wait changes nothing. Pre-cancellation leaves retained state unchanged; cancellation observed after admission disarms the registration. Expiry observed together with cancellation wins once waiting begins.
