@@ -74,22 +74,66 @@ pub trait Clock: Send + Sync {
     where
         FutureType: Future + Send,
     {
-        async move {
-            let mut operation = pin!(operation);
-            let never = Cancellation::never();
-            let mut timer = pin!(async { self.sleep(duration, &never).await });
-            poll_fn(move |context| {
-                if let Poll::Ready(output) = operation.as_mut().poll(context) {
-                    return Poll::Ready(Ok(output));
-                }
-                timer.as_mut().poll(context).map(|result| {
-                    Err(match result {
-                        Ok(()) => TimeoutError::Elapsed,
-                        Err(error) => TimeoutError::Clock(error),
-                    })
+        race(self, duration, operation)
+    }
+
+    /// As [`Clock::timeout`], for operations that are not `Send`. The returned future is not promised to be `Send`.
+    ///
+    /// Use it where an operation holds non-`Send` state across `.await`, such as an `Rc` or a non-`Send` application closure polled on the current thread. Semantics are otherwise identical to [`Clock::timeout`].
+    ///
+    /// ```
+    /// use base_scheduler::{Clock, TimeoutError};
+    /// use std::{rc::Rc, time::Duration};
+    ///
+    /// async fn bounded<C: Clock>(clock: &C) -> Result<usize, TimeoutError> {
+    ///     let shared = Rc::new(42);
+    ///     clock
+    ///         .timeout_local(Duration::from_secs(5), async move {
+    ///             std::future::ready(()).await;
+    ///             *shared
+    ///         })
+    ///         .await
+    /// }
+    /// ```
+    fn timeout_local<FutureType>(
+        &self,
+        duration: Duration,
+        operation: FutureType,
+    ) -> impl Future<Output = Result<FutureType::Output, TimeoutError>>
+    where
+        FutureType: Future,
+    {
+        race(self, duration, operation)
+    }
+}
+
+// Shared by `Clock::timeout` and `Clock::timeout_local`; the result is `Send` exactly when the operation is, since `Clock` is `Sync` and its sleep future is `Send`.
+// An `async move` block, rather than an `async fn`, avoids keeping both the argument and a copy of `duration` in the future; `tests/timeouts.rs` checks the size.
+#[allow(clippy::manual_async_fn)]
+fn race<ClockType, FutureType>(
+    clock: &ClockType,
+    duration: Duration,
+    operation: FutureType,
+) -> impl Future<Output = Result<FutureType::Output, TimeoutError>>
+where
+    ClockType: Clock + ?Sized,
+    FutureType: Future,
+{
+    async move {
+        let mut operation = pin!(operation);
+        let never = Cancellation::never();
+        let mut timer = pin!(async { clock.sleep(duration, &never).await });
+        poll_fn(move |context| {
+            if let Poll::Ready(output) = operation.as_mut().poll(context) {
+                return Poll::Ready(Ok(output));
+            }
+            timer.as_mut().poll(context).map(|result| {
+                Err(match result {
+                    Ok(()) => TimeoutError::Elapsed,
+                    Err(error) => TimeoutError::Clock(error),
                 })
             })
-            .await
-        }
+        })
+        .await
     }
 }
