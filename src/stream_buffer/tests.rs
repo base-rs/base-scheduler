@@ -324,6 +324,22 @@ fn a_slot_larger_than_twice_the_read_size_is_kept_when_emptied() {
     assert_eq!(buffer.data().as_ptr(), address);
 }
 
+// Storage too large for a block fails before the block is touched, so the
+// buffer keeps its data and frees its storage once.
+#[test]
+fn growth_too_large_for_a_block_panics_and_leaves_the_buffer_whole() {
+    let mut buffer = StreamBuffer::new();
+    buffer.extend(b"x");
+    assert!(catch_unwind(AssertUnwindSafe(|| buffer.reserve(1 << 40))).is_err());
+    assert_eq!(buffer.data(), b"x");
+    buffer.set_read_size(usize::MAX / 2);
+    assert!(catch_unwind(AssertUnwindSafe(|| buffer.spare().len())).is_err());
+    assert_eq!(buffer.data(), b"x");
+    buffer.set_read_size(R);
+    read(&mut buffer, b"y");
+    assert_eq!(buffer.data(), b"xy");
+}
+
 #[test]
 fn frozen_pool_views_become_shared_bytes_without_an_allocation() {
     let pool = HeapBufferPool::new(1, 8).unwrap();

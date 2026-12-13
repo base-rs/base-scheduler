@@ -113,7 +113,11 @@ impl Block {
     unsafe fn take(units: Vec<Unit>, count: u32) -> Self {
         let mut units = std::mem::ManuallyDrop::new(units);
         let bytes = units.capacity() - 1;
-        let after = u32::try_from(bytes).expect("block size overflow");
+        // Every block is sized by `units_for`, which keeps its bytes' units
+        // within `u32`; this cannot panic, so a resize never fails after its
+        // allocation has moved.
+        debug_assert!(u32::try_from(bytes).is_ok());
+        let after = bytes as u32;
         // SAFETY: a vector with capacity has a non-null, aligned buffer, whose
         // last unit is the header's.
         let header =
@@ -128,18 +132,15 @@ impl Block {
         Self { header }
     }
 
-    // The allocation as the vector it was made from, empty.
+    // The allocation as the vector it was made from, with every unit an
+    // element, so that the vector keeps them when it reallocates; elements of
+    // `MaybeUninit` need no initialization and are not dropped.
     //
     // SAFETY: the caller must free or take over the allocation exactly once.
     unsafe fn units(&self) -> Vec<Unit> {
+        let units = self.capacity() / HEADER + 1;
         // SAFETY: the allocation was a vector of this many units.
-        unsafe {
-            Vec::from_raw_parts(
-                self.bytes().0.as_ptr().cast::<Unit>(),
-                0,
-                self.capacity() / HEADER + 1,
-            )
-        }
+        unsafe { Vec::from_raw_parts(self.bytes().0.as_ptr().cast::<Unit>(), units, units) }
     }
 
     #[inline]
@@ -183,20 +184,32 @@ impl Block {
     /// Reallocate the block, unique, to at least `capacity` bytes, rounded up
     /// to whole units, keeping its first bytes; addresses into the old block
     /// become invalid.
+    ///
+    /// # Panics
+    ///
+    /// When the size cannot be represented or allocated; the block is then
+    /// unchanged.
     pub(crate) fn resize(&mut self, capacity: usize) {
         debug_assert!(self.is_unique(), "resizing a shared block");
-        // SAFETY: unique, so the allocation is this handle's to move; the
-        // vector grows or shrinks it, keeping its first bytes, and the block
-        // takes it over again.
+        // Sized before the allocation is taken, so that a panic leaves the
+        // block as it was.
+        let wanted = units_for(capacity);
+        // SAFETY: unique, so the allocation is this handle's to move. The
+        // vector never frees it: it is taken over by the block again, or, when
+        // growing fails, left as it was, still the block's.
         unsafe {
-            let mut units = self.units();
-            let wanted = units_for(capacity);
-            if wanted > units.capacity() {
-                units.reserve_exact(wanted);
+            let mut units = std::mem::ManuallyDrop::new(self.units());
+            if wanted > units.len() {
+                let more = wanted - units.len();
+                units
+                    .try_reserve_exact(more)
+                    .expect("block allocation failed");
+                units.set_len(wanted);
             } else {
+                units.truncate(wanted);
                 units.shrink_to(wanted);
             }
-            let block = Self::take(units, 1);
+            let block = Self::take(std::mem::ManuallyDrop::into_inner(units), 1);
             self.header = block.header;
             std::mem::forget(block);
         }
