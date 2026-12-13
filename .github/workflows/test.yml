@@ -78,13 +78,13 @@ jobs:
       - name: Check stream buffers under Stacked Borrows
         run: |
           cargo miri test --locked -p base-scheduler --lib -- stream_ heap_buffer_pool frozen_buffer
-          cargo miri test --locked -p base-scheduler --test stream_buffer --test shared_bytes
+          cargo miri test --locked -p base-scheduler --test stream_buffer --test shared_bytes --test retention
       - name: Check stream buffers under Tree Borrows
         env:
           MIRIFLAGS: -Zmiri-tree-borrows
         run: |
           cargo miri test --locked -p base-scheduler --lib -- stream_ heap_buffer_pool frozen_buffer
-          cargo miri test --locked -p base-scheduler --test stream_buffer --test shared_bytes
+          cargo miri test --locked -p base-scheduler --test stream_buffer --test shared_bytes --test retention
 
   license:
     runs-on: ubuntu-latest
