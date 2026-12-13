@@ -36,6 +36,7 @@ async fn operation<B: IoBufSequenceMut>(
                     address: Some(socket.local_addr().unwrap()),
                 },
                 SocketSendFlags::default(),
+                crate::retained_socket::Transfer::Packet,
                 token,
             )
             .await;
@@ -292,6 +293,7 @@ fn ordinary_sequences_preserve_datagram_addresses_flags_and_payloads() {
                 address: Some(address),
             },
             SocketSendFlags { dont_route: true },
+            crate::retained_socket::Transfer::Packet,
             &never,
         ),
     );
@@ -341,6 +343,7 @@ fn ordinary_sequences_preserve_datagram_addresses_flags_and_payloads() {
                 address: Some(address),
             },
             SocketSendFlags::default(),
+            crate::retained_socket::Transfer::Packet,
             &never,
         ),
     )
@@ -459,6 +462,7 @@ fn inline_prepared_vectors_survive_submission_and_are_used_without_copying() {
                 address: None,
             },
             SocketSendFlags::default(),
+            crate::retained_socket::Transfer::Packet,
             &never,
         ),
     );

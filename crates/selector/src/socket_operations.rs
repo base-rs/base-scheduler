@@ -386,7 +386,15 @@ impl ReadinessSelector {
             message,
             cancellation,
             Interest::Writable,
-            move |socket, message| vectors.send(socket, &message.buffers, message.address, flags),
+            move |socket, message| {
+                vectors.send(
+                    socket,
+                    &message.buffers,
+                    message.address,
+                    flags,
+                    socket_io::Transfer::Packet,
+                )
+            },
         )
         .await
     }

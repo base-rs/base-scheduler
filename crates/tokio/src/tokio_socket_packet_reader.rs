@@ -151,7 +151,13 @@ impl SocketPacketReader for TokioSocketPacketReader<'_> {
         }
         let (result, buffers) = self
             .scheduler
-            .socket_recvmsg(&self.socket, buffers, flags, cancellation)
+            .socket_recvmsg(
+                &self.socket,
+                buffers,
+                flags,
+                crate::socket_io::Receive::Packet,
+                cancellation,
+            )
             .await;
         (result, buffers)
     }

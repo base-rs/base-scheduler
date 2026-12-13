@@ -153,7 +153,13 @@ fn invalid_vector_counts_fail_before_iterating_or_performing_native_io() {
     let mut vectors = IoVectors::new();
     assert_eq!(
         vectors
-            .send(&socket, &buffers, None, SocketSendFlags::default())
+            .send(
+                &socket,
+                &buffers,
+                None,
+                SocketSendFlags::default(),
+                Transfer::Packet
+            )
             .unwrap_err()
             .kind(),
         io::ErrorKind::InvalidInput
@@ -190,7 +196,13 @@ fn invalid_vector_counts_fail_before_iterating_or_performing_native_io() {
     assert_eq!(target, [vec![0x5a; 2]]);
     assert!(
         vectors
-            .send(&socket, &[vec![1]], None, SocketSendFlags::default())
+            .send(
+                &socket,
+                &[vec![1]],
+                None,
+                SocketSendFlags::default(),
+                Transfer::Packet
+            )
             .is_err()
     );
 }
@@ -209,14 +221,17 @@ fn prepared_messages_bypass_scratch_and_native_attempts_need_no_vector_allocatio
     let prepared = source.io_slices().unwrap().as_ptr();
     assert_eq!(
         vectors
-            .sending(&source)
+            .sending(&source, Transfer::Packet)
             .unwrap()
             .0
             .cast::<std::io::IoSlice<'_>>(),
         prepared
     );
     let prepared = target.io_slices_mut().unwrap().as_ptr() as usize;
-    assert_eq!(vectors.receiving(&mut target).unwrap().0 as usize, prepared);
+    assert_eq!(
+        vectors.receiving(&mut target, Receive::Packet).unwrap().0 as usize,
+        prepared
+    );
     let allocations = allocation_counter::measure(|| {
         assert_eq!(
             vectors
@@ -224,7 +239,8 @@ fn prepared_messages_bypass_scratch_and_native_attempts_need_no_vector_allocatio
                     &sender,
                     &source,
                     Some(destination),
-                    SocketSendFlags::default()
+                    SocketSendFlags::default(),
+                    Transfer::Packet,
                 )
                 .unwrap(),
             3
@@ -250,11 +266,11 @@ fn prepared_messages_bypass_scratch_and_native_attempts_need_no_vector_allocatio
     let source = [b"x".to_vec(), b"yz".to_vec()];
     let mut target = [vec![0; 1], vec![0; 2]];
     // Warm fallback capacity, then verify it survives rebuilding pointers.
-    vectors.sending(&source).unwrap();
-    vectors.receiving(&mut target).unwrap();
+    vectors.sending(&source, Transfer::Packet).unwrap();
+    vectors.receiving(&mut target, Receive::Packet).unwrap();
     let allocations = allocation_counter::measure(|| {
-        vectors.sending(&source).unwrap();
-        vectors.receiving(&mut target).unwrap();
+        vectors.sending(&source, Transfer::Packet).unwrap();
+        vectors.receiving(&mut target, Receive::Packet).unwrap();
     });
     assert_eq!(allocations.count_total, 0);
 }
@@ -274,6 +290,7 @@ fn zero_capacity_message_receives_use_a_real_native_vector_and_report_os_results
             &Vec::<Vec<u8>>::new(),
             Some(destination),
             SocketSendFlags::default(),
+            Transfer::Packet,
         )
         .unwrap();
     // Zero-capacity datagram receive consumption is platform-specific. Its count must still be zero.
@@ -566,4 +583,49 @@ fn borrowed_message_lengths_are_validated_before_native_access() {
         .kind(),
         io::ErrorKind::InvalidInput
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn packet_transfers_beyond_the_vector_limit_fail_rather_than_split() {
+    let sender = open(SocketDomain::Ipv4, SocketType::Datagram, None).unwrap();
+    let receiver = open(SocketDomain::Ipv4, SocketType::Datagram, None).unwrap();
+    receiver
+        .bind(&"127.0.0.1:0".parse::<SocketAddr>().unwrap().into())
+        .unwrap();
+    let destination = super::address(receiver.local_addr().unwrap());
+    let ranges = vec![vec![1u8]; base_scheduler::vectors::MAX_STREAM_VECTORS + 1];
+    let slices: Vec<IoSlice<'_>> = ranges.iter().map(|range| IoSlice::new(range)).collect();
+    let error = sendmsg_poll(
+        &sender,
+        &slices,
+        Some(destination),
+        SocketSendFlags::default(),
+    )
+    .unwrap_err();
+    assert_eq!(error.raw_os_error(), Some(libc::EMSGSIZE));
+    let error = IoVectors::new()
+        .send(
+            &sender,
+            &ranges,
+            Some(destination),
+            SocketSendFlags::default(),
+            Transfer::Packet,
+        )
+        .unwrap_err();
+    assert_eq!(error.raw_os_error(), Some(libc::EMSGSIZE));
+    // A packet receive cannot be shortened either.
+    let mut storage = ranges;
+    let mut slices: Vec<IoSliceMut<'_>> = storage
+        .iter_mut()
+        .map(|range| IoSliceMut::new(range))
+        .collect();
+    let error = recvmsg_poll(
+        &receiver,
+        &mut slices,
+        SocketRecvFlags::default(),
+        Receive::Packet,
+    )
+    .unwrap_err();
+    assert_eq!(error.raw_os_error(), Some(libc::EMSGSIZE));
 }

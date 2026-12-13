@@ -358,6 +358,162 @@ async fn receive<S: SocketTestScheduler>(scheduler: &S, socket: &S::Socket, expe
     }
 }
 
+/// A gather longer than the system's vector limit (`IOV_MAX`, 1024 on Linux and macOS) still makes progress, as a stream transfer may be short: borrowed and owned vectored writes send a nonempty prefix instead of failing, even after more leading empty ranges than the limit. A gather of only empty ranges writes nothing.
+pub async fn long_gathers<S>(scheduler: &S, sender: &S::Socket, receiver: &S::Socket)
+where
+    S: SocketStreamWriting + SocketTestScheduler + Sync,
+    S::Socket: 'static,
+{
+    use std::io::IoSlice;
+    const EMPTY: usize = 1100;
+    const RANGES: usize = 2100;
+    let never = Cancellation::never();
+    let mut writer = scheduler.socket_stream_writer(sender).unwrap();
+    let ranges = || {
+        std::iter::repeat_n(Vec::new(), EMPTY)
+            .chain((0..RANGES).map(|index| vec![(index % 251) as u8]))
+            .collect::<Vec<Vec<u8>>>()
+    };
+    let payload: Vec<u8> = ranges().concat();
+    let accepted = async |count: usize| {
+        assert!(
+            count > 0 && count <= payload.len(),
+            "a long gather wrote {count} bytes"
+        );
+        receive(scheduler, receiver, &payload[..count]).await;
+    };
+    let borrowed = ranges();
+    let slices: Vec<IoSlice<'_>> = borrowed.iter().map(|range| IoSlice::new(range)).collect();
+    accepted(writer.write_vectored(&slices, &never).await.unwrap()).await;
+    accepted(
+        writer
+            .write_vectored_with_flags(&slices, SocketSendFlags::default(), &never)
+            .await
+            .unwrap(),
+    )
+    .await;
+    // Owned sequences, whether they supply prepared vectors or not, are returned unchanged.
+    let (result, returned) = writer
+        .write_owned_vectored(ranges(), SocketSendFlags::default(), &never)
+        .await;
+    accepted(result.unwrap()).await;
+    assert_eq!(returned, ranges());
+    let (result, returned) = writer
+        .write_owned_vectored(IoBuffers::new(ranges()), SocketSendFlags::default(), &never)
+        .await;
+    accepted(result.unwrap()).await;
+    assert_eq!(returned.into_inner(), ranges());
+    let empty = vec![IoSlice::new(&[]); EMPTY + RANGES];
+    assert_eq!(writer.write_vectored(&empty, &never).await.unwrap(), 0);
+    let (result, _) = writer
+        .write_owned_vectored(
+            vec![Vec::<u8>::new(); EMPTY + RANGES],
+            SocketSendFlags::default(),
+            &never,
+        )
+        .await;
+    assert_eq!(result.unwrap(), 0);
+    writer.close().await.unwrap();
+}
+
+/// A scatter longer than the system's vector limit (`IOV_MAX`, 1024 on Linux and macOS) still receives, as a stream receive may be short: borrowed, flagged, peeking, owned and immediate vectored reads fill a nonempty prefix instead of failing, even after more leading empty ranges than the limit, and the end of the stream still reads as zero. Once a read has waited for input, establishing the reader, a later read that fills every range the backend passed is not mistaken for a short one that drained the socket: the next read receives input already queued, though no more arrives and the stream has not ended.
+pub async fn long_scatters<S>(scheduler: &S, sender: &S::Socket, receiver: &S::Socket)
+where
+    S: SocketStreamWriting + SocketStreamReading + Sync,
+    S::Socket: 'static,
+{
+    use std::io::IoSliceMut;
+    const EMPTY: usize = 1100;
+    const RANGES: usize = 2100;
+    let never = Cancellation::never();
+    let payload: Vec<u8> = (0..16 * RANGES).map(|index| (index % 251) as u8).collect();
+    let mut writer = scheduler.socket_stream_writer(sender).unwrap();
+    let mut reader = scheduler.socket_stream_reader(receiver).unwrap();
+    // A read that waits for its input establishes the reader, so that later
+    // reads may wait on cached readiness and clear it after a short read.
+    let mut warm = [0];
+    let (read, written) = zip(
+        reader.read_into(&mut warm, &never),
+        writer.write(&[0xff], &never),
+    )
+    .await;
+    assert_eq!((read.unwrap(), written.unwrap(), warm), (1, 1, [0xff]));
+    // All input is queued before the long reads, and the end of the stream,
+    // which keeps readiness, follows only after them.
+    let mut written = 0;
+    while written < payload.len() {
+        written += writer.write(&payload[written..], &never).await.unwrap();
+    }
+    let ranges = || {
+        std::iter::repeat_n(Vec::new(), EMPTY)
+            .chain(std::iter::repeat_n(vec![0], RANGES))
+            .collect::<Vec<Vec<u8>>>()
+    };
+    let mut offset = 0;
+    let mut check = |count: usize, ranges: &[Vec<u8>], consumed: bool| {
+        assert!(count > 0, "a long scatter read nothing");
+        assert_eq!(ranges.concat()[..count], payload[offset..offset + count]);
+        if consumed {
+            offset += count;
+        }
+    };
+    let mut storage = ranges();
+    fn slices(storage: &mut [Vec<u8>]) -> Vec<IoSliceMut<'_>> {
+        storage
+            .iter_mut()
+            .map(|range| IoSliceMut::new(range))
+            .collect()
+    }
+    let count = reader
+        .read_vectored(&mut slices(&mut storage), &never)
+        .await
+        .unwrap();
+    check(count, &storage, true);
+    let peek = SocketRecvFlags { peek: true };
+    for flags in [peek, SocketRecvFlags::default()] {
+        let mut storage = ranges();
+        let result = reader
+            .read_vectored_with_flags(&mut slices(&mut storage), flags, &never)
+            .await
+            .unwrap();
+        check(result.bytes, &storage, !flags.peek);
+    }
+    for flags in [peek, SocketRecvFlags::default()] {
+        let (result, storage) = reader.read_owned_vectored(ranges(), flags, &never).await;
+        check(result.unwrap().bytes, &storage, !flags.peek);
+        let (result, storage) = reader
+            .read_owned_vectored(IoBuffersMut::new(ranges()), flags, &never)
+            .await;
+        check(result.unwrap().bytes, &storage.into_inner(), !flags.peek);
+    }
+    let mut storage = ranges();
+    let count = reader.try_read_vectored(&mut slices(&mut storage)).unwrap();
+    check(count, &storage, true);
+    // Input stays queued, without the end of the stream, which would keep
+    // readiness: a read that filled its window must not have cleared it.
+    let mut storage = ranges();
+    let count = reader
+        .read_vectored(&mut slices(&mut storage), &never)
+        .await
+        .unwrap();
+    check(count, &storage, true);
+    writer.shutdown_write(&never).await.unwrap();
+    loop {
+        let mut storage = ranges();
+        let count = reader
+            .read_vectored(&mut slices(&mut storage), &never)
+            .await
+            .unwrap();
+        if count == 0 {
+            break;
+        }
+        check(count, &storage, true);
+    }
+    assert_eq!(offset, payload.len());
+    reader.close().await.unwrap();
+    writer.close().await.unwrap();
+}
+
 fn completed_or_cancelled(result: OperationResult<()>) {
     assert!(matches!(result, Ok(()) | Err(OperationError::Cancelled(_))));
 }

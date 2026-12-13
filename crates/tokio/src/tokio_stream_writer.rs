@@ -111,7 +111,14 @@ impl<B: IoBuf> SocketStreamWriter for TokioStreamWriter<'_, B> {
             self.state.flush(cancellation).await?;
         }
         self.scheduler
-            .socket_sendmsg_poll(&self.socket, buffers, None, flags, cancellation)
+            .socket_sendmsg_poll(
+                &self.socket,
+                // A stream send may be short, so it passes a window of at most `IOV_MAX` vectors rather than failing on a longer gather.
+                base_scheduler::vectors::stream_slices(buffers),
+                None,
+                flags,
+                cancellation,
+            )
             .await
     }
 
@@ -138,7 +145,13 @@ impl<B: IoBuf> SocketStreamWriter for TokioStreamWriter<'_, B> {
         };
         let (result, message) = self
             .scheduler
-            .socket_sendmsg(&self.socket, message, flags, cancellation)
+            .socket_sendmsg(
+                &self.socket,
+                message,
+                flags,
+                crate::socket_io::Transfer::Stream,
+                cancellation,
+            )
             .await;
         (result, message.buffers)
     }

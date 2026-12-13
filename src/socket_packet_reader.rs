@@ -28,6 +28,8 @@ pub trait SocketPacketReader: Send {
     ) -> impl Future<Output = OperationResult<SocketRecvResult>> + Send;
 
     /// Receive one packet across borrowed vectors in order. The vectors are not advanced; the returned count and truncation flags describe the whole packet attempt.
+    ///
+    /// A packet cannot be split across receives, so a scatter with more ranges than the system accepts in one receive (`IOV_MAX`, 1024 on Linux and macOS) fails with the system's error, `EMSGSIZE` there, and consumes nothing; Windows has no such limit.
     fn read_vectored(
         &mut self,
         buffers: &mut [IoSliceMut<'_>],
@@ -51,7 +53,7 @@ pub trait SocketPacketReader: Send {
         }
     }
 
-    /// Perform one borrowed vectored transfer with explicit flags. Vectors are never advanced implicitly; a short result leaves their ranges unchanged.
+    /// Perform one borrowed vectored transfer with explicit flags. Vectors are never advanced implicitly; a short result leaves their ranges unchanged. The system's vector limit applies, as for [`read_vectored`](Self::read_vectored).
     fn read_vectored_with_flags(
         &mut self,
         buffers: &mut [std::io::IoSliceMut<'_>],
@@ -71,7 +73,7 @@ pub trait SocketPacketReader: Send {
         }
     }
 
-    /// Transfer one message using an owned buffer sequence with explicit flags. Return the original sequence and its unchanged ranges on success, error, and cancellation. Kernel or worker access retains the full owner and stable I/O vectors through retirement, including after future abandonment.
+    /// Transfer one message using an owned buffer sequence with explicit flags. Return the original sequence and its unchanged ranges on success, error, and cancellation. Kernel or worker access retains the full owner and stable I/O vectors through retirement, including after future abandonment. The system's vector limit applies, as for [`read_vectored`](Self::read_vectored).
     fn read_owned_vectored<Buffers: crate::IoBufSequenceMut>(
         &mut self,
         buffers: Buffers,

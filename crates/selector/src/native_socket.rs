@@ -259,6 +259,8 @@ impl NativeSocket {
     }
 
     /// Attempt a synchronous nonblocking message receive using the borrowed I/O vectors directly. No payload, vector, or metadata pointer survives this call.
+    ///
+    /// Every vector is passed, as for a packet, even on a stream socket: more than the system's vector limit (`IOV_MAX`, 1024 on Linux and macOS) fails with `EMSGSIZE` rather than receiving into a prefix. A stream reader caps its scatter instead.
     #[inline]
     pub fn try_recvmsg(
         &self,
@@ -274,6 +276,8 @@ impl NativeSocket {
     }
 
     /// Attempt a synchronous nonblocking message send using the borrowed I/O vectors directly. No payload, vector, or address pointer survives this call.
+    ///
+    /// Every vector is passed, as for a packet, even on a stream socket: more than the system's vector limit (`IOV_MAX`, 1024 on Linux and macOS) fails with `EMSGSIZE` rather than sending a prefix. A stream writer caps its gather instead.
     #[inline]
     pub fn try_sendmsg(
         &self,

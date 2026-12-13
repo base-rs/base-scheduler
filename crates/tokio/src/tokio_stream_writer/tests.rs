@@ -26,6 +26,8 @@ conformance!(
     overlapped_read_write,
     abandoned_admission,
     bound_io,
+    long_gathers,
+    long_scatters,
     shutdown_write,
     shutdown_write_awaits_output
 );

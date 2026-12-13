@@ -363,3 +363,23 @@ fn bound_socket_handles_reuse_storage() {
         base_scheduler_conformance::socket_resources::stream(scheduler, sender, receiver).await;
     });
 }
+
+#[test]
+fn long_gathers_write_a_prefix_within_the_vector_limit() {
+    run_stream(SocketDomain::Ipv4, async |scheduler, sender, receiver| {
+        base_scheduler_conformance::socket_stream_writing::long_gathers(
+            scheduler, sender, receiver,
+        )
+        .await;
+    });
+}
+
+#[test]
+fn long_scatters_read_a_prefix_and_keep_readiness_after_filling_their_window() {
+    run_stream(SocketDomain::Ipv4, async |scheduler, sender, receiver| {
+        base_scheduler_conformance::socket_stream_writing::long_scatters(
+            scheduler, sender, receiver,
+        )
+        .await;
+    });
+}

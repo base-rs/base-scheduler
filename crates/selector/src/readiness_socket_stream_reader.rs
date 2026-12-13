@@ -448,7 +448,8 @@ impl<const SUPPORT_OOB: bool> SocketStreamReader for ReadinessSocketStreamReader
             cancellation.check()?;
             return Ok(0);
         }
-        let capacity = buffers.iter().map(|buffer| buffer.len()).sum();
+        // A stream receive passes only its window of the ranges, so a full window is not a short read.
+        let capacity = base_scheduler::vectors::stream_capacity(buffers);
         let count = self
             .read_with(capacity, cancellation, |socket| {
                 socket_io::recvmsg_poll(
@@ -486,7 +487,8 @@ impl<const SUPPORT_OOB: bool> SocketStreamReader for ReadinessSocketStreamReader
         }
         // The receive keeps its full result here and reports only its count.
         let mut received = SocketRecvResult::default();
-        let capacity = buffers.iter().map(|buffer| buffer.len()).sum();
+        // A stream receive passes only its window of the ranges, so a full window is not a short read.
+        let capacity = base_scheduler::vectors::stream_capacity(buffers);
         let count = self
             .read_with(capacity, cancellation, |socket| {
                 received =
@@ -526,9 +528,8 @@ impl<const SUPPORT_OOB: bool> SocketStreamReader for ReadinessSocketStreamReader
         // Like `read_owned`, every receive completes synchronously within this
         // future, which retains the owner and returns it with every outcome.
         let mut received = SocketRecvResult::default();
-        let capacity = (0..buffers.buffer_count())
-            .map(|index| buffers.buffer(index).len())
-            .sum();
+        // A stream receive passes only its window of the ranges, so a full window is not a short read.
+        let capacity = base_scheduler::vectors::sequence_capacity(&buffers);
         let result = {
             let mut vectors = socket_io::IoVectors::new();
             let (buffers, received) = (&mut buffers, &mut received);

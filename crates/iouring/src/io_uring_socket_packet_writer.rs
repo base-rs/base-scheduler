@@ -121,6 +121,7 @@ impl SocketPacketWriter for IoUringSocketPacketWriter<'_> {
                 self.monitor.socket(),
                 crate::SocketMessage { buffers, address },
                 flags,
+                crate::retained_socket::Transfer::Packet,
                 cancellation,
             )
             .await;
