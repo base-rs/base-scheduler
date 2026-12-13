@@ -220,7 +220,13 @@ impl<B: IoBuf> SocketStreamWriter for ReadinessSocketStreamWriter<'_, B> {
             self.wait(cancellation).await?;
         }
         self.write_with(cancellation, |socket| {
-            socket_io::sendmsg_poll(socket, buffers, None, flags)
+            // A stream send may be short, so it passes a window of at most `IOV_MAX` vectors rather than failing on a longer gather.
+            socket_io::sendmsg_poll(
+                socket,
+                base_scheduler::vectors::stream_slices(buffers),
+                None,
+                flags,
+            )
         })
         .await
     }
@@ -247,7 +253,7 @@ impl<B: IoBuf> SocketStreamWriter for ReadinessSocketStreamWriter<'_, B> {
             let mut vectors = socket_io::IoVectors::new();
             let buffers = &mut buffers;
             self.write_with(cancellation, move |socket| {
-                vectors.send(socket, &*buffers, None, flags)
+                vectors.send(socket, &*buffers, None, flags, socket_io::Transfer::Stream)
             })
             .await
         };

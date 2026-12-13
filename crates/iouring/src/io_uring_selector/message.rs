@@ -3,9 +3,11 @@
 
 use super::socket::{retain_socket, retry_operation};
 use super::*;
+use crate::retained_socket::Transfer;
 use crate::{Interest, SocketMessage};
+use base_scheduler::vectors::sequence_window;
 use base_scheduler_selector::ecn;
-use std::cell::UnsafeCell;
+use std::{cell::UnsafeCell, ops::Range};
 
 type MessageResult<B> = (io::Result<SocketRecvResult>, B);
 type Prepare<B> = fn(&mut B, &mut Vec<libc::iovec>) -> (*mut libc::iovec, usize);
@@ -197,13 +199,6 @@ pub(crate) fn validate_lengths(
     Ok(())
 }
 
-fn validate<B: IoBufSequence>(buffers: &B) -> io::Result<()> {
-    validate_lengths(
-        buffers.buffer_count(),
-        (0..buffers.buffer_count()).map(|index| buffers.buffer(index).len()),
-    )
-}
-
 fn empty_vector(vectors: &mut Vec<libc::iovec>) -> (*mut libc::iovec, usize) {
     // A single empty vector preserves empty datagrams on kernels that reject zero vectors.
     vectors.push(libc::iovec {
@@ -213,18 +208,44 @@ fn empty_vector(vectors: &mut Vec<libc::iovec>) -> (*mut libc::iovec, usize) {
     (vectors.as_mut_ptr(), 1)
 }
 
+fn validate_window<B: IoBufSequence>(buffers: &B, window: Range<usize>) -> io::Result<()> {
+    validate_lengths(
+        window.len(),
+        window.map(|index| buffers.buffer(index).len()),
+    )
+}
+
 fn sending<B: IoBufSequence>(
     buffers: &mut B,
     vectors: &mut Vec<libc::iovec>,
 ) -> (*mut libc::iovec, usize) {
-    if buffers.buffer_count() == 0 {
+    let window = 0..buffers.buffer_count();
+    sending_window(buffers, vectors, window)
+}
+
+// A stream transfer may be short, so it passes only its window of at most `IOV_MAX` vectors rather than failing on a longer gather or scatter.
+fn sending_stream<B: IoBufSequence>(
+    buffers: &mut B,
+    vectors: &mut Vec<libc::iovec>,
+) -> (*mut libc::iovec, usize) {
+    let window = sequence_window(buffers);
+    sending_window(buffers, vectors, window)
+}
+
+fn sending_window<B: IoBufSequence>(
+    buffers: &mut B,
+    vectors: &mut Vec<libc::iovec>,
+    window: Range<usize>,
+) -> (*mut libc::iovec, usize) {
+    if window.is_empty() {
         return empty_vector(vectors);
     }
     if let Some(slices) = buffers.io_slices() {
+        let slices = &slices[window];
         // IoSlice has the native iovec layout. Inline arrays are stable because their sequence lives in the immobile request, while IoBuffers can reuse its existing allocation.
         return (slices.as_ptr().cast_mut().cast(), slices.len());
     }
-    vectors.extend((0..buffers.buffer_count()).map(|index| {
+    vectors.extend(window.map(|index| {
         let bytes = buffers.buffer(index);
         libc::iovec {
             iov_base: bytes.as_ptr().cast_mut().cast(),
@@ -238,14 +259,31 @@ fn receiving<B: IoBufSequenceMut>(
     buffers: &mut B,
     vectors: &mut Vec<libc::iovec>,
 ) -> (*mut libc::iovec, usize) {
-    let count = buffers.buffer_count();
-    if count == 0 {
+    let window = 0..buffers.buffer_count();
+    receiving_window(buffers, vectors, window)
+}
+
+fn receiving_stream<B: IoBufSequenceMut>(
+    buffers: &mut B,
+    vectors: &mut Vec<libc::iovec>,
+) -> (*mut libc::iovec, usize) {
+    let window = sequence_window(&*buffers);
+    receiving_window(buffers, vectors, window)
+}
+
+fn receiving_window<B: IoBufSequenceMut>(
+    buffers: &mut B,
+    vectors: &mut Vec<libc::iovec>,
+    window: Range<usize>,
+) -> (*mut libc::iovec, usize) {
+    if window.is_empty() {
         return empty_vector(vectors);
     }
     if let Some(slices) = buffers.io_slices_mut() {
+        let slices = &slices[window];
         return (slices.as_ptr().cast_mut().cast(), slices.len());
     }
-    for index in 0..count {
+    for index in window {
         let bytes = buffers.buffer_mut(index);
         vectors.push(libc::iovec {
             iov_base: bytes.as_mut_ptr().cast(),
@@ -303,12 +341,17 @@ impl IoUringSelector {
         socket: &impl SocketSource,
         message: SocketMessage<B>,
         flags: SocketSendFlags,
+        transfer: Transfer,
         cancellation: &Cancellation,
     ) -> (OperationResult<usize>, SocketMessage<B>) {
+        let (window, prepare): (_, Prepare<B>) = match transfer {
+            Transfer::Stream => (sequence_window(&message.buffers), sending_stream),
+            Transfer::Packet => (0..message.buffers.buffer_count(), sending),
+        };
         if let Err(error) = cancellation
             .check()
             .map_err(OperationError::from)
-            .and_then(|()| validate(&message.buffers).map_err(Into::into))
+            .and_then(|()| validate_window(&message.buffers, window).map_err(Into::into))
         {
             return (Err(error), message);
         }
@@ -325,7 +368,7 @@ impl IoUringSelector {
                     socket,
                     buffers,
                     MessageOperation::Send(flags, address),
-                    sending,
+                    prepare,
                     cancellation,
                 )
             },
@@ -349,10 +392,16 @@ impl IoUringSelector {
         receive: crate::retained_socket::Receive,
         cancellation: &Cancellation,
     ) -> (OperationResult<SocketRecvResult>, B) {
+        let (window, prepare): (_, Prepare<B>) = match receive {
+            crate::retained_socket::Receive::Stream => {
+                (sequence_window(&buffers), receiving_stream)
+            }
+            crate::retained_socket::Receive::Packet => (0..buffers.buffer_count(), receiving),
+        };
         if let Err(error) = cancellation
             .check()
             .map_err(OperationError::from)
-            .and_then(|()| validate(&buffers).map_err(Into::into))
+            .and_then(|()| validate_window(&buffers, window).map_err(Into::into))
         {
             return (Err(error), buffers);
         }
@@ -368,7 +417,7 @@ impl IoUringSelector {
                     socket,
                     buffers,
                     MessageOperation::Receive(flags, receive),
-                    receiving,
+                    prepare,
                     cancellation,
                 )
             },

@@ -70,6 +70,16 @@ fn stream_output_supports_borrowed_and_owned_transfers() {
 }
 
 #[test]
+fn stream_output_writes_a_prefix_of_a_gather_longer_than_the_vector_limit() {
+    stream_case(socket_stream_writing::long_gathers);
+}
+
+#[test]
+fn stream_input_reads_a_prefix_of_a_scatter_longer_than_the_vector_limit() {
+    stream_case(socket_stream_writing::long_scatters);
+}
+
+#[test]
 fn stream_input_preserves_peek_and_owned_ranges_and_rejects_closed_calls() {
     stream_case(async |scheduler, sender, receiver| {
         let never = Cancellation::never();

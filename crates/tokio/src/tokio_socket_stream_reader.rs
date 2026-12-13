@@ -296,9 +296,10 @@ impl<const SUPPORT_OOB: bool> SocketStreamReader for TokioSocketStreamReader<'_,
                 .await;
         }
         let mut received = SocketRecvResult::default();
+        // A stream receive passes only its window of the ranges, so a full window is not a short read.
         receive!(
             self,
-            buffers.iter().map(|buffer| buffer.len()).sum(),
+            base_scheduler::vectors::stream_capacity(buffers),
             cancellation,
             |socket: &socket2::Socket| {
                 received = crate::socket_io::recvmsg_poll(
@@ -337,17 +338,22 @@ impl<const SUPPORT_OOB: bool> SocketStreamReader for TokioSocketStreamReader<'_,
         if flags.peek {
             return self
                 .scheduler
-                .socket_recvmsg(&self.socket, buffers, flags, cancellation)
+                .socket_recvmsg(
+                    &self.socket,
+                    buffers,
+                    flags,
+                    crate::socket_io::Receive::Stream,
+                    cancellation,
+                )
                 .await;
         }
         let mut buffers = buffers;
         let mut received = SocketRecvResult::default();
         let mut vectors = crate::socket_io::IoVectors::new();
+        // A stream receive passes only its window of the ranges, so a full window is not a short read.
         let result = receive!(
             self,
-            (0..buffers.buffer_count())
-                .map(|index| buffers.buffer(index).len())
-                .sum(),
+            base_scheduler::vectors::sequence_capacity(&buffers),
             cancellation,
             |socket: &socket2::Socket| {
                 received = vectors.recv(

@@ -1,6 +1,7 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
+use base_scheduler::vectors;
 use base_scheduler::{SocketRecvFlags, SocketRecvResult, SocketSendFlags};
 use base_scheduler_selector::{NativeSocket, ecn};
 use socket2::SockAddr;
@@ -67,6 +68,13 @@ pub(crate) enum Receive {
     Packet,
 }
 
+/// Whether a send is of a stream, which may transfer a prefix and so passes only the window [`vectors`](base_scheduler::vectors) selects, or of a packet, which cannot be split and passes every vector.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Transfer {
+    Stream,
+    Packet,
+}
+
 #[inline]
 pub(crate) fn recvmsg(
     socket: &RegisteredSocket,
@@ -74,6 +82,11 @@ pub(crate) fn recvmsg(
     flags: SocketRecvFlags,
     receive: Receive,
 ) -> io::Result<SocketRecvResult> {
+    // A stream receive may be short, so it passes only its window of the caller's ranges. Unlike `sendmsg`, which passes whatever it is given and so expects a stream writer to slice its gather first, this applies the window itself.
+    let buffers = match receive {
+        Receive::Stream => vectors::stream_slices_mut(buffers),
+        Receive::Packet => buffers,
+    };
     validate(buffers.len(), buffers.iter().map(|buffer| buffer.len()))?;
     let empty = libc::iovec {
         iov_base: std::ptr::null_mut(),
@@ -121,6 +134,7 @@ pub(crate) fn recvmsg(
         ecn: ecn::parse(&control.0[..control_length], control_truncated),
     })
 }
+/// Send every given vector. A stream writer passes only its window ([`vectors::stream_slices`]), while `recvmsg` applies the window itself for a stream receive.
 #[inline]
 pub(crate) fn sendmsg(
     socket: &RegisteredSocket,

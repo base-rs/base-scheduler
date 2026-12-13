@@ -939,3 +939,34 @@ fn default_owned_reads_reject_urgent_data_like_borrowed_reads() {
     assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Unsupported);
     assert_eq!(buffer.len(), 64);
 }
+
+// A worker-driven selector is the path that caches readiness and clears it
+// after a short read, so a read that fills its whole window must not count as
+// short, or the input still queued behind it would wait for readiness that
+// never comes.
+#[test]
+fn long_scatters_keep_readiness_after_filling_their_window() {
+    let (selector, drivers) =
+        ReadinessSelector::with_workers(SelectorOptions::default(), 1).unwrap();
+    let mut worker = drivers.into_iter().next().unwrap().enter();
+    drive(
+        async {
+            let (sender, receiver) = base_scheduler_conformance::socket::stream_pair(
+                &selector,
+                base_scheduler::SocketDomain::Ipv4,
+            )
+            .await;
+            base_scheduler_conformance::socket_stream_writing::long_scatters(
+                &selector, &sender, &receiver,
+            )
+            .await;
+            base_scheduler::SocketClose::socket_close(&selector, sender)
+                .await
+                .unwrap();
+            base_scheduler::SocketClose::socket_close(&selector, receiver)
+                .await
+                .unwrap();
+        },
+        &mut worker,
+    );
+}

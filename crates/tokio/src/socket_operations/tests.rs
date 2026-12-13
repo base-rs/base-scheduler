@@ -351,6 +351,7 @@ fn incompatible_runtime_rejects_operations_and_returns_original_owners() {
                         address: None,
                     },
                     SocketSendFlags::default(),
+                    crate::socket_io::Transfer::Stream,
                     &never,
                 )
                 .await;
@@ -545,6 +546,7 @@ fn prepared_message_io_reuses_vectors_and_payload_without_fresh_allocations() {
                 &client,
                 message,
                 SocketSendFlags::default(),
+                crate::socket_io::Transfer::Stream,
                 &token,
             ));
             assert_eq!(sent.0.unwrap(), 8);
@@ -553,6 +555,7 @@ fn prepared_message_io_reuses_vectors_and_payload_without_fresh_allocations() {
                 &server,
                 buffers,
                 SocketRecvFlags::default(),
+                crate::socket_io::Receive::Stream,
                 &token,
             ));
             assert_eq!(received.0.unwrap().bytes, 8);

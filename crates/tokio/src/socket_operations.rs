@@ -299,6 +299,7 @@ impl TokioScheduler {
         socket: &TokioSocket,
         message: SocketMessage<B>,
         flags: SocketSendFlags,
+        transfer: socket_io::Transfer,
         cancellation: &Cancellation,
     ) -> (OperationResult<usize>, SocketMessage<B>) {
         let mut vectors = IoVectors::new();
@@ -307,7 +308,9 @@ impl TokioScheduler {
             message,
             cancellation,
             Interest::Writable,
-            move |socket, message| vectors.send(socket, &message.buffers, message.address, flags),
+            move |socket, message| {
+                vectors.send(socket, &message.buffers, message.address, flags, transfer)
+            },
         )
         .await
     }
@@ -319,6 +322,7 @@ impl TokioScheduler {
         socket: &TokioSocket,
         buffers: B,
         flags: SocketRecvFlags,
+        receive: socket_io::Receive,
         cancellation: &Cancellation,
     ) -> (OperationResult<SocketRecvResult>, B) {
         let mut vectors = IoVectors::new();
@@ -327,7 +331,7 @@ impl TokioScheduler {
             buffers,
             cancellation,
             Interest::Readable,
-            move |socket, buffers| vectors.recv(socket, buffers, flags, socket_io::Receive::Packet),
+            move |socket, buffers| vectors.recv(socket, buffers, flags, receive),
         )
         .await
     }

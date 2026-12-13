@@ -22,6 +22,8 @@ pub trait SocketStreamWriter: Send {
     ) -> impl Future<Output = OperationResult<usize>> + Send;
 
     /// Write once from borrowed vectors after previous accepted output completes. Short progress does not advance the caller's vectors.
+    ///
+    /// A gather longer than the system accepts in one send (`IOV_MAX`, 1024 on Linux and macOS) writes a prefix rather than failing: this workspace's backends skip leading empty ranges, so that nonempty input always makes progress, and pass at most that many of the rest.
     fn write_vectored(
         &mut self,
         buffers: &[IoSlice<'_>],
@@ -73,7 +75,7 @@ pub trait SocketStreamWriter: Send {
         }
     }
 
-    /// Perform one borrowed vectored transfer with explicit flags. Vectors are never advanced implicitly; a short result leaves their ranges unchanged.
+    /// Perform one borrowed vectored transfer with explicit flags. Vectors are never advanced implicitly; a short result leaves their ranges unchanged. A long gather writes a prefix, as for [`write_vectored`](Self::write_vectored).
     fn write_vectored_with_flags(
         &mut self,
         buffers: &[std::io::IoSlice<'_>],
@@ -93,7 +95,7 @@ pub trait SocketStreamWriter: Send {
         }
     }
 
-    /// Transfer one message using an owned buffer sequence with explicit flags. Return the original sequence and its unchanged ranges on success, error, and cancellation. Kernel or worker access retains the full owner and stable I/O vectors through retirement, including after future abandonment. This awaits earlier accepted output before transferring bytes.
+    /// Transfer one message using an owned buffer sequence with explicit flags. Return the original sequence and its unchanged ranges on success, error, and cancellation. Kernel or worker access retains the full owner and stable I/O vectors through retirement, including after future abandonment. This awaits earlier accepted output before transferring bytes. A long gather writes a prefix, as for [`write_vectored`](Self::write_vectored).
     fn write_owned_vectored<Buffers: crate::IoBufSequence>(
         &mut self,
         buffers: Buffers,

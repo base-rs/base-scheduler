@@ -4,6 +4,7 @@
 //! Synchronous, nonblocking IP syscalls. No native pointer escapes a call.
 
 use crate::Interest;
+use base_scheduler::vectors;
 use base_scheduler::{
     IoBufSequence, IoBufSequenceMut, SocketDomain, SocketProtocol, SocketRecvFlags,
     SocketRecvResult, SocketSendFlags, SocketType,
@@ -14,6 +15,7 @@ use std::ptr;
 use std::{
     io::{self, IoSlice, IoSliceMut},
     net::SocketAddr,
+    ops::Range,
 };
 
 #[cfg(unix)]
@@ -186,6 +188,22 @@ type NativeVector = libc::iovec;
 #[cfg(windows)]
 type NativeVector = WSABUF;
 
+/// Whether a send is of a stream, which may transfer a prefix and so passes only the window [`vectors`](base_scheduler::vectors) selects, or of a packet, which cannot be split and passes every vector.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Transfer {
+    Stream,
+    Packet,
+}
+
+/// The ranges of an owned sequence one transfer passes: a stream's window, or every range of a packet.
+fn window<B: IoBufSequence + ?Sized>(buffers: &B, stream: bool) -> Range<usize> {
+    if stream {
+        vectors::sequence_window(buffers)
+    } else {
+        0..buffers.buffer_count()
+    }
+}
+
 /// Scratch capacity is reused between attempts; raw pointers are rebuilt before every syscall and never used after it returns. Prepared packages bypass scratch entirely.
 pub(crate) struct IoVectors {
     scratch: Vec<NativeVector>,
@@ -210,36 +228,47 @@ impl IoVectors {
     fn sending<B: IoBufSequence>(
         &mut self,
         buffers: &B,
+        transfer: Transfer,
     ) -> io::Result<(*const NativeVector, usize)> {
-        validate(buffers)?;
-        if buffers.buffer_count() == 0 {
+        let window = window(buffers, transfer == Transfer::Stream);
+        validate_lengths(
+            window.len(),
+            window.clone().map(|index| buffers.buffer(index).len()),
+        )?;
+        if window.is_empty() {
             return Ok(self.empty());
         }
         if let Some(vectors) = buffers.io_slices() {
+            let vectors = &vectors[window];
             // IoSlice is ABI-compatible with iovec/WSABUF. The retained sequence keeps this array and its bytes alive through the synchronous call.
             return Ok((vectors.as_ptr().cast(), vectors.len()));
         }
         self.scratch.clear();
         self.scratch
-            .extend((0..buffers.buffer_count()).map(|index| native_vector(buffers.buffer(index))));
+            .extend(window.map(|index| native_vector(buffers.buffer(index))));
         Ok((self.scratch.as_ptr(), self.scratch.len()))
     }
 
     fn receiving<B: IoBufSequenceMut>(
         &mut self,
         buffers: &mut B,
+        receive: Receive,
     ) -> io::Result<(*const NativeVector, usize)> {
-        validate(buffers)?;
-        let count = buffers.buffer_count();
-        if count == 0 {
+        let window = window(&*buffers, receive == Receive::Stream);
+        validate_lengths(
+            window.len(),
+            window.clone().map(|index| buffers.buffer(index).len()),
+        )?;
+        if window.is_empty() {
             return Ok(self.empty());
         }
         if let Some(vectors) = buffers.io_slices_mut() {
+            let vectors = &vectors[window];
             // IoSliceMut supplies native layout. The syscall only reads the vector array and writes the exclusively borrowed payload; it never changes vector entries.
             return Ok((vectors.as_ptr().cast(), vectors.len()));
         }
         self.scratch.clear();
-        for index in 0..count {
+        for index in window {
             let bytes = buffers.buffer_mut(index);
             #[cfg(unix)]
             self.scratch.push(libc::iovec {
@@ -261,8 +290,9 @@ impl IoVectors {
         buffers: &B,
         address: Option<SocketAddr>,
         flags: SocketSendFlags,
+        transfer: Transfer,
     ) -> io::Result<usize> {
-        let (vectors, count) = self.sending(buffers)?;
+        let (vectors, count) = self.sending(buffers, transfer)?;
         // SAFETY: The sequence retains the vector array and all payload ranges until this synchronous call returns.
         unsafe { send_vectors(socket, vectors, count, address, send_flags(flags)) }
     }
@@ -274,7 +304,7 @@ impl IoVectors {
         flags: SocketRecvFlags,
         receive: Receive,
     ) -> io::Result<SocketRecvResult> {
-        let (vectors, count) = self.receiving(buffers)?;
+        let (vectors, count) = self.receiving(buffers, receive)?;
         // SAFETY: The sequence retains the vector array and all payload ranges until this synchronous call returns.
         unsafe { recv_vectors(socket, vectors, count, recv_flags(flags), receive) }
     }
@@ -484,6 +514,11 @@ pub(crate) fn recvmsg_poll(
     flags: SocketRecvFlags,
     receive: Receive,
 ) -> io::Result<SocketRecvResult> {
+    // A stream receive may be short, so it passes only its window of the caller's ranges.
+    let buffers = match receive {
+        Receive::Stream => vectors::stream_slices_mut(buffers),
+        Receive::Packet => buffers,
+    };
     validate_lengths(buffers.len(), buffers.iter().map(|buffer| buffer.len()))?;
     let empty = native_vector(&[]);
     let (vectors, count) = if buffers.is_empty() {
@@ -509,13 +544,6 @@ fn native_vector(bytes: &[u8]) -> NativeVector {
         buf: bytes.as_ptr().cast_mut(),
         len: bytes.len() as u32,
     }
-}
-
-fn validate<B: IoBufSequence>(buffers: &B) -> io::Result<()> {
-    validate_lengths(
-        buffers.buffer_count(),
-        (0..buffers.buffer_count()).map(|index| buffers.buffer(index).len()),
-    )
 }
 
 fn validate_lengths(count: usize, mut lengths: impl Iterator<Item = usize>) -> io::Result<()> {

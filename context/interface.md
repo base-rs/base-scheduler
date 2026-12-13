@@ -38,9 +38,9 @@ The Tokio backend provides all four socket handles. Native forwards its selector
 | --- | --- | --- |
 | `read` | `(C) → OperationResult<Option<Buffer>>` | One owned initialized chunk. `None` means EOF or closed input. The returned chunk can outlive the reader and subsequent reads. |
 | `read_into` | `(&mut [u8], C) → OperationResult<usize>` | One possibly short borrowed transfer. Zero with nonempty capacity means EOF; an empty destination completes immediately after handle and cancellation checks, without establishing EOF. |
-| `read_vectored` | `(&mut [IoSliceMut], C) → OperationResult<usize>` | One scatter read into borrowed initialized ranges. No read-exact or framing behavior. |
+| `read_vectored` | `(&mut [IoSliceMut], C) → OperationResult<usize>` | One scatter read into borrowed initialized ranges. No read-exact or framing behavior. A scatter longer than the system's vector limit (`IOV_MAX`, 1024 on Linux and macOS) reads into a prefix rather than failing: backends skip leading empty ranges, then pass at most that many. |
 | `try_read_into` | `(&mut [u8]) → io::Result<usize>`, synchronous | One borrowed read attempted now. It never waits, registers interest or consults cached readiness, so it observes input, EOF and errors the transport has already queued. `WouldBlock` means no input now. Zero with nonempty capacity means EOF; an empty destination returns zero once the handle is open and no abandoned owned operation retains it. Closing the scheduler does not affect it, and it does not detect urgent data. Wrappers forward it to their inner reader. |
-| `try_read_vectored` | `(&mut [IoSliceMut]) → io::Result<usize>`, synchronous | `try_read_into` across borrowed ranges, possibly short. Entirely empty storage returns zero once the handle is open. The provided default passes the first nonempty range to `try_read_into`, as `std::io::Read::read_vectored` does; this workspace's backends pass every range to one transfer. |
+| `try_read_vectored` | `(&mut [IoSliceMut]) → io::Result<usize>`, synchronous | `try_read_into` across borrowed ranges, possibly short. Entirely empty storage returns zero once the handle is open. The provided default passes the first nonempty range to `try_read_into`, as `std::io::Read::read_vectored` does; this workspace's backends pass every range to one transfer, up to the system's vector limit as for `read_vectored`. |
 | `close` | `() → io::Result<()>` | Stop input and await registration retirement. Does not close or shut down the socket; returned chunks remain valid. |
 
 Every receive which consumes input, whatever its shape, follows one readiness policy: after the reader has received data it may wait on cached readiness before its syscall, so polling it once can miss input already queued. Use `try_read_into` or `try_read_vectored` to attempt a receive now. Peeks reach the socket on their first poll. Ordinary errors and cancellation end the current wait without closing the reader or rolling back consumed bytes. An owned read waiting for storage is cancellable. Idle demand-driven reception returns its payload storage before waiting for readiness, so unused connections need not reserve the entire shared budget.
@@ -52,7 +52,7 @@ Every receive which consumes input, whatever its shape, follows one readiness po
 | Method | Arguments → awaited result | Semantics |
 | --- | --- | --- |
 | `write` | `(&[u8], C) → OperationResult<usize>` | Await prior submitted output, then make one possibly partial borrowed transfer. The unwritten suffix remains the caller's responsibility. |
-| `write_vectored` | `(&[IoSlice], C) → OperationResult<usize>` | The same ordering with borrowed vectors; short progress does not advance the caller's slices. |
+| `write_vectored` | `(&[IoSlice], C) → OperationResult<usize>` | The same ordering with borrowed vectors; short progress does not advance the caller's slices. A gather longer than the system's vector limit (`IOV_MAX`, 1024 on Linux and macOS) writes a prefix rather than failing: backends skip leading empty ranges, then pass at most that many. |
 | `submit` | `(Buffer, C) → Result<(), (OperationError, Buffer)>` | Finish the prior logical write, then accept the complete new owner. Rejection returns it unchanged and writes none of it. Accepted partial-write retries progress without further handle polling. |
 | `flush` | `(C) → OperationResult<()>` | Await all accepted output or its terminal error. Cancelling this wait does not cancel accepted output. Success means socket acceptance, not peer acknowledgement or a future zero-copy memory-retirement notification. |
 | `shutdown_write` | `(C) → OperationResult<()>` | Await accepted output as `flush` does, then shut down the whole socket's write direction, so the peer reads the end of the stream while the socket's readers keep reading. A failed or cancelled wait shuts nothing down, and a cancelled one can be repeated; cancellation governs only that wait. Afterwards writes fail, and a `submit` reports its failure at the next `flush` or `submit`; shutting down again, or after a reset, may fail depending on the platform. `Unsupported` by default, so wrapping writers must forward it. |
@@ -68,7 +68,7 @@ The submission token continues to govern accepted output until its send result. 
 | --- | --- | --- |
 | `read` | `(C) → OperationResult<Option<Message>>` | One independently owned message with payload, source metadata, and truncation status. An empty datagram is `Some`; `None` means closed input. |
 | `read_into` | `(&mut [u8], C) → OperationResult<SocketRecvResult>` | Receive one packet into borrowed storage, preserving source and truncation metadata. |
-| `read_vectored` | `(&mut [IoSliceMut], C) → OperationResult<SocketRecvResult>` | Receive one packet across borrowed ranges; preserve the same message metadata. |
+| `read_vectored` | `(&mut [IoSliceMut], C) → OperationResult<SocketRecvResult>` | Receive one packet across borrowed ranges; preserve the same message metadata. A packet cannot be split, so more ranges than the system's vector limit fail with its error (`EMSGSIZE` on Linux and macOS). |
 | `close` | `() → io::Result<()>` | Stop input and await registration retirement, preserving already returned messages. |
 
 [`SocketPacketWriter`](https://github.com/base-rs/base-scheduler/blob/main/src/socket_packet_writer.rs) sends one packet per operation. `address: Option<SocketAddress>` selects a destination; `None` uses the connected peer.
@@ -76,7 +76,7 @@ The submission token continues to govern accepted output until its send result. 
 | Method | Arguments → awaited result | Semantics |
 | --- | --- | --- |
 | `write` | `(&[u8], address, C) → OperationResult<usize>` | Send one packet from borrowed storage. |
-| `write_vectored` | `(&[IoSlice], address, C) → OperationResult<usize>` | Gather borrowed ranges into one packet without requiring a contiguous application copy. |
+| `write_vectored` | `(&[IoSlice], address, C) → OperationResult<usize>` | Gather borrowed ranges into one packet without requiring a contiguous application copy. A packet cannot be split, so more ranges than the system's vector limit fail with its error (`EMSGSIZE` on Linux and macOS). |
 | `write_owned` | `(B: IoBuf, address, C) → BufferResult<B>` | Retain a stable owner through one send and return it alongside the result. |
 | `close` | `() → io::Result<()>` | Await registration retirement without closing or shutting down the socket. |
 
@@ -123,7 +123,7 @@ The ordinary methods remain the fast path. Use these variants when protocol sema
 | Writer `write_owned` | `(B: IoBuf, [destination], C) → BufferResult<B>` | One owned transfer returning the owner on every result. |
 | Writer `write_owned_vectored` | `(Buffers: IoBufSequence, [destination], SocketSendFlags, C) → (OperationResult<usize>, Buffers)` | One owned gather send; packets preserve one message boundary. |
 
-Destination arguments apply to packet writers only. Stream writes await earlier submitted output before making another transfer. No vectored method advances the caller's vectors. An owned sequence retains every buffer and stable native I/O vector until access retires, including after the waiter is dropped or forgotten. Borrowed variants access bytes only synchronously within each poll. These contracts do not prescribe copies, allocations, or a particular backend mechanism. Abandoning an owned operation can leave its sequential lane busy, with successors reporting `WouldBlock` until backend access retires. Await `close()` to establish retirement.
+Destination arguments apply to packet writers only. Stream writes await earlier submitted output before making another transfer. No vectored method advances the caller's vectors. Vectored stream transfers, borrowed and owned, reads and writes, peeks included, transfer a prefix of a scatter or gather longer than the system's vector limit, while vectored packet transfers fail with the system's error, as `read_vectored` and `write_vectored` describe. An owned sequence retains every buffer and stable native I/O vector until access retires, including after the waiter is dropped or forgotten. Borrowed variants access bytes only synchronously within each poll. These contracts do not prescribe copies, allocations, or a particular backend mechanism. Abandoning an owned operation can leave its sequential lane busy, with successors reporting `WouldBlock` until backend access retires. Await `close()` to establish retirement.
 
 ## Filesystem control
 

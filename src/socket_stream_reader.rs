@@ -51,7 +51,7 @@ pub trait SocketStreamReader: Send {
     /// Attempt one borrowed read now, without waiting, registering interest, or consulting cached readiness. Unlike polling [`read_into`](Self::read_into) once, this always reaches the transport, so it observes input, EOF or errors the operating system has already queued. Zero with nonempty storage is EOF; `WouldBlock` means no input is available now, including while an abandoned owned operation still retains the handle. An empty destination completes with zero after checking that the handle is open, without establishing EOF. It checks only this reader's handle, not whether the scheduler is closed, and does not detect urgent data. Wrappers must forward this to their inner reader rather than polling a read.
     fn try_read_into(&mut self, buffer: &mut [u8]) -> io::Result<usize>;
 
-    /// Attempt one borrowed scatter read now, with [`try_read_into`](Self::try_read_into)'s contract: it never waits, registers interest or consults cached readiness, unlike polling [`read_vectored`](Self::read_vectored) once. Entirely empty storage completes with zero after checking that the handle is open. The default passes the first nonempty range to `try_read_into`, a valid if possibly shorter scatter read; this workspace's backends pass every range to one transfer. Wrappers must forward this to their inner reader rather than polling a read.
+    /// Attempt one borrowed scatter read now, with [`try_read_into`](Self::try_read_into)'s contract: it never waits, registers interest or consults cached readiness, unlike polling [`read_vectored`](Self::read_vectored) once. Entirely empty storage completes with zero after checking that the handle is open. The default passes the first nonempty range to `try_read_into`, a valid if possibly shorter scatter read; this workspace's backends pass every range to one transfer, up to the system's vector limit as for [`read_vectored`](Self::read_vectored). Wrappers must forward this to their inner reader rather than polling a read.
     fn try_read_vectored(&mut self, buffers: &mut [IoSliceMut<'_>]) -> io::Result<usize> {
         match buffers.iter_mut().find(|buffer| !buffer.is_empty()) {
             Some(buffer) => self.try_read_into(buffer),
@@ -60,6 +60,8 @@ pub trait SocketStreamReader: Send {
     }
 
     /// Scatter a single read across borrowed ranges without allocating an I/O-vector array or copying payloads. Entirely empty storage follows `read_into`'s zero-capacity behavior.
+    ///
+    /// A scatter longer than the system accepts in one receive (`IOV_MAX`, 1024 on Linux and macOS) reads into a prefix of its ranges rather than failing: this workspace's backends skip leading empty ranges, so that nonempty storage always receives and zero still means EOF, and pass at most that many of the rest.
     fn read_vectored(
         &mut self,
         buffers: &mut [IoSliceMut<'_>],
@@ -84,7 +86,7 @@ pub trait SocketStreamReader: Send {
         }
     }
 
-    /// Perform one borrowed vectored transfer with explicit flags. Vectors are never advanced implicitly; a short result leaves their ranges unchanged.
+    /// Perform one borrowed vectored transfer with explicit flags. Vectors are never advanced implicitly; a short result leaves their ranges unchanged. A long scatter, peeking or not, reads into a prefix, as for [`read_vectored`](Self::read_vectored).
     fn read_vectored_with_flags(
         &mut self,
         buffers: &mut [std::io::IoSliceMut<'_>],
@@ -104,7 +106,7 @@ pub trait SocketStreamReader: Send {
         }
     }
 
-    /// Transfer one message using an owned buffer sequence with explicit flags. Return the original sequence and its unchanged ranges on success, error, and cancellation. Kernel or worker access retains the full owner and stable I/O vectors through retirement, including after future abandonment.
+    /// Transfer one message using an owned buffer sequence with explicit flags. Return the original sequence and its unchanged ranges on success, error, and cancellation. Kernel or worker access retains the full owner and stable I/O vectors through retirement, including after future abandonment. A long scatter reads into a prefix, as for [`read_vectored`](Self::read_vectored).
     fn read_owned_vectored<Buffers: crate::IoBufSequenceMut>(
         &mut self,
         buffers: Buffers,

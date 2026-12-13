@@ -154,6 +154,8 @@ macro_rules! ordered_writer_tests {
             }
             case!(ordering);
             case!(bound_io);
+            case!(long_gathers);
+            case!(long_scatters);
             case!(independent_progress);
             case!(overlapped_read_write);
             case!(abandoned_admission);

@@ -98,7 +98,13 @@ impl SocketPacketWriter for TokioSocketPacketWriter<'_> {
         let message = crate::SocketMessage { buffers, address };
         let (result, message) = self
             .scheduler
-            .socket_sendmsg(&self.socket, message, flags, cancellation)
+            .socket_sendmsg(
+                &self.socket,
+                message,
+                flags,
+                crate::socket_io::Transfer::Packet,
+                cancellation,
+            )
             .await;
         (result, message.buffers)
     }

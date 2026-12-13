@@ -155,6 +155,8 @@ mod task_error;
 mod tcp_no_delay;
 mod timeout_error;
 mod timers;
+#[doc(hidden)]
+pub mod vectors;
 
 pub use address_hints::AddressHints;
 pub use address_info::AddressInfo;

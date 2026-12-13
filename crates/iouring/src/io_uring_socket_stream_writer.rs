@@ -84,7 +84,8 @@ impl<B: IoBuf> SocketStreamWriter for IoUringSocketStreamWriter<'_, B> {
         self.scheduler
             .socket_monitor_sendmsg_poll(
                 &mut self.monitor,
-                buffers,
+                // A stream send may be short, so it passes a window of at most `IOV_MAX` vectors rather than failing on a longer gather.
+                base_scheduler::vectors::stream_slices(buffers),
                 None,
                 SocketSendFlags::default(),
                 cancellation,
@@ -126,7 +127,13 @@ impl<B: IoBuf> SocketStreamWriter for IoUringSocketStreamWriter<'_, B> {
             self.submitted = false;
         }
         self.scheduler
-            .socket_monitor_sendmsg_poll(&mut self.monitor, buffers, None, flags, cancellation)
+            .socket_monitor_sendmsg_poll(
+                &mut self.monitor,
+                base_scheduler::vectors::stream_slices(buffers),
+                None,
+                flags,
+                cancellation,
+            )
             .await
     }
     async fn write_owned_vectored<Buffers: base_scheduler::IoBufSequence>(
@@ -160,6 +167,7 @@ impl<B: IoBuf> SocketStreamWriter for IoUringSocketStreamWriter<'_, B> {
                     address: None,
                 },
                 flags,
+                crate::retained_socket::Transfer::Stream,
                 cancellation,
             )
             .await;

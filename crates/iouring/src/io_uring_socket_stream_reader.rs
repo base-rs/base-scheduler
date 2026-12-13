@@ -219,7 +219,8 @@ impl<const SUPPORT_OOB: bool> SocketStreamReader for IoUringSocketStreamReader<'
             cancellation.check()?;
             return Ok(0);
         }
-        let capacity = buffers.iter().map(|buffer| buffer.len()).sum();
+        // A stream receive passes only its window of the ranges, so a full window is not a short read.
+        let capacity = base_scheduler::vectors::stream_capacity(buffers);
         let count = self
             .scheduler
             .socket_stream_receive::<SUPPORT_OOB>(
@@ -271,7 +272,8 @@ impl<const SUPPORT_OOB: bool> SocketStreamReader for IoUringSocketStreamReader<'
                 .await;
         }
         let mut received = SocketRecvResult::default();
-        let capacity = buffers.iter().map(|buffer| buffer.len()).sum();
+        // A stream receive passes only its window of the ranges, so a full window is not a short read.
+        let capacity = base_scheduler::vectors::stream_capacity(buffers);
         let count = self
             .scheduler
             .socket_stream_receive::<SUPPORT_OOB>(
