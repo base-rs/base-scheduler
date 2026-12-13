@@ -61,6 +61,24 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.88.0
       - run: cargo test --locked --workspace --all-features --exclude base-scheduler-bake
 
+  # The buffer reaches its storage through a pointer kept beside it, and
+  # shared bytes keep their address beside their owner; Miri checks both under
+  # both aliasing models.
+  miri:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri
+      - name: Check buffers under Stacked Borrows
+        run: cargo miri test --locked -p base-scheduler --test buffer --test shared
+      - name: Check buffers under Tree Borrows
+        env:
+          MIRIFLAGS: -Zmiri-tree-borrows
+        run: cargo miri test --locked -p base-scheduler --test buffer --test shared
+
   license:
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -99,7 +117,7 @@ jobs:
 
   test-result:
     if: always()
-    needs: [test, msrv, license, releases]
+    needs: [test, msrv, miri, license, releases]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

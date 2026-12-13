@@ -25,6 +25,8 @@ Stream readers default to OOB support disabled. Use `reader.with_oob_support::<t
 
 Readers create default pool storage lazily for owned reception. Borrowed-only use does not allocate a receive pool. To share a specific budget across connections, create it with `scheduler.buffer_pool(options)` and pass `pool.clone()` to `socket_stream_reader_with_pool` or `socket_packet_reader_with_pool`. Pooling supplies ownership, retention, reuse, and backpressure; it does not inherently make a receive faster. The backend retains control of allocation, registration, publication, and hot-buffer reuse.
 
+A protocol that keeps a buffer per stream can use `Buffer`: read into its spare room with `read_into`, or lend the room to an owned read, parse and send its data in place, and take data that must outlive the next read with `take_front`, which shares the storage instead of copying it.
+
 Parse while a chunk is uniquely writable when mutation is useful. Freeze it before retaining immutable views. Completed frames wholly inside one chunk can retain ranges; copy or assemble only the incomplete frame crossing chunks when contiguous records are required. A small long-lived view can pin an entire slot, so selective copying can improve memory use. Framing, decryption, and compaction belong to the protocol.
 
 Budget for application-held views and in-flight operations. Bound packet tasks and retained frames; holding every slot while awaiting another read prevents progress. `BufferPoolOptions::buffers` is the exact shared count, independent of worker count, and exhaustion backpressures rather than growing. Do not depend on worker-local allocation or a particular recycling order.
