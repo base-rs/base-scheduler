@@ -88,6 +88,44 @@ fn views_dropped_on_other_threads_let_the_lease_reclaim() {
     assert_eq!(lease.as_ref(), [1; 64]);
 }
 
+// Nothing joins the threads before the lease writes, so only the count that
+// `reclaim` acquires orders the views' reads before the write.
+#[test]
+fn reclaim_orders_after_remote_view_reads_without_join() {
+    for _ in 0..if cfg!(miri) { 8 } else { 2000 } {
+        let pool = HeapBufferPool::new(1, 16).unwrap();
+        let mut lease = pool.try_acquire().unwrap();
+        lease.as_mut().fill(5);
+        let view = lease.split_to(8);
+        let clone = view.clone();
+        std::thread::scope(|scope| {
+            let first = scope.spawn(move || {
+                let again = clone.clone();
+                let sum: u32 = again.as_ref().iter().copied().map(u32::from).sum();
+                drop((again, clone));
+                sum
+            });
+            let second = scope.spawn(move || {
+                let part = view.view(2..);
+                let sum: u32 = part.as_ref().iter().copied().map(u32::from).sum();
+                drop((part, view));
+                sum
+            });
+            // The lease writes its own range while the views read theirs.
+            lease.as_mut().fill(6);
+            while !lease.reclaim() {
+                std::hint::spin_loop();
+            }
+            lease.as_mut().fill(7);
+            assert_eq!(first.join().unwrap(), 40);
+            assert_eq!(second.join().unwrap(), 30);
+        });
+        assert_eq!(lease.as_ref(), [7; 16]);
+        drop(lease);
+        assert!(pool.try_acquire().is_some());
+    }
+}
+
 #[test]
 fn a_split_lease_and_its_views_outlive_the_pool() {
     let pool = HeapBufferPool::new(2, 8).unwrap();
@@ -139,6 +177,26 @@ fn splits_of_nothing_and_truncation_follow_the_lease_s_range() {
     lease.truncate(1);
     assert!(lease.reclaim());
     assert_eq!(lease.as_ref().len(), 8);
+}
+
+#[test]
+fn splitting_the_whole_lease_leaves_it_empty_until_reclaimed() {
+    let pool = HeapBufferPool::new(1, 8).unwrap();
+    let mut lease = filled(&pool);
+    let whole = lease.split_to(8);
+    assert!(lease.as_ref().is_empty());
+    let empty = lease.split_to(0);
+    assert!(empty.as_ref().is_empty());
+    assert_eq!(whole.as_ref(), [0, 1, 2, 3, 4, 5, 6, 7]);
+    let part = whole.view(..).into_inner();
+    drop(whole);
+    assert!(!lease.reclaim());
+    assert!(lease.as_ref().is_empty());
+    drop((part, empty));
+    assert!(lease.reclaim());
+    assert_eq!(lease.as_ref().len(), 8);
+    drop(lease);
+    assert!(pool.try_acquire().is_some());
 }
 
 #[test]
