@@ -61,6 +61,8 @@ pub(crate) struct WorkerState {
     pub(crate) unclassified_rescues: AtomicUsize,
     stealers: [Stealer<Runnable>; 2],
     sleeping: AtomicBool,
+    // Whether this worker's selector worker is affine (`design/selector-affinity.md`): other workers take from its local queues only once it stops reaching turn boundaries. Set when it enters its driver.
+    affine: AtomicBool,
     thread: OnceLock<Thread>,
     driver_waker: OnceLock<Waker>,
 }
@@ -88,6 +90,7 @@ impl WorkerState {
             unclassified_rescues: AtomicUsize::new(0),
             stealers,
             sleeping: AtomicBool::new(false),
+            affine: AtomicBool::new(false),
             thread: OnceLock::new(),
             driver_waker: OnceLock::new(),
         }
@@ -160,6 +163,60 @@ struct LocalWorker {
     scheduler: Weak<Shared>,
     ready: Worker<Runnable>,
     current: Worker<Runnable>,
+    // The affine worker this idle worker is watching, if any (see `watch`).
+    watching: Option<Watch>,
+}
+
+/// An affine worker seen holding queued tasks, with its heartbeat and the time then.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Watch {
+    victim: usize,
+    turns: usize,
+    since: u64,
+}
+
+/// For an idle worker about to park: look for an affine worker that is awake with tasks in its local queues (`design/selector-affinity.md`). Once one has held them without reaching a turn boundary for `STALL`, it is judged stuck, and its local queues may be stolen from. Returns that victim, if any, and otherwise how long to park at most before looking again.
+fn watch(
+    shared: &Shared,
+    identifier: usize,
+    watching: &mut Option<Watch>,
+    now: impl FnOnce() -> u64,
+) -> (Option<usize>, Option<Duration>) {
+    // Watching is rescue: the off switch disables it too. A scheduler without affine workers skips it after one load.
+    if !shared.rescue || !shared.affine.load(Ordering::Relaxed) {
+        *watching = None;
+        return (None, None);
+    }
+    let candidate = shared.workers.iter().enumerate().find(|(victim, worker)| {
+        *victim != identifier
+            && worker.affine.load(Ordering::Relaxed)
+            && !worker.is_sleeping()
+            && worker.stealers.iter().any(|stealer| !stealer.is_empty())
+    });
+    let Some((victim, worker)) = candidate else {
+        *watching = None;
+        return (None, None);
+    };
+    let turns = worker.heartbeat.turns.load(Ordering::Relaxed);
+    let now = now();
+    match *watching {
+        Some(seen) if seen.victim == victim && seen.turns == turns => {
+            let due = seen.since.saturating_add(crate::monitor::STALL);
+            if now >= due {
+                (Some(victim), None)
+            } else {
+                (None, Some(Duration::from_nanos(due - now)))
+            }
+        }
+        _ => {
+            *watching = Some(Watch {
+                victim,
+                turns,
+                since: now,
+            });
+            (None, Some(Duration::from_nanos(crate::monitor::STALL)))
+        }
+    }
 }
 
 thread_local! {
@@ -229,7 +286,12 @@ fn unstuck(shared: &Shared, preferred: usize) -> usize {
         .unwrap_or(preferred)
 }
 
-fn search(shared: &Shared, local: &LocalWorker, iteration: usize) -> Steal<Runnable> {
+fn search(
+    shared: &Shared,
+    local: &LocalWorker,
+    iteration: usize,
+    stuck: Option<usize>,
+) -> Steal<Runnable> {
     let incoming = &shared.workers[local.identifier].incoming;
     let mut retry = false;
     // Admit external wakes at each batch boundary, even while local tasks keep waking themselves.
@@ -254,8 +316,11 @@ fn search(shared: &Shared, local: &LocalWorker, iteration: usize) -> Steal<Runna
             continue;
         }
         let worker = &shared.workers[victim];
-        // Both generations remain stealable while their owner swaps their roles.
-        for stealer in &worker.stealers {
+        // Both generations remain stealable while their owner swaps their roles, unless the owner is affine and making progress.
+        let affine = worker.affine.load(Ordering::Relaxed)
+            && worker.stuck().is_none()
+            && stuck != Some(victim);
+        for stealer in worker.stealers.iter().filter(|_| !affine) {
             if let Some(runnable) =
                 take_stolen(stealer.steal_batch_and_pop(&local.ready), &mut retry)
             {
@@ -326,7 +391,7 @@ fn finish_idle_search(
     runnable
 }
 
-fn find_work(shared: &Shared, iteration: usize) -> Steal<Runnable> {
+fn find_work(shared: &Shared, iteration: usize, stuck: Option<usize>) -> Steal<Runnable> {
     CURRENT_WORKER.with(|current| {
         search(
             shared,
@@ -335,8 +400,28 @@ fn find_work(shared: &Shared, iteration: usize) -> Steal<Runnable> {
                 .as_ref()
                 .expect("worker context is installed"),
             iteration,
+            stuck,
         )
     })
+}
+
+/// `watch` for the current worker.
+fn watch_affine(shared: &Shared, identifier: usize) -> (Option<usize>, Option<Duration>) {
+    CURRENT_WORKER.with(|current| {
+        let mut current = current.borrow_mut();
+        let local = current.as_mut().expect("worker context is installed");
+        watch(shared, identifier, &mut local.watching, || {
+            crate::worker_timers::clock(shared)
+        })
+    })
+}
+
+/// The shorter of two optional waits, where `None` is unbounded.
+fn shorter(first: Option<Duration>, second: Option<Duration>) -> Option<Duration> {
+    match (first, second) {
+        (Some(first), Some(second)) => Some(first.min(second)),
+        (first, second) => first.or(second),
+    }
 }
 
 fn drive(
@@ -372,6 +457,12 @@ pub(crate) fn run_driven<D: base_scheduler_selector::SelectorDriver>(
 ) {
     use base_scheduler_selector::SelectorWorker;
     let mut driver = driver.enter();
+    if driver.affine() {
+        shared.workers[identifier]
+            .affine
+            .store(true, Ordering::Relaxed);
+        shared.affine.store(true, Ordering::Relaxed);
+    }
     shared.workers[identifier]
         .driver_waker
         .set(driver.waker())
@@ -396,6 +487,7 @@ fn run_loop(
             scheduler: Arc::downgrade(&shared),
             ready,
             current,
+            watching: None,
         }))
     });
     let mut expired = crate::worker_timers::buffer();
@@ -415,7 +507,7 @@ fn run_loop(
             }
             break;
         }
-        let runnable = match find_work(&shared, iteration) {
+        let runnable = match find_work(&shared, iteration, None) {
             Steal::Empty => {
                 #[cfg(any(test, feature = "diagnostics"))]
                 worker.heartbeat.idle.store(true, Ordering::Relaxed);
@@ -424,17 +516,19 @@ fn run_loop(
                 // Pair with the enqueuer's fence: either this search observes its queued work, or the enqueuer observes an idle worker.
                 std::sync::atomic::fence(Ordering::SeqCst);
                 let rescued = crate::monitor::assist(&shared, identifier, &mut expired);
+                // An affine worker holding tasks without reaching a turn boundary is watched, and stolen from once judged stuck.
+                let (stuck, watching) = watch_affine(&shared, identifier);
                 // Recheck after publishing the sleeping flag. An unpark token remains available if work arrives immediately before park().
                 let runnable = finish_idle_search(
                     worker,
                     &shared.idle_workers,
-                    retry_after_rescue(rescued, find_work(&shared, iteration)),
+                    retry_after_rescue(rescued, find_work(&shared, iteration, stuck)),
                     || !shared.finished(),
                     || {
                         needs_turn = false;
                         drive(
                             &mut driver,
-                            crate::worker_timers::timeout(&shared, identifier),
+                            shorter(crate::worker_timers::timeout(&shared, identifier), watching),
                         )
                     },
                 );

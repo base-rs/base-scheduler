@@ -404,9 +404,86 @@ fn a_worker_that_blocks_while_the_monitor_sleeps_without_deadlines_is_still_resc
 
 #[test]
 fn runnable_tasks_queued_behind_a_long_poll_run_on_another_worker() {
-    test_support::run(|| {
+    queued_behind_a_long_poll(scheduler);
+}
+
+// With an affine selector, other workers leave tasks queued on worker 0 until watching finds it stuck (`design/selector-affinity.md`).
+#[test]
+fn runnable_tasks_queued_on_an_affine_worker_behind_a_long_poll_run_on_another_worker() {
+    queued_behind_a_long_poll(affine_scheduler);
+}
+
+// A selector worker without I/O that declares itself affine: its turn parks for the timeout, and its waker unparks it.
+#[derive(Default)]
+struct Affine {
+    thread: Arc<std::sync::OnceLock<std::thread::Thread>>,
+    closed: bool,
+}
+
+struct Unpark(Arc<std::sync::OnceLock<std::thread::Thread>>);
+
+impl Wake for Unpark {
+    fn wake(self: Arc<Self>) {
+        // Native takes a driver's waker only once the driver has entered.
+        self.0.get().expect("the driver has entered").unpark();
+    }
+}
+
+impl base_scheduler_selector::SelectorDriver for Affine {
+    type Worker = Self;
+
+    fn enter(self) -> Self {
+        self.thread.set(std::thread::current()).unwrap();
+        self
+    }
+}
+
+impl base_scheduler_selector::SelectorWorker for Affine {
+    fn waker(&self) -> Waker {
+        Waker::from(Arc::new(Unpark(Arc::clone(&self.thread))))
+    }
+
+    fn close(&mut self) {
+        self.closed = true;
+    }
+
+    fn turn(&mut self, timeout: Option<Duration>) -> std::io::Result<bool> {
+        // Closed and holding nothing, it is drained at once.
+        if self.closed {
+            return Ok(true);
+        }
+        match timeout {
+            Some(timeout) if timeout.is_zero() => {}
+            Some(timeout) => std::thread::park_timeout(timeout),
+            None => std::thread::park(),
+        }
+        Ok(self.closed)
+    }
+
+    fn affine(&self) -> bool {
+        true
+    }
+}
+
+fn affine_scheduler(workers: usize) -> Arc<NativeScheduler> {
+    Arc::new(
+        NativeScheduler::with_drivers(
+            crate::ReadinessSelector::new().unwrap(),
+            (0..workers).map(|_| Affine::default()).collect(),
+            crate::NativeExecutorOptions {
+                workers,
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+    )
+}
+
+// Tasks woken locally on worker 0 and remotely for it run elsewhere while a poll holds worker 0.
+fn queued_behind_a_long_poll(build: fn(usize) -> Arc<NativeScheduler>) {
+    test_support::run(move || {
         for workers in [2, 4] {
-            let scheduler = scheduler(workers);
+            let scheduler = build(workers);
             let local: Vec<_> = (0..4).map(|_| wait_on(&scheduler, 0)).collect();
             let remote: Vec<_> = (0..4).map(|_| wait_on(&scheduler, 0)).collect();
             let released = Arc::new(AtomicBool::new(false));
