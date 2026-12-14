@@ -20,7 +20,7 @@ use std::{
 #[cfg(test)]
 use tests::abort;
 
-/// A bounded, shareable collection of stable initialized slots in one contiguous slab. Construction reserves all payload storage; acquiring, freezing, slicing, and returning leases allocate no payload or reference-count wrappers.
+/// A bounded, shareable collection of stable initialized slots in one contiguous slab. Construction reserves all payload storage; acquiring, splitting, freezing, slicing, and returning leases allocate no payload or reference-count wrappers.
 ///
 /// Pools may be shared across connections and file pipelines. Exhaustion waits with cancellation instead of growing the pool. Retained views count against capacity. This portable implementation of `BufferPool` uses a heap allocation. Backends may supply another pool implementation with the same ownership contract.
 #[derive(Clone)]
@@ -47,7 +47,7 @@ const COUNT_LIMIT: usize = isize::MAX as usize;
 #[cfg(test)]
 const COUNT_LIMIT: usize = 128;
 
-// Each physical slot has one persistent strong ownership claim. Its availability bit, mutable lease, or complete group of frozen views owns that claim. Pool handles retain a separate owner while acquisition is possible. Closing the pool retires idle claims; outstanding leases retire theirs when returned.
+// Each physical slot has one persistent strong ownership claim. Its availability bit, mutable lease, or complete group of frozen views owns that claim; a lease that has split views off its front holds the claim jointly with them, counted together in the slot's readers. Pool handles retain a separate owner while acquisition is possible. Closing the pool retires idle claims; outstanding leases retire theirs when returned.
 pub(crate) struct Slab {
     pub(crate) slots: Box<[Slot]>,
     bytes: Box<[UnsafeCell<u8>]>,
@@ -56,11 +56,11 @@ pub(crate) struct Slab {
     // One bit per stable slot; the final word never advertises unused indices.
     free: Box<[AtomicUsize]>,
     returned: Event,
-    size: usize,
+    pub(crate) size: usize,
     alignment: usize,
 }
 
-// SAFETY: A set availability bit, one mutable lease, or immutable views counted in readers exclusively owns each slot. Only the mutable lease can mutate bytes. Clearing an availability bit acquires the final owner's release before accessing that slot. Slots and the byte slab never move or resize.
+// SAFETY: A set availability bit, one mutable lease, immutable views counted in readers, or a lease and the views split from it, counted together in readers, exclusively owns each slot. Only the mutable lease can mutate bytes, and only in its range, which no view split from it covers. Clearing an availability bit acquires the final owner's release before accessing that slot. Slots and the byte slab never move or resize.
 unsafe impl Sync for Slab {}
 
 impl HeapBufferPool {
@@ -241,7 +241,7 @@ impl Slab {
 
     /// Consume a slot claim. After publication, the pool may close and reclaim it immediately.
     ///
-    /// SAFETY: `slab` must represent the unique mutable lease or final frozen reader's persistent slot claim.
+    /// SAFETY: `slab` must represent the persistent slot claim of the unique mutable lease, or of the final holder counted in readers, a frozen view or a lease holding the slot jointly with its views.
     pub(crate) unsafe fn release(slab: NonNull<Self>, index: usize) {
         // SAFETY: The caller owns this slot's claim until it is published or retired below.
         let word = unsafe { &slab.as_ref().free[index / WIDTH] };
@@ -284,15 +284,20 @@ impl Slab {
         }
     }
 
+    /// Drop one holder counted in the slot's readers, a frozen view or a
+    /// lease holding the slot jointly with views split from it; the last
+    /// returns the slot.
+    ///
+    /// SAFETY: the caller must be one of the holders counted in readers.
     pub(crate) unsafe fn release_reader(slab: NonNull<Self>, index: usize) {
-        // SAFETY: A frozen reader retains its slot claim through the final decrement.
+        // SAFETY: A counted holder retains its slot claim through the final decrement.
         if unsafe {
             slab.as_ref().slots[index]
                 .readers
                 .fetch_sub(1, Ordering::AcqRel)
         } == 1
         {
-            // SAFETY: The final frozen reader transfers the unique slot claim.
+            // SAFETY: The final counted holder, a frozen view or a joint lease, transfers the unique slot claim.
             unsafe { Self::release(slab, index) };
         }
     }

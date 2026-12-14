@@ -89,7 +89,9 @@ fn exhaustion_waits_for_capacity_and_cancellation_does_not_take_a_buffer() {
     });
 }
 
+// Forgetting an owner leaks its slot claim and so the slab on purpose, which Miri's leak check reports.
 #[test]
+#[cfg_attr(miri, ignore)]
 fn abandoning_waits_and_forgetting_owners_are_safe() {
     let pool = HeapBufferPool::new(1, 16).unwrap();
     let lease = pool.try_acquire().unwrap();
@@ -371,7 +373,9 @@ fn leases_and_views_keep_their_send_and_sync_contracts() {
     send(pool.acquire(&Cancellation::never()));
 }
 
+// Forgetting an owner leaks its slot claim and so the slab on purpose, which Miri's leak check reports.
 #[test]
+#[cfg_attr(miri, ignore)]
 fn forgetting_a_frozen_view_never_recycles_its_slot() {
     let pool = HeapBufferPool::new(2, 8).unwrap();
     let mut lease = pool.try_acquire().unwrap();

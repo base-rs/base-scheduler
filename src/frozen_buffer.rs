@@ -7,7 +7,7 @@ use std::{
     ptr::NonNull,
 };
 
-/// An immutable pool-backed chunk. Cloning or retaining a range shares its existing allocation; the final view returns the slot to the pool. Views keep the backing slab alive even after the pool is dropped, so parsers may choose to copy unusually long-lived fragments.
+/// An immutable pool-backed chunk. Cloning or retaining a range shares its existing allocation; the slot returns to the pool when the last of its holders is dropped, the final view or the lease the views were split from. Views keep the backing slab alive even after the pool is dropped, so parsers may choose to copy unusually long-lived fragments.
 pub struct FrozenBuffer {
     slab: NonNull<Slab>,
     index: usize,
@@ -32,7 +32,7 @@ impl Clone for FrozenBuffer {
 }
 impl AsRef<[u8]> for FrozenBuffer {
     fn as_ref(&self) -> &[u8] {
-        // SAFETY: Every view retains the slot's reader count and persistent slab claim. No mutable lease can exist until the final view releases it.
+        // SAFETY: Every view retains the slot's reader count and persistent slab claim. The only mutable lease that can coexist with a view is the one it was split from, which writes only after its views' ranges until it reclaims the slot, and it can reclaim only once the final view has released it.
         unsafe {
             std::slice::from_raw_parts(
                 self.slab.as_ref().pointer(self.index).add(self.range.start),

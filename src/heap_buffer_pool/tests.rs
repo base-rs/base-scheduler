@@ -133,6 +133,31 @@ fn slot_tokens_survive_pool_close_and_all_frozen_views() {
     assert!(slab.upgrade().is_none());
 }
 
+// A split lease and its views hold one slot claim together, through pool
+// closure, and the last of them retires it, whichever it is.
+#[test]
+fn split_leases_and_their_views_retire_one_claim_after_pool_close() {
+    for lease_last in [false, true] {
+        let pool = HeapBufferPool::new(2, 8).unwrap();
+        let slab = Arc::downgrade(&pool.0.slab);
+        let mut lease = pool.try_acquire().unwrap();
+        let view = lease.split_to(3);
+        assert_eq!(pool.0.slab.slots[0].readers.load(Ordering::Relaxed), 2);
+        drop(pool);
+        assert_eq!(slab.strong_count(), 1);
+        if lease_last {
+            drop(view);
+            assert_eq!(slab.strong_count(), 1);
+            drop(lease);
+        } else {
+            drop(lease);
+            assert_eq!(slab.strong_count(), 1);
+            std::thread::spawn(move || drop(view)).join().unwrap();
+        }
+        assert!(slab.upgrade().is_none());
+    }
+}
+
 #[test]
 fn concurrent_returns_and_pool_close_reclaim_every_token() {
     for _ in 0..if cfg!(miri) { 4 } else { 300 } {
