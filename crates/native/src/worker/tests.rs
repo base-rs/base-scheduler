@@ -754,11 +754,12 @@ fn idle_workers_judge_an_affine_worker_stuck_after_a_stall_without_a_turn() {
     assert_eq!(looks(0), (None, None), "worker 1 is not affine");
     shared.workers[1].affine.store(true, Ordering::Relaxed);
     assert_eq!(looks(100), (None, Some(Duration::from_nanos(STALL))));
-    // Another watcher continues the same observation.
     assert_eq!(
-        watch(&shared, 0, || 100 + STALL / 4),
+        looks(100 + STALL / 4),
         (None, Some(Duration::from_nanos(STALL - STALL / 4)))
     );
+    // Another watcher, worker 2 here, continues the same observation rather than starting its own.
+    assert_eq!(watch(&shared, 2, || 100 + STALL), (Some(1), None));
     assert_eq!(looks(100 + STALL), (Some(1), None));
     // A turn boundary starts the watch again.
     shared.workers[1].beat();

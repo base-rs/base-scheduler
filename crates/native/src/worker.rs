@@ -63,9 +63,7 @@ pub(crate) struct WorkerState {
     sleeping: AtomicBool,
     // Whether this worker's selector worker is affine (`design/selector-affinity.md`): other workers take from its local queues only once it stops reaching turn boundaries. Set when it enters its driver.
     affine: AtomicBool,
-    // What idle workers watching this affine worker last saw: its heartbeat, and when they first saw it holding queued tasks with that heartbeat (`NOT_SEEN` for never). Shared, so that a watcher that turns to other work hands on the observation rather than its clock. Written racily by watchers; a torn pair only makes one judgement early or late.
-    seen_turns: AtomicUsize,
-    seen_since: AtomicU64,
+    seen: Seen,
     thread: OnceLock<Thread>,
     driver_waker: OnceLock<Waker>,
 }
@@ -94,8 +92,10 @@ impl WorkerState {
             stealers,
             sleeping: AtomicBool::new(false),
             affine: AtomicBool::new(false),
-            seen_turns: AtomicUsize::new(0),
-            seen_since: AtomicU64::new(NOT_SEEN),
+            seen: Seen {
+                turns: AtomicUsize::new(0),
+                since: AtomicU64::new(NOT_SEEN),
+            },
             thread: OnceLock::new(),
             driver_waker: OnceLock::new(),
         }
@@ -170,7 +170,14 @@ struct LocalWorker {
     current: Worker<Runnable>,
 }
 
-/// `WorkerState::seen_since` before any watcher has seen the worker hold queued tasks.
+/// What idle workers watching an affine worker last saw: its heartbeat, and when they first saw it holding queued tasks with that heartbeat (`NOT_SEEN` for never). Shared, so that a watcher that turns to other work hands on the observation rather than its clock. Written racily by watchers; a torn pair only makes one judgement early or late. Watchers write it, so it has its own cache lines, apart from the flags the worker and its wakers use.
+#[repr(align(128))]
+struct Seen {
+    turns: AtomicUsize,
+    since: AtomicU64,
+}
+
+/// `Seen::since` before any watcher has seen the worker hold queued tasks.
 const NOT_SEEN: u64 = u64::MAX;
 
 /// Whether an affine worker other than `identifier` is awake with tasks in its local queues.
@@ -201,12 +208,13 @@ fn watch(
         }
         let turns = worker.heartbeat.turns.load(Ordering::Relaxed);
         let now = *clock.get_or_insert_with(|| now.take().expect("read once")());
-        let since = worker.seen_since.load(Ordering::Relaxed);
-        let since = if since != NOT_SEEN && worker.seen_turns.load(Ordering::Relaxed) == turns {
+        let seen = &worker.seen;
+        let since = seen.since.load(Ordering::Relaxed);
+        let since = if since != NOT_SEEN && seen.turns.load(Ordering::Relaxed) == turns {
             since
         } else {
-            worker.seen_turns.store(turns, Ordering::Relaxed);
-            worker.seen_since.store(now, Ordering::Relaxed);
+            seen.turns.store(turns, Ordering::Relaxed);
+            seen.since.store(now, Ordering::Relaxed);
             now
         };
         let due = since.saturating_add(crate::monitor::STALL);
