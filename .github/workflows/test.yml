@@ -61,6 +61,27 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.88.0
       - run: cargo test --locked --workspace --all-features --exclude base-scheduler-bake
 
+  # Native and the selector lifecycle traits must build without the readiness
+  # selector, on a target outside the Unix and Windows families; see
+  # design/portable-native.md. Hermit publishes its prebuilt standard library
+  # for specific Rust releases only, so the toolchain is pinned to one of them.
+  portable:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.99.0
+        with:
+          components: clippy
+      - name: Check Native without the readiness selector
+        run: cargo clippy --locked -p base-scheduler-native -p base-scheduler-selector --no-default-features -- -D warnings
+      - name: Install the Hermit standard library
+        run: |
+          curl -sSfL https://github.com/hermit-os/rust-std-hermit/releases/download/1.99.0/rust-std-1.99.0-x86_64-unknown-hermit.tar.gz | tar xz
+          ./rust-std-1.99.0-x86_64-unknown-hermit/rust-install.sh --prefix="$(rustc --print sysroot)" --disable-ldconfig
+      - name: Check Native for Hermit
+        run: cargo check --locked -p base-scheduler-native --no-default-features --target x86_64-unknown-hermit
+
   # The pool's leases, split leases and shared leases share slots through
   # unsafe ownership code in base-buffer, whose own CI checks it; here Miri
   # runs the lease tests through base-scheduler's re-exports and the pool
@@ -131,7 +152,7 @@ jobs:
 
   test-result:
     if: always()
-    needs: [test, msrv, miri, license, releases]
+    needs: [test, msrv, portable, miri, license, releases]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
