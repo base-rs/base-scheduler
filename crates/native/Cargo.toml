@@ -9,11 +9,14 @@ description = "Native work-stealing scheduler with readiness I/O and batched tim
 readme = "readme.md"
 
 [features]
+default = ["readiness"]
 # Count and classify stall rescues through `NativeScheduler::rescue_statistics`. Not a stable interface.
 diagnostics = []
+# The default readiness selector, with `NativeScheduler::new`, `with_options` and `NativeOptions`, for Unix and Windows. Without it, compose an explicitly supplied selector through `with_selector` or `with_drivers`.
+readiness = ["base-scheduler-selector/readiness"]
 
 [dependencies]
-base-scheduler-selector = { path = "../selector", version = "0.6.8" }
+base-scheduler-selector = { path = "../selector", version = "0.6.8", default-features = false }
 base-scheduler = { path = "../..", version = "0.6.8" }
 event-listener = "5.4.2"
 async-task = "4.7.1"

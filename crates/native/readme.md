@@ -70,6 +70,16 @@ Construct scheduler-bound stream and packet readers and writers for application 
 
 Native forwards the selected backend’s bound reader and writer factories directly. Both readiness and io_uring provide stream and packet readers and writers, plus file readers and writers; registration and retirement state remain private to those handles.
 
+### Without the readiness selector
+
+The default `readiness` feature supplies `ReadinessSelector` as the default selector, with `NativeScheduler::new`, `with_options` and `NativeOptions`. Disable default features to compose only a selector you supply, on any target with the standard library:
+
+```toml
+base-scheduler-native = { version = "0.6", default-features = false }
+```
+
+`NativeScheduler<S>` then has no default type parameter, and is constructed through `with_selector` or `with_drivers`. The executor, timers and stall rescue are unchanged, and `Selector`, `SelectorDriver` and `SelectorWorker` are re-exported for implementing the selector. See [portable Native composition](../../design/portable-native.md).
+
 ## Releasing
 
 This package releases with the workspace. Follow the [workspace release process](../../readme.md#releasing).
