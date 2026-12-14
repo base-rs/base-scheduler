@@ -222,7 +222,6 @@ fn batch_search_admits_incoming_tasks_before_local_work() {
         scheduler: Arc::downgrade(&shared),
         ready,
         current,
-        watching: Vec::new(),
     };
     let task = service.spawn(async {}).unwrap();
     search(&shared, &local, 1, None).success().unwrap().run();
@@ -260,7 +259,6 @@ fn nested_admission_distributes_tasks_instead_of_inheriting_the_worker() {
             scheduler: Arc::downgrade(&shared),
             ready,
             current,
-            watching: Vec::new(),
         }));
     });
     let context = WorkerContext;
@@ -310,7 +308,6 @@ fn idle_worker_steals_remote_wakes_when_preferred_worker_is_busy() {
         scheduler: Arc::downgrade(&shared),
         ready,
         current,
-        watching: Vec::new(),
     };
     let first = service.spawn(async {}).unwrap();
     shared.workers[0].incoming.steal().success().unwrap().run();
@@ -343,7 +340,6 @@ fn idle_worker_can_steal_both_ready_generations() {
         scheduler: Arc::downgrade(&shared),
         ready,
         current,
-        watching: Vec::new(),
     };
     for queue in &queues[0] {
         let first = service.spawn(async {}).unwrap();
@@ -399,7 +395,6 @@ fn quiescent_publication(after_recheck: bool) {
         scheduler: Arc::downgrade(&shared),
         ready,
         current,
-        watching: Vec::new(),
     };
     let published = Arc::new(AtomicBool::new(false));
     let (searching, searched) = mpsc::channel();
@@ -574,7 +569,6 @@ fn wakes_skip_a_stuck_preferred_worker() {
             scheduler: Arc::downgrade(&shared),
             ready,
             current,
-            watching: Vec::new(),
         }));
     });
     shared.workers[1].set_stuck(Some(Stuck::Poll));
@@ -609,7 +603,6 @@ fn driver_turn_wakes_stay_on_the_dispatching_worker() {
             scheduler: Arc::downgrade(&shared),
             ready,
             current,
-            watching: Vec::new(),
         }));
     });
 
@@ -673,7 +666,6 @@ fn workers(
         scheduler: Arc::downgrade(&shared),
         ready,
         current,
-        watching: Vec::new(),
     };
     (shared, service, local, queues)
 }
@@ -750,42 +742,33 @@ fn idle_workers_leave_an_affine_workers_local_queues_until_it_is_stuck() {
 
 #[test]
 fn idle_workers_judge_an_affine_worker_stuck_after_a_stall_without_a_turn() {
-    use super::{Seen, watch};
+    use super::watch;
     use crate::monitor::STALL;
     use futures_lite::future::block_on;
     use std::time::Duration;
     let (shared, service, local, victim) = two_workers();
-    let mut watching = Vec::new();
     let task = queued(&shared, &service, &victim[0]);
-    let looks = |watching: &mut Vec<Option<Seen>>, now: u64| watch(&shared, 0, watching, || now);
-    assert_eq!(looks(&mut watching, 0), (None, None), "no affine worker");
+    let looks = |now: u64| watch(&shared, 0, || now);
+    assert_eq!(looks(0), (None, None), "no affine worker");
     shared.affine.store(true, Ordering::Relaxed);
-    assert_eq!(
-        looks(&mut watching, 0),
-        (None, None),
-        "worker 1 is not affine"
-    );
+    assert_eq!(looks(0), (None, None), "worker 1 is not affine");
     shared.workers[1].affine.store(true, Ordering::Relaxed);
+    assert_eq!(looks(100), (None, Some(Duration::from_nanos(STALL))));
+    // Another watcher continues the same observation.
     assert_eq!(
-        looks(&mut watching, 100),
-        (None, Some(Duration::from_nanos(STALL)))
-    );
-    assert_eq!(
-        looks(&mut watching, 100 + STALL / 4),
+        watch(&shared, 0, || 100 + STALL / 4),
         (None, Some(Duration::from_nanos(STALL - STALL / 4)))
     );
-    assert_eq!(looks(&mut watching, 100 + STALL), (Some(1), None));
+    assert_eq!(looks(100 + STALL), (Some(1), None));
     // A turn boundary starts the watch again.
     shared.workers[1].beat();
     assert_eq!(
-        looks(&mut watching, 200 + STALL),
+        looks(200 + STALL),
         (None, Some(Duration::from_nanos(STALL)))
     );
-    assert_eq!(watching[1].unwrap().since, 200 + STALL);
     // Nothing to watch on a sleeping worker, one with no queued tasks, or with rescue off.
     shared.workers[1].set_sleeping(true);
-    assert_eq!(looks(&mut watching, 300 + STALL), (None, None));
-    assert_eq!(watching[1], None);
+    assert_eq!(looks(300 + STALL), (None, None));
     shared.workers[1].set_sleeping(false);
     super::search(&shared, &local, 1, Some(1))
         .success()
@@ -793,7 +776,7 @@ fn idle_workers_judge_an_affine_worker_stuck_after_a_stall_without_a_turn() {
         .run();
     shared.retire_runnable();
     block_on(task).unwrap();
-    assert_eq!(looks(&mut watching, 400 + STALL), (None, None));
+    assert_eq!(looks(400 + STALL), (None, None));
     let unrescued = std::sync::Arc::new(crate::task_service::Shared::new(
         &(0..2)
             .map(|_| std::array::from_fn(|_| Worker::new_fifo()))
@@ -803,8 +786,7 @@ fn idle_workers_judge_an_affine_worker_stuck_after_a_stall_without_a_turn() {
     ));
     unrescued.workers[1].affine.store(true, Ordering::Relaxed);
     unrescued.affine.store(true, Ordering::Relaxed);
-    assert_eq!(watch(&unrescued, 0, &mut watching, || 0), (None, None));
-    assert!(watching.is_empty());
+    assert_eq!(watch(&unrescued, 0, || 0), (None, None));
 }
 
 #[test]
@@ -823,18 +805,17 @@ fn a_busy_affine_worker_does_not_hide_a_stuck_one() {
         queued_on(&shared, &service, 1, &victims[0][0]),
         queued_on(&shared, &service, 2, &victims[1][0]),
     ];
-    let mut watching = Vec::new();
     assert_eq!(
-        watch(&shared, 0, &mut watching, || 0),
+        watch(&shared, 0, || 0),
         (None, Some(Duration::from_nanos(STALL)))
     );
     shared.workers[1].beat();
     assert_eq!(
-        watch(&shared, 0, &mut watching, || STALL / 2),
+        watch(&shared, 0, || STALL / 2),
         (None, Some(Duration::from_nanos(STALL / 2)))
     );
     shared.workers[1].beat();
-    assert_eq!(watch(&shared, 0, &mut watching, || STALL), (Some(2), None));
+    assert_eq!(watch(&shared, 0, || STALL), (Some(2), None));
     super::search(&shared, &local, 1, Some(2))
         .success()
         .unwrap()
@@ -848,6 +829,52 @@ fn a_busy_affine_worker_does_not_hide_a_stuck_one() {
     for task in tasks {
         block_on(task).unwrap();
     }
+}
+
+#[test]
+fn a_worker_leaving_idle_with_work_hands_on_the_watch() {
+    use super::hand_off;
+    use futures_lite::future::block_on;
+    let (shared, service, local, victims) = workers(3);
+    // Worker 2 is idle; this thread stands in for it, so waking it needs no unpark.
+    shared.workers[2]
+        .thread
+        .set(std::thread::current())
+        .unwrap();
+    let idle = || {
+        shared.workers[2].set_sleeping(true);
+        shared.idle_workers.store(1, Ordering::SeqCst);
+    };
+    let task = queued_on(&shared, &service, 1, &victims[0][0]);
+    for affine in [false, true] {
+        idle();
+        shared.affine.store(affine, Ordering::Relaxed);
+        shared.workers[1].affine.store(affine, Ordering::Relaxed);
+        hand_off(&shared, 0);
+        assert_eq!(shared.workers[2].is_sleeping(), !affine, "affine {affine}");
+    }
+    // With rescue off, nobody watches, so there is nothing to hand on.
+    let unrescued = crate::task_service::Shared::new(
+        &(0..2)
+            .map(|_| std::array::from_fn(|_| Worker::new_fifo()))
+            .collect::<Vec<[Worker<Runnable>; 2]>>(),
+        8,
+        false,
+    );
+    unrescued.affine.store(true, Ordering::Relaxed);
+    hand_off(&unrescued, 0);
+    // With nothing queued on an affine worker, there is nothing to watch.
+    super::search(&shared, &local, 1, Some(1))
+        .success()
+        .unwrap()
+        .run();
+    shared.retire_runnable();
+    block_on(task).unwrap();
+    idle();
+    hand_off(&shared, 0);
+    assert!(shared.workers[2].is_sleeping());
+    shared.workers[2].set_sleeping(false);
+    shared.idle_workers.store(0, Ordering::SeqCst);
 }
 
 #[test]
