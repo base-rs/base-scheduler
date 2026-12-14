@@ -71,7 +71,7 @@ impl BufferLease {
                 == 1
     }
 
-    /// Regain the whole slot when no view split from the lease remains: the lease's range becomes all of the slot, initialized with contents that are not specified, and it holds the slot alone again. Returns `false`, leaving the lease unchanged, while a view remains.
+    /// Regain the whole slot when no view split from the lease remains: the lease's range becomes all of the slot, initialized with contents that are not specified, and it holds the slot alone again. This applies to any lease, so a lease that was truncated but never split is also widened back to the whole slot. Returns `false`, leaving the lease unchanged, while a view remains.
     pub fn reclaim(&mut self) -> bool {
         if !self.is_unique() {
             return false;
@@ -155,11 +155,12 @@ unsafe impl Sync for BufferLease {}
 
 impl std::fmt::Debug for BufferLease {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("BufferLease")
-            .field("length", &(self.end - self.start))
-            .field("split", &self.start)
-            .finish_non_exhaustive()
+        let mut debug = formatter.debug_struct("BufferLease");
+        debug.field("length", &(self.end - self.start));
+        if self.joint {
+            debug.field("split", &self.start);
+        }
+        debug.finish_non_exhaustive()
     }
 }
 

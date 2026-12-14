@@ -241,7 +241,7 @@ impl Slab {
 
     /// Consume a slot claim. After publication, the pool may close and reclaim it immediately.
     ///
-    /// SAFETY: `slab` must represent the unique mutable lease or final frozen reader's persistent slot claim.
+    /// SAFETY: `slab` must represent the persistent slot claim of the unique mutable lease, or of the final holder counted in readers, a frozen view or a lease holding the slot jointly with its views.
     pub(crate) unsafe fn release(slab: NonNull<Self>, index: usize) {
         // SAFETY: The caller owns this slot's claim until it is published or retired below.
         let word = unsafe { &slab.as_ref().free[index / WIDTH] };
@@ -297,7 +297,7 @@ impl Slab {
                 .fetch_sub(1, Ordering::AcqRel)
         } == 1
         {
-            // SAFETY: The final frozen reader transfers the unique slot claim.
+            // SAFETY: The final counted holder, a frozen view or a joint lease, transfers the unique slot claim.
             unsafe { Self::release(slab, index) };
         }
     }

@@ -174,6 +174,7 @@ fn splits_of_nothing_and_truncation_follow_the_lease_s_range() {
     // Reclaiming restores the whole slot, also for a lease that never split.
     drop((empty, front));
     assert!(lease.reclaim());
+    assert!(!format!("{lease:?}").contains("split"));
     lease.truncate(1);
     assert!(lease.reclaim());
     assert_eq!(lease.as_ref().len(), 8);
