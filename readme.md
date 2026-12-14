@@ -40,6 +40,12 @@ Prepare a release from a clean checkout of `main` with `cargo bake cargo:release
 
 See [releases.md](releases.md) for the full release history.
 
+### v0.6.8
+
+- Let a pool lease freeze the front of its range as a view and keep writing after it, so that a reader can hand out pool data without copying while it reuses the rest of the slot. ([#168](https://github.com/base-rs/base-scheduler/pull/168))
+- Update bake to 0.30 and bake-cargo to 0.14. ([#166](https://github.com/base-rs/base-scheduler/pull/166))
+- Update the lockfile away from the yanked serde 1.0.229 and pin-project-lite 0.2.17 releases. ([#165](https://github.com/base-rs/base-scheduler/pull/165))
+
 ### v0.6.7
 
 - Cap stream vectored transfers at the system's vector limit, so that more slices give a short count rather than an error. ([#163](https://github.com/base-rs/base-scheduler/pull/163))
@@ -52,10 +58,6 @@ See [releases.md](releases.md) for the full release history.
 ### v0.6.6
 
 - Add SocketStreamWriter::shutdown_write, so that a protocol can end its output while it keeps reading the peer. ([#155](https://github.com/base-rs/base-scheduler/pull/155))
-
-### v0.6.5
-
-- Add graceful cancellation, so that a stop request ends ordinary work at once while deferred work finishes until its owner forces the stop at a deadline. ([#153](https://github.com/base-rs/base-scheduler/pull/153))
 
 <!-- bake-readme:releases:end -->
 
