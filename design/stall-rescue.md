@@ -20,7 +20,7 @@ A **stuck** worker has not reached a turn boundary (its timer pass and driver tu
 - **Readiness events queued in the stuck worker's epoll or kqueue poller.** This covers sockets registered on that worker by its own tasks, by tasks later stolen, or by root and external callers routed there.
 - **Runnable tasks** in the stuck worker's ready queues and remote inbox.
 
-**Progress** means the waker is invoked, and the woken task becomes runnable and stealable so that an idle worker can poll it. For a root future, the `block_on` thread is woken instead. The poll that is stuck is never preempted. Runnable tasks already make progress through stealing, with no detection needed (see [runnable tasks](#runnable-tasks)).
+**Progress** means the waker is invoked, and the woken task becomes runnable and stealable so that an idle worker can poll it. For a root future, the `block_on` thread is woken instead. The poll that is stuck is never preempted. Runnable tasks already make progress through stealing, with no detection needed (see [runnable tasks](#runnable-tasks)), except those in an affine selector worker's local queues, which idle workers watch for stalls ([selector affinity](selector-affinity.md)).
 
 **The bound T.** *T* is the worst-case delay from work becoming ready to its waker being invoked, assuming the rescuing thread gets scheduled. For timers ([decision 15](#decisions)) it is the sum of:
 

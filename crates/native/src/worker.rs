@@ -163,59 +163,65 @@ struct LocalWorker {
     scheduler: Weak<Shared>,
     ready: Worker<Runnable>,
     current: Worker<Runnable>,
-    // The affine worker this idle worker is watching, if any (see `watch`).
-    watching: Option<Watch>,
+    // What this worker, idle, last saw of each affine worker holding queued tasks (see `watch`), by worker.
+    watching: Vec<Option<Seen>>,
 }
 
-/// An affine worker seen holding queued tasks, with its heartbeat and the time then.
+/// An affine worker seen holding queued tasks: its heartbeat, and the time then.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Watch {
-    victim: usize,
+struct Seen {
     turns: usize,
     since: u64,
 }
 
-/// For an idle worker about to park: look for an affine worker that is awake with tasks in its local queues (`design/selector-affinity.md`). Once one has held them without reaching a turn boundary for `STALL`, it is judged stuck, and its local queues may be stolen from. Returns that victim, if any, and otherwise how long to park at most before looking again.
+/// For an idle worker about to park: look at every affine worker that is awake with tasks in its local queues (`design/selector-affinity.md`). One that has held them without reaching a turn boundary for `STALL` is judged stuck, and its local queues may be stolen from. Returns such a worker, if any, and how long to park at most before looking again, which is until the next one could be judged stuck.
 fn watch(
     shared: &Shared,
     identifier: usize,
-    watching: &mut Option<Watch>,
+    watching: &mut Vec<Option<Seen>>,
     now: impl FnOnce() -> u64,
 ) -> (Option<usize>, Option<Duration>) {
     // Watching is rescue: the off switch disables it too. A scheduler without affine workers skips it after one load.
     if !shared.rescue || !shared.affine.load(Ordering::Relaxed) {
-        *watching = None;
+        watching.clear();
         return (None, None);
     }
-    let candidate = shared.workers.iter().enumerate().find(|(victim, worker)| {
-        *victim != identifier
-            && worker.affine.load(Ordering::Relaxed)
-            && !worker.is_sleeping()
-            && worker.stealers.iter().any(|stealer| !stealer.is_empty())
-    });
-    let Some((victim, worker)) = candidate else {
-        *watching = None;
-        return (None, None);
-    };
-    let turns = worker.heartbeat.turns.load(Ordering::Relaxed);
-    let now = now();
-    match *watching {
-        Some(seen) if seen.victim == victim && seen.turns == turns => {
-            let due = seen.since.saturating_add(crate::monitor::STALL);
-            if now >= due {
-                (Some(victim), None)
-            } else {
-                (None, Some(Duration::from_nanos(due - now)))
+    watching.resize(shared.workers.len(), None);
+    let mut now = Some(now);
+    let mut clock = None;
+    let (mut stuck, mut wait) = (None, None);
+    for (victim, worker) in shared.workers.iter().enumerate() {
+        let seen = &mut watching[victim];
+        if victim == identifier
+            || !worker.affine.load(Ordering::Relaxed)
+            || worker.is_sleeping()
+            || worker.stealers.iter().all(Stealer::is_empty)
+        {
+            *seen = None;
+            continue;
+        }
+        let turns = worker.heartbeat.turns.load(Ordering::Relaxed);
+        let now = *clock.get_or_insert_with(|| now.take().expect("read once")());
+        match *seen {
+            Some(last) if last.turns == turns => {
+                let due = last.since.saturating_add(crate::monitor::STALL);
+                if now >= due {
+                    stuck = stuck.or(Some(victim));
+                } else {
+                    wait = shorter(wait, Some(Duration::from_nanos(due - now)));
+                }
+            }
+            _ => {
+                *seen = Some(Seen { turns, since: now });
+                wait = shorter(wait, Some(Duration::from_nanos(crate::monitor::STALL)));
             }
         }
-        _ => {
-            *watching = Some(Watch {
-                victim,
-                turns,
-                since: now,
-            });
-            (None, Some(Duration::from_nanos(crate::monitor::STALL)))
-        }
+    }
+    if stuck.is_some() {
+        // Steal now; the next idle search looks again.
+        (stuck, None)
+    } else {
+        (None, wait)
     }
 }
 
@@ -487,7 +493,7 @@ fn run_loop(
             scheduler: Arc::downgrade(&shared),
             ready,
             current,
-            watching: None,
+            watching: Vec::new(),
         }))
     });
     let mut expired = crate::worker_timers::buffer();
