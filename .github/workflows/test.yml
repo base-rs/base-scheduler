@@ -61,6 +61,37 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.88.0
       - run: cargo test --locked --workspace --all-features --exclude base-scheduler-bake
 
+  # The pool's leases, split leases and frozen views share slots through
+  # unsafe ownership code; Miri checks it under both aliasing models, on a
+  # pinned nightly so that a Miri change cannot fail unrelated pull requests.
+  miri:
+    name: miri (${{ matrix.model.name }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        model:
+          - name: Stacked Borrows
+            flags: -Zmiri-env-forward=MIRI_SEED
+          - name: Tree Borrows
+            flags: -Zmiri-tree-borrows -Zmiri-env-forward=MIRI_SEED
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-11-20
+          components: miri
+      - name: Check pool slots under ${{ matrix.model.name }}
+        env:
+          MIRIFLAGS: ${{ matrix.model.flags }}
+        run: |
+          cargo miri test --locked -p base-scheduler --lib -- heap_buffer_pool
+          cargo miri test --locked -p base-scheduler --test buffer_lease --test buffer_pool
+          for seed in 2 3; do
+            MIRI_SEED=$seed cargo miri test --locked -p base-scheduler --test buffer_lease -- random_splits
+          done
+
   license:
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -99,7 +130,7 @@ jobs:
 
   test-result:
     if: always()
-    needs: [test, msrv, license, releases]
+    needs: [test, msrv, miri, license, releases]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
