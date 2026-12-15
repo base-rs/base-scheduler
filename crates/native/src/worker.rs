@@ -332,6 +332,8 @@ fn search(
     if shared.workers.len() == 1 || !shared.has_runnables() {
         return search_result(retry);
     }
+    // In a scheduler without affine workers, one load here spares one per victim below.
+    let any_affine = shared.affine.load(Ordering::Relaxed);
     // Only steal after exhausting this worker's own work. Rotate the first victim so idle workers do not always contend on worker zero.
     for offset in 0..shared.workers.len() {
         let victim = local
@@ -344,7 +346,8 @@ fn search(
         }
         let worker = &shared.workers[victim];
         // Both generations remain stealable while their owner swaps their roles, unless the owner is affine and making progress.
-        let affine = worker.affine.load(Ordering::Relaxed)
+        let affine = any_affine
+            && worker.affine.load(Ordering::Relaxed)
             && worker.stuck().is_none()
             && stuck != Some(victim);
         for stealer in worker.stealers.iter().filter(|_| !affine) {

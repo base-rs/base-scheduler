@@ -719,6 +719,7 @@ fn idle_workers_leave_an_affine_workers_local_queues_until_it_is_stuck() {
     use futures_lite::future::block_on;
     let (shared, service, local, victim) = two_workers();
     shared.workers[1].affine.store(true, Ordering::Relaxed);
+    shared.affine.store(true, Ordering::Relaxed);
     let task = queued(&shared, &service, &victim[0]);
     assert!(matches!(search(&shared, &local, 1, None), Steal::Empty));
     // Judged stuck by watching, or marked stuck by the monitor, its queues are open.
