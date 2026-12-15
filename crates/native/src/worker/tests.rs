@@ -224,10 +224,10 @@ fn batch_search_admits_incoming_tasks_before_local_work() {
         current,
     };
     let task = service.spawn(async {}).unwrap();
-    search(&shared, &local, 1).success().unwrap().run();
+    search(&shared, &local, 1, None).success().unwrap().run();
     shared.retire_runnable();
     block_on(task).unwrap();
-    assert!(matches!(search(&shared, &local, 1), Steal::Empty));
+    assert!(matches!(search(&shared, &local, 1, None), Steal::Empty));
 }
 
 #[test]
@@ -315,10 +315,10 @@ fn idle_worker_steals_remote_wakes_when_preferred_worker_is_busy() {
     block_on(first).unwrap();
     // The victim has no local work, but a real scheduled runnable has reached its inbox.
     let task = service.spawn(async {}).unwrap();
-    search(&shared, &local, 1).success().unwrap().run();
+    search(&shared, &local, 1, None).success().unwrap().run();
     shared.retire_runnable();
     block_on(task).unwrap();
-    assert!(matches!(search(&shared, &local, 1), Steal::Empty));
+    assert!(matches!(search(&shared, &local, 1, None), Steal::Empty));
 }
 
 #[test]
@@ -349,11 +349,11 @@ fn idle_worker_can_steal_both_ready_generations() {
         let task = service.spawn(async {}).unwrap();
         let runnable = shared.workers[1].incoming.steal().success().unwrap();
         queue.push(runnable);
-        search(&shared, &local, 1).success().unwrap().run();
+        search(&shared, &local, 1, None).success().unwrap().run();
         shared.retire_runnable();
         block_on(task).unwrap();
     }
-    assert!(matches!(search(&shared, &local, 1), Steal::Empty));
+    assert!(matches!(search(&shared, &local, 1, None), Steal::Empty));
 }
 
 #[test]
@@ -404,12 +404,12 @@ fn quiescent_publication(after_recheck: bool) {
     let handle = thread::spawn(move || {
         let worker = &target.workers[0];
         worker.thread.set(thread::current()).unwrap();
-        assert!(matches!(search(&target, &local, 1), Steal::Empty));
+        assert!(matches!(search(&target, &local, 1, None), Steal::Empty));
         if after_recheck {
             worker.sleeping.store(true, Ordering::SeqCst);
             target.idle_workers.fetch_add(1, Ordering::SeqCst);
             std::sync::atomic::fence(Ordering::SeqCst);
-            assert!(matches!(search(&target, &local, 1), Steal::Empty));
+            assert!(matches!(search(&target, &local, 1, None), Steal::Empty));
         }
         searching.send(()).unwrap();
         // Channel receives can consume Thread's unpark token. Keep it available for the actual park below.
@@ -428,7 +428,7 @@ fn quiescent_publication(after_recheck: bool) {
             worker.sleeping.store(true, Ordering::SeqCst);
             target.idle_workers.fetch_add(1, Ordering::SeqCst);
             std::sync::atomic::fence(Ordering::SeqCst);
-            search(&target, &local, 1)
+            search(&target, &local, 1, None)
         };
         let runnable = finish_idle_search(
             worker,
@@ -443,7 +443,7 @@ fn quiescent_publication(after_recheck: bool) {
                 thread::park_timeout(Duration::from_secs(30));
             },
         )
-        .unwrap_or_else(|| search(&target, &local, 1).success().unwrap());
+        .unwrap_or_else(|| search(&target, &local, 1, None).success().unwrap());
         assert!(!worker.sleeping.load(Ordering::SeqCst));
         assert_eq!(target.idle_workers.load(Ordering::SeqCst), 0);
         runnable.run();
@@ -640,4 +640,256 @@ fn driver_turn_wakes_stay_on_the_dispatching_worker() {
     schedule(&shared, preferring(1));
     DRIVING.set(false);
     assert_eq!(shared.workers[1].incoming.len(), 2);
+}
+
+/// The state of `count` workers: the local worker 0, and the queues of the others, which the tests fill.
+fn workers(
+    count: usize,
+) -> (
+    std::sync::Arc<crate::task_service::Shared>,
+    crate::task_service::TaskService,
+    super::LocalWorker,
+    Vec<[Worker<Runnable>; 2]>,
+) {
+    use crate::task_service::{Shared, TaskService};
+    use std::sync::Arc;
+    let mut queues: Vec<[Worker<Runnable>; 2]> = (0..count)
+        .map(|_| std::array::from_fn(|_| Worker::new_fifo()))
+        .collect();
+    let shared = Arc::new(Shared::new(&queues, 8, true));
+    let service = TaskService {
+        shared: Arc::clone(&shared),
+    };
+    let [ready, current] = queues.remove(0);
+    let local = super::LocalWorker {
+        identifier: 0,
+        scheduler: Arc::downgrade(&shared),
+        ready,
+        current,
+    };
+    (shared, service, local, queues)
+}
+
+fn two_workers() -> (
+    std::sync::Arc<crate::task_service::Shared>,
+    crate::task_service::TaskService,
+    super::LocalWorker,
+    [Worker<Runnable>; 2],
+) {
+    let (shared, service, local, mut victims) = workers(2);
+    (shared, service, local, victims.remove(0))
+}
+
+/// A spawned task, placed in `queue` as if worker `victim` had woken it locally.
+fn queued_on(
+    shared: &crate::task_service::Shared,
+    service: &crate::task_service::TaskService,
+    victim: usize,
+    queue: &Worker<Runnable>,
+) -> crate::native_task::NativeTask<()> {
+    // Spawns go to the workers' inboxes in turn; run those that land elsewhere.
+    loop {
+        let task = service.spawn(async {}).unwrap();
+        if let Some(runnable) = shared.workers[victim].incoming.steal().success() {
+            queue.push(runnable);
+            return task;
+        }
+        let landed = shared
+            .workers
+            .iter()
+            .find_map(|worker| worker.incoming.steal().success())
+            .unwrap();
+        landed.run();
+        shared.retire_runnable();
+        futures_lite::future::block_on(task).unwrap();
+    }
+}
+
+fn queued(
+    shared: &crate::task_service::Shared,
+    service: &crate::task_service::TaskService,
+    queue: &Worker<Runnable>,
+) -> crate::native_task::NativeTask<()> {
+    queued_on(shared, service, 1, queue)
+}
+
+#[test]
+fn idle_workers_leave_an_affine_workers_local_queues_until_it_is_stuck() {
+    use super::search;
+    use futures_lite::future::block_on;
+    let (shared, service, local, victim) = two_workers();
+    shared.workers[1].affine.store(true, Ordering::Relaxed);
+    shared.affine.store(true, Ordering::Relaxed);
+    let task = queued(&shared, &service, &victim[0]);
+    assert!(matches!(search(&shared, &local, 1, None), Steal::Empty));
+    // Judged stuck by watching, or marked stuck by the monitor, its queues are open.
+    search(&shared, &local, 1, Some(1)).success().unwrap().run();
+    shared.retire_runnable();
+    block_on(task).unwrap();
+    let task = queued(&shared, &service, &victim[1]);
+    assert!(matches!(search(&shared, &local, 1, Some(0)), Steal::Empty));
+    shared.workers[1].set_stuck(Some(Stuck::Poll));
+    search(&shared, &local, 1, None).success().unwrap().run();
+    shared.retire_runnable();
+    block_on(task).unwrap();
+    // Its inbox, of tasks woken elsewhere, stays open throughout.
+    shared.workers[1].set_stuck(None);
+    let task = queued(&shared, &service, &victim[0]);
+    shared.workers[1].incoming.push(victim[0].pop().unwrap());
+    search(&shared, &local, 1, None).success().unwrap().run();
+    shared.retire_runnable();
+    block_on(task).unwrap();
+}
+
+#[test]
+fn idle_workers_judge_an_affine_worker_stuck_after_a_stall_without_a_turn() {
+    use super::watch;
+    use crate::monitor::STALL;
+    use futures_lite::future::block_on;
+    use std::time::Duration;
+    let (shared, service, local, victim) = two_workers();
+    let task = queued(&shared, &service, &victim[0]);
+    let looks = |now: u64| watch(&shared, 0, || now);
+    assert_eq!(looks(0), (None, None), "no affine worker");
+    shared.affine.store(true, Ordering::Relaxed);
+    assert_eq!(looks(0), (None, None), "worker 1 is not affine");
+    shared.workers[1].affine.store(true, Ordering::Relaxed);
+    assert_eq!(looks(100), (None, Some(Duration::from_nanos(STALL))));
+    assert_eq!(
+        looks(100 + STALL / 4),
+        (None, Some(Duration::from_nanos(STALL - STALL / 4)))
+    );
+    // Another watcher, worker 2 here, continues the same observation rather than starting its own.
+    assert_eq!(watch(&shared, 2, || 100 + STALL), (Some(1), None));
+    assert_eq!(looks(100 + STALL), (Some(1), None));
+    // A turn boundary starts the watch again.
+    shared.workers[1].beat();
+    assert_eq!(
+        looks(200 + STALL),
+        (None, Some(Duration::from_nanos(STALL)))
+    );
+    // Nothing to watch on a sleeping worker, one with no queued tasks, or with rescue off.
+    shared.workers[1].set_sleeping(true);
+    assert_eq!(looks(300 + STALL), (None, None));
+    shared.workers[1].set_sleeping(false);
+    super::search(&shared, &local, 1, Some(1))
+        .success()
+        .unwrap()
+        .run();
+    shared.retire_runnable();
+    block_on(task).unwrap();
+    assert_eq!(looks(400 + STALL), (None, None));
+    let unrescued = std::sync::Arc::new(crate::task_service::Shared::new(
+        &(0..2)
+            .map(|_| std::array::from_fn(|_| Worker::new_fifo()))
+            .collect::<Vec<[Worker<Runnable>; 2]>>(),
+        8,
+        false,
+    ));
+    unrescued.workers[1].affine.store(true, Ordering::Relaxed);
+    unrescued.affine.store(true, Ordering::Relaxed);
+    assert_eq!(watch(&unrescued, 0, || 0), (None, None));
+}
+
+#[test]
+fn a_busy_affine_worker_does_not_hide_a_stuck_one() {
+    use super::watch;
+    use crate::monitor::STALL;
+    use futures_lite::future::block_on;
+    use std::time::Duration;
+    let (shared, service, local, victims) = workers(3);
+    shared.affine.store(true, Ordering::Relaxed);
+    for worker in &shared.workers[1..] {
+        worker.affine.store(true, Ordering::Relaxed);
+    }
+    // Worker 1 keeps reaching turn boundaries; worker 2 holds its tasks without one.
+    let tasks = [
+        queued_on(&shared, &service, 1, &victims[0][0]),
+        queued_on(&shared, &service, 2, &victims[1][0]),
+    ];
+    assert_eq!(
+        watch(&shared, 0, || 0),
+        (None, Some(Duration::from_nanos(STALL)))
+    );
+    shared.workers[1].beat();
+    assert_eq!(
+        watch(&shared, 0, || STALL / 2),
+        (None, Some(Duration::from_nanos(STALL / 2)))
+    );
+    shared.workers[1].beat();
+    assert_eq!(watch(&shared, 0, || STALL), (Some(2), None));
+    super::search(&shared, &local, 1, Some(2))
+        .success()
+        .unwrap()
+        .run();
+    shared.retire_runnable();
+    super::search(&shared, &local, 1, Some(1))
+        .success()
+        .unwrap()
+        .run();
+    shared.retire_runnable();
+    for task in tasks {
+        block_on(task).unwrap();
+    }
+}
+
+#[test]
+fn a_worker_leaving_idle_with_work_hands_on_the_watch() {
+    use super::hand_off;
+    use futures_lite::future::block_on;
+    let (shared, service, local, victims) = workers(3);
+    // Worker 2 is idle; this thread stands in for it, so waking it needs no unpark.
+    shared.workers[2]
+        .thread
+        .set(std::thread::current())
+        .unwrap();
+    let idle = || {
+        shared.workers[2].set_sleeping(true);
+        shared.idle_workers.store(1, Ordering::SeqCst);
+    };
+    let task = queued_on(&shared, &service, 1, &victims[0][0]);
+    for affine in [false, true] {
+        idle();
+        shared.affine.store(affine, Ordering::Relaxed);
+        shared.workers[1].affine.store(affine, Ordering::Relaxed);
+        hand_off(&shared, 0);
+        assert_eq!(shared.workers[2].is_sleeping(), !affine, "affine {affine}");
+    }
+    // With rescue off, nobody watches, so there is nothing to hand on.
+    let unrescued = crate::task_service::Shared::new(
+        &(0..2)
+            .map(|_| std::array::from_fn(|_| Worker::new_fifo()))
+            .collect::<Vec<[Worker<Runnable>; 2]>>(),
+        8,
+        false,
+    );
+    unrescued.affine.store(true, Ordering::Relaxed);
+    hand_off(&unrescued, 0);
+    // With nothing queued on an affine worker, there is nothing to watch.
+    super::search(&shared, &local, 1, Some(1))
+        .success()
+        .unwrap()
+        .run();
+    shared.retire_runnable();
+    block_on(task).unwrap();
+    idle();
+    hand_off(&shared, 0);
+    assert!(shared.workers[2].is_sleeping());
+    shared.workers[2].set_sleeping(false);
+    shared.idle_workers.store(0, Ordering::SeqCst);
+}
+
+#[test]
+fn the_shorter_wait_bounds_the_park() {
+    use super::shorter;
+    use std::time::Duration;
+    let (one, two) = (
+        Some(Duration::from_millis(1)),
+        Some(Duration::from_millis(2)),
+    );
+    assert_eq!(shorter(one, two), one);
+    assert_eq!(shorter(two, one), one);
+    assert_eq!(shorter(None, two), two);
+    assert_eq!(shorter(one, None), one);
+    assert_eq!(shorter(None, None), None);
 }
