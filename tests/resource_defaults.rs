@@ -188,7 +188,7 @@ impl SocketStreamReader for Stream {
         Ok(self
             .read_vectored_with_flags(
                 &mut [IoSliceMut::new(buffer)],
-                SocketRecvFlags::default(),
+                SocketReceiveFlags::default(),
                 cancellation,
             )
             .await?
@@ -206,16 +206,16 @@ impl SocketStreamReader for Stream {
         cancellation: &Cancellation,
     ) -> OperationResult<usize> {
         Ok(self
-            .read_vectored_with_flags(buffers, SocketRecvFlags::default(), cancellation)
+            .read_vectored_with_flags(buffers, SocketReceiveFlags::default(), cancellation)
             .await?
             .bytes)
     }
     async fn read_vectored_with_flags(
         &mut self,
         buffers: &mut [IoSliceMut<'_>],
-        flags: SocketRecvFlags,
+        flags: SocketReceiveFlags,
         cancellation: &Cancellation,
-    ) -> OperationResult<SocketRecvResult> {
+    ) -> OperationResult<SocketReceiveResult> {
         cancellation.check()?;
         self.peek = flags.peek;
         let mut bytes = 0;
@@ -227,7 +227,7 @@ impl SocketStreamReader for Stream {
         if !flags.peek {
             self.bytes = &self.bytes[bytes..];
         }
-        Ok(SocketRecvResult {
+        Ok(SocketReceiveResult {
             bytes,
             address: None,
             truncated: false,
@@ -238,9 +238,9 @@ impl SocketStreamReader for Stream {
     async fn read_owned_vectored<B: IoBufSequenceMut>(
         &mut self,
         buffers: B,
-        _: SocketRecvFlags,
+        _: SocketReceiveFlags,
         _: &Cancellation,
-    ) -> (OperationResult<SocketRecvResult>, B) {
+    ) -> (OperationResult<SocketReceiveResult>, B) {
         (
             Err(io::Error::from(io::ErrorKind::Unsupported).into()),
             buffers,
@@ -317,7 +317,7 @@ impl SocketStreamWriter for StreamWriter {
 }
 struct Packet(Stream);
 impl SocketPacketReader for Packet {
-    type Message = OwnedSocketRecvMessage<BufferLease>;
+    type Message = OwnedSocketReceiveMessage<BufferLease>;
     async fn read(&mut self, _: &Cancellation) -> OperationResult<Option<Self::Message>> {
         Ok(None)
     }
@@ -325,11 +325,11 @@ impl SocketPacketReader for Packet {
         &mut self,
         buffer: &mut [u8],
         cancellation: &Cancellation,
-    ) -> OperationResult<SocketRecvResult> {
+    ) -> OperationResult<SocketReceiveResult> {
         self.0
             .read_vectored_with_flags(
                 &mut [IoSliceMut::new(buffer)],
-                SocketRecvFlags::default(),
+                SocketReceiveFlags::default(),
                 cancellation,
             )
             .await
@@ -338,17 +338,17 @@ impl SocketPacketReader for Packet {
         &mut self,
         buffers: &mut [IoSliceMut<'_>],
         cancellation: &Cancellation,
-    ) -> OperationResult<SocketRecvResult> {
+    ) -> OperationResult<SocketReceiveResult> {
         self.0
-            .read_vectored_with_flags(buffers, SocketRecvFlags::default(), cancellation)
+            .read_vectored_with_flags(buffers, SocketReceiveFlags::default(), cancellation)
             .await
     }
     async fn read_vectored_with_flags(
         &mut self,
         buffers: &mut [IoSliceMut<'_>],
-        flags: SocketRecvFlags,
+        flags: SocketReceiveFlags,
         cancellation: &Cancellation,
-    ) -> OperationResult<SocketRecvResult> {
+    ) -> OperationResult<SocketReceiveResult> {
         self.0
             .read_vectored_with_flags(buffers, flags, cancellation)
             .await
@@ -356,9 +356,9 @@ impl SocketPacketReader for Packet {
     async fn read_owned_vectored<B: IoBufSequenceMut>(
         &mut self,
         buffers: B,
-        flags: SocketRecvFlags,
+        flags: SocketReceiveFlags,
         cancellation: &Cancellation,
-    ) -> (OperationResult<SocketRecvResult>, B) {
+    ) -> (OperationResult<SocketReceiveResult>, B) {
         self.0
             .read_owned_vectored(buffers, flags, cancellation)
             .await
@@ -439,7 +439,7 @@ fn socket_defaults_preserve_owners_and_forward_flags_and_addresses() {
         let mut buffer = [0; 2];
         assert_eq!(
             reader
-                .read_into_with_flags(&mut buffer, SocketRecvFlags { peek: true }, &never)
+                .read_into_with_flags(&mut buffer, SocketReceiveFlags { peek: true }, &never)
                 .await
                 .unwrap(),
             2
@@ -508,7 +508,7 @@ fn socket_defaults_preserve_owners_and_forward_flags_and_addresses() {
         });
         assert_eq!(
             reader
-                .read_into_with_flags(&mut buffer, SocketRecvFlags { peek: true }, &never)
+                .read_into_with_flags(&mut buffer, SocketReceiveFlags { peek: true }, &never)
                 .await
                 .unwrap()
                 .bytes,

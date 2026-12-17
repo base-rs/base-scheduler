@@ -2667,7 +2667,7 @@ impl IoUringSelector {
         &self,
         socket: &NativeSocket,
         buffer: &mut [u8],
-        flags: SocketRecvFlags,
+        flags: SocketReceiveFlags,
         cancellation: &Cancellation,
     ) -> OperationResult<usize> {
         let mut reader = self.socket_stream_reader(socket)?;

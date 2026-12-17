@@ -10,8 +10,8 @@ use std::{
     },
 };
 
-fn metadata(bytes: usize, address: Option<SocketAddress>) -> SocketRecvResult {
-    SocketRecvResult {
+fn metadata(bytes: usize, address: Option<SocketAddress>) -> SocketReceiveResult {
+    SocketReceiveResult {
         bytes,
         address,
         truncated: true,
@@ -20,7 +20,7 @@ fn metadata(bytes: usize, address: Option<SocketAddress>) -> SocketRecvResult {
     }
 }
 
-fn edit<M: SocketRecvMessageMut>(message: &mut M) {
+fn edit<M: SocketReceiveMessageMut>(message: &mut M) {
     message.payload_mut()[0] = b'X';
 }
 
@@ -31,7 +31,7 @@ fn portable_messages_preserve_metadata_and_transfer_the_completed_payload() {
         Some("127.0.0.1:1234".parse().unwrap()),
         Some("[fe80::1%3]:4321".parse().unwrap()),
     ] {
-        let mut message = OwnedSocketRecvMessage::new(metadata(4, address), b"data".to_vec());
+        let mut message = OwnedSocketReceiveMessage::new(metadata(4, address), b"data".to_vec());
         let pointer = message.payload().as_ptr();
         assert_eq!(
             message.address().map(|view| view.to_socket_address()),
@@ -50,8 +50,8 @@ fn portable_messages_preserve_metadata_and_transfer_the_completed_payload() {
 
 #[test]
 fn empty_payloads_and_clear_flags_are_preserved() {
-    let message = OwnedSocketRecvMessage::new(
-        SocketRecvResult {
+    let message = OwnedSocketReceiveMessage::new(
+        SocketReceiveResult {
             bytes: 0,
             address: None,
             truncated: false,
@@ -70,7 +70,7 @@ fn empty_payloads_and_clear_flags_are_preserved() {
 #[test]
 #[should_panic(expected = "receive metadata and payload lengths differ")]
 fn portable_message_rejects_an_inconsistent_payload_length() {
-    OwnedSocketRecvMessage::new(metadata(2, None), vec![0]);
+    OwnedSocketReceiveMessage::new(metadata(2, None), vec![0]);
 }
 
 #[test]
@@ -79,7 +79,7 @@ fn pooled_payload_mutation_and_freezing_preserve_ownership_after_teardown() {
     let mut buffer = pool.try_acquire().unwrap();
     buffer.as_mut()[..4].copy_from_slice(b"data");
     buffer.truncate(4);
-    let mut message = OwnedSocketRecvMessage::new(metadata(4, None), buffer);
+    let mut message = OwnedSocketReceiveMessage::new(metadata(4, None), buffer);
     edit(&mut message);
     let pointer = message.payload().as_ptr();
     let retained = message.into_payload().freeze();
@@ -117,7 +117,7 @@ impl SocketAddressView for EncodedAddress<'_> {
         .into()
     }
 }
-impl SocketRecvMessage for EncodedMessage {
+impl SocketReceiveMessage for EncodedMessage {
     type Payload = ReadOnly;
     fn address(&self) -> Option<impl SocketAddressView + '_> {
         Some(EncodedAddress {
@@ -174,7 +174,7 @@ fn custom_immutable_messages_can_decode_metadata_lazily_and_move_between_workers
 #[test]
 fn messages_report_the_ecn_marking_they_carry() {
     struct Plain(Vec<u8>);
-    impl SocketRecvMessage for Plain {
+    impl SocketReceiveMessage for Plain {
         type Payload = Vec<u8>;
         fn address(&self) -> Option<impl SocketAddressView + '_> {
             None::<&SocketAddress>
@@ -198,8 +198,8 @@ fn messages_report_the_ecn_marking_they_carry() {
     assert_eq!(plain.ecn(), None);
     assert_eq!(plain.payload(), b"x");
     assert_eq!(plain.into_payload(), b"x");
-    let message = OwnedSocketRecvMessage::new(
-        SocketRecvResult {
+    let message = OwnedSocketReceiveMessage::new(
+        SocketReceiveResult {
             ecn: Some(Ecn::Ce),
             ..metadata(0, None)
         },

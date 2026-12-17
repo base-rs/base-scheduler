@@ -246,7 +246,7 @@ where
                             .unwrap()
                             .read_vectored_with_flags(
                                 &mut [IoSliceMut::new(&mut raw)],
-                                SocketRecvFlags::default(),
+                                SocketReceiveFlags::default(),
                                 &never,
                             )
                             .await
@@ -291,7 +291,7 @@ where
                     let message = multishot
                         .as_mut()
                         .unwrap()
-                        .recv(&never)
+                        .receive(&never)
                         .await
                         .unwrap()
                         .unwrap();

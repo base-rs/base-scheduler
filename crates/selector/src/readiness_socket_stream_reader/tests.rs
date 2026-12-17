@@ -95,7 +95,7 @@ fn short_reads_wait_without_a_syscall_and_full_reads_keep_ready() {
     {
         let mut reading = Box::pin(reader.read_with(buffer.len(), &never, |socket| {
             calls.fetch_add(1, Ordering::Relaxed);
-            socket_io::recv_poll(socket, &mut buffer, SocketRecvFlags::default())
+            socket_io::recv_poll(socket, &mut buffer, SocketReceiveFlags::default())
         }));
         assert!(block_on(poll_once(&mut reading)).is_none());
         assert_eq!(calls.load(Ordering::Relaxed), 0);
@@ -113,7 +113,7 @@ fn short_reads_wait_without_a_syscall_and_full_reads_keep_ready() {
     {
         let mut reading = Box::pin(reader.read_with(buffer.len(), &never, |socket| {
             calls.fetch_add(1, Ordering::Relaxed);
-            socket_io::recv_poll(socket, &mut buffer, SocketRecvFlags::default())
+            socket_io::recv_poll(socket, &mut buffer, SocketReceiveFlags::default())
         }));
         assert!(block_on(poll_once(&mut reading)).is_none());
         assert_eq!(calls.load(Ordering::Relaxed), 1);
@@ -247,8 +247,11 @@ fn every_consuming_receive_waits_on_readiness_and_clears_it_after_a_short_read()
     peer.write_all(b"defg").unwrap();
     {
         let mut vectors = [IoSliceMut::new(&mut bytes)];
-        let mut reading =
-            pin!(reader.read_vectored_with_flags(&mut vectors, SocketRecvFlags::default(), &never));
+        let mut reading = pin!(reader.read_vectored_with_flags(
+            &mut vectors,
+            SocketReceiveFlags::default(),
+            &never
+        ));
         assert!(block_on(poll_once(reading.as_mut())).is_none());
         assert_eq!(drive(reading, &mut worker).unwrap().bytes, 4);
     }
@@ -258,7 +261,7 @@ fn every_consuming_receive_waits_on_readiness_and_clears_it_after_a_short_read()
     {
         let mut reading = pin!(reader.read_owned_vectored(
             [vec![0; 2], vec![0; 4]],
-            SocketRecvFlags::default(),
+            SocketReceiveFlags::default(),
             &never
         ));
         assert!(block_on(poll_once(reading.as_mut())).is_none());
@@ -291,7 +294,7 @@ fn every_consuming_receive_waits_on_readiness_and_clears_it_after_a_short_read()
     let cancellation = Cancellation::new();
     let mut reading = Box::pin(reader.read_owned_vectored(
         [vec![0x5a; 2], vec![0x5a; 4]],
-        SocketRecvFlags::default(),
+        SocketReceiveFlags::default(),
         &cancellation,
     ));
     assert!(block_on(poll_once(&mut reading)).is_none());
@@ -339,7 +342,7 @@ fn peeks_reach_the_socket_first_and_keep_readiness() {
         return;
     }
     let never = Cancellation::never();
-    let peek = SocketRecvFlags { peek: true };
+    let peek = SocketReceiveFlags { peek: true };
     let mut reader = ReadinessSocketStreamReader::<false>::new(&selector, &socket).unwrap();
     prime(&mut reader, &mut peer, &mut worker);
     let registration = reader.registration.as_ref().unwrap().clone();
@@ -401,7 +404,7 @@ fn peeks_reach_the_socket_first_and_keep_readiness() {
         drive(
             reader.read_vectored_with_flags(
                 &mut [IoSliceMut::new(&mut bytes)],
-                SocketRecvFlags::default(),
+                SocketReceiveFlags::default(),
                 &never
             ),
             &mut worker
@@ -424,8 +427,11 @@ fn a_waiting_peek_observes_driver_closure() {
     let mut reader = ReadinessSocketStreamReader::<false>::new(&selector, &socket).unwrap();
     prime(&mut reader, &mut peer, &mut worker);
     let mut bytes = [0; 8];
-    let mut peeking =
-        Box::pin(reader.read_into_with_flags(&mut bytes, SocketRecvFlags { peek: true }, &never));
+    let mut peeking = Box::pin(reader.read_into_with_flags(
+        &mut bytes,
+        SocketReceiveFlags { peek: true },
+        &never,
+    ));
     assert!(block_on(poll_once(&mut peeking)).is_none());
     selector.close();
     assert_eq!(
@@ -445,7 +451,7 @@ fn owned_vectored_receives_record_eof() {
     let mut reader = ReadinessSocketStreamReader::<false>::new(&selector, &socket).unwrap();
     peer.shutdown(std::net::Shutdown::Write).unwrap();
     let (result, _) = drive(
-        reader.read_owned_vectored([vec![0; 8]], SocketRecvFlags::default(), &never),
+        reader.read_owned_vectored([vec![0; 8]], SocketReceiveFlags::default(), &never),
         &mut worker,
     );
     assert_eq!(result.unwrap().bytes, 0);
@@ -557,7 +563,7 @@ fn a_readability_event_during_a_short_read_is_not_erased() {
     }
     let mut buffer = [0; 8];
     let count = block_on(reader.read_with(buffer.len(), &never, |socket| {
-        let result = socket_io::recv_poll(socket, &mut buffer, SocketRecvFlags::default());
+        let result = socket_io::recv_poll(socket, &mut buffer, SocketReceiveFlags::default());
         // Model delivery of the new edge between recv and its readiness clear.
         peer.write_all(b"b").unwrap();
         direction.publish();
@@ -887,16 +893,19 @@ fn every_consuming_receive_rejects_urgent_data_but_peeks_and_opt_in_readers_cont
         block_on(reader.read_vectored(&mut [IoSliceMut::new(&mut bytes)], &never)).unwrap_err(),
     );
     unsupported(
-        block_on(reader.read_into_with_flags(&mut bytes, SocketRecvFlags::default(), &never))
+        block_on(reader.read_into_with_flags(&mut bytes, SocketReceiveFlags::default(), &never))
             .unwrap_err(),
     );
-    let (result, buffers) =
-        block_on(reader.read_owned_vectored([vec![0x5a; 64]], SocketRecvFlags::default(), &never));
+    let (result, buffers) = block_on(reader.read_owned_vectored(
+        [vec![0x5a; 64]],
+        SocketReceiveFlags::default(),
+        &never,
+    ));
     unsupported(result.unwrap_err());
     assert_eq!(buffers, [vec![0x5a; 64]]);
     unsupported(block_on(reader.read(&never)).unwrap_err());
     // A peek consumes nothing and leaves urgent data to later reads.
-    let peek = SocketRecvFlags { peek: true };
+    let peek = SocketReceiveFlags { peek: true };
     assert_eq!(
         block_on(reader.read_into_with_flags(&mut bytes, peek, &never)).unwrap(),
         6

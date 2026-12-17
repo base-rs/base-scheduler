@@ -6,8 +6,8 @@
 use crate::Interest;
 use base_scheduler::vectors;
 use base_scheduler::{
-    IoBufSequence, IoBufSequenceMut, SocketDomain, SocketProtocol, SocketRecvFlags,
-    SocketRecvResult, SocketSendFlags, SocketType,
+    IoBufSequence, IoBufSequenceMut, SocketDomain, SocketProtocol, SocketReceiveFlags,
+    SocketReceiveResult, SocketSendFlags, SocketType,
 };
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 #[cfg(windows)]
@@ -301,9 +301,9 @@ impl IoVectors {
         &mut self,
         socket: &Socket,
         buffers: &mut B,
-        flags: SocketRecvFlags,
+        flags: SocketReceiveFlags,
         receive: Receive,
-    ) -> io::Result<SocketRecvResult> {
+    ) -> io::Result<SocketReceiveResult> {
         let (vectors, count) = self.receiving(buffers, receive)?;
         // SAFETY: The sequence retains the vector array and all payload ranges until this synchronous call returns.
         unsafe { recv_vectors(socket, vectors, count, recv_flags(flags), receive) }
@@ -370,7 +370,7 @@ unsafe fn recv_vectors(
     count: usize,
     flags: i32,
     receive: Receive,
-) -> io::Result<SocketRecvResult> {
+) -> io::Result<SocketReceiveResult> {
     // SAFETY: try_init provides address storage and length initialized to capacity. The syscall fills only this storage and the control storage, writes initialized payload within supplied ranges, and retains no pointers after return.
     let ((bytes, truncated, control_truncated, ecn), address) = unsafe {
         SockAddr::try_init(|address, length| {
@@ -435,7 +435,7 @@ unsafe fn recv_vectors(
             }
         })
     }?;
-    Ok(SocketRecvResult {
+    Ok(SocketReceiveResult {
         bytes,
         address: address.as_socket(),
         truncated,
@@ -468,7 +468,7 @@ fn poll_nonblocking(socket: &Socket) -> io::Result<()> {
 pub(crate) fn recv_poll(
     socket: &Socket,
     bytes: &mut [u8],
-    flags: SocketRecvFlags,
+    flags: SocketReceiveFlags,
 ) -> io::Result<usize> {
     #[cfg(windows)]
     poll_nonblocking(socket)?;
@@ -511,9 +511,9 @@ pub(crate) fn sendmsg_poll(
 pub(crate) fn recvmsg_poll(
     socket: &Socket,
     buffers: &mut [IoSliceMut<'_>],
-    flags: SocketRecvFlags,
+    flags: SocketReceiveFlags,
     receive: Receive,
-) -> io::Result<SocketRecvResult> {
+) -> io::Result<SocketReceiveResult> {
     // A stream receive may be short, so it passes only its window of the caller's ranges.
     let buffers = match receive {
         Receive::Stream => vectors::stream_slices_mut(buffers),
@@ -568,7 +568,7 @@ fn send_flags(flags: SocketSendFlags) -> i32 {
     base | if flags.dont_route { dont_route } else { 0 }
 }
 
-fn recv_flags(flags: SocketRecvFlags) -> i32 {
+fn recv_flags(flags: SocketReceiveFlags) -> i32 {
     #[cfg(unix)]
     let peek = libc::MSG_PEEK;
     #[cfg(windows)]

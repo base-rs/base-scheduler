@@ -99,17 +99,17 @@ impl SocketStreamReader for Reader<'_> {
     async fn read_vectored_with_flags(
         &mut self,
         _: &mut [io::IoSliceMut<'_>],
-        _: SocketRecvFlags,
+        _: SocketReceiveFlags,
         _: &Cancellation,
-    ) -> OperationResult<SocketRecvResult> {
+    ) -> OperationResult<SocketReceiveResult> {
         Err(io::Error::from(io::ErrorKind::Unsupported).into())
     }
     async fn read_owned_vectored<B: IoBufSequenceMut>(
         &mut self,
         mut buffers: B,
-        _: SocketRecvFlags,
+        _: SocketReceiveFlags,
         _: &Cancellation,
-    ) -> (OperationResult<SocketRecvResult>, B) {
+    ) -> (OperationResult<SocketReceiveResult>, B) {
         self.0
             .reads
             .lock()
@@ -123,7 +123,7 @@ impl SocketStreamReader for Reader<'_> {
         assert!(rest.is_empty(), "test input exceeds the read storage");
         let bytes = input.len();
         (
-            Ok(SocketRecvResult {
+            Ok(SocketReceiveResult {
                 bytes,
                 address: None,
                 truncated: false,

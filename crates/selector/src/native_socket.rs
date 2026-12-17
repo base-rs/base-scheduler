@@ -2,7 +2,7 @@
 // Copyright, 2026, by Samuel Williams.
 
 use crate::Interest;
-use base_scheduler::{SocketRecvFlags, SocketRecvResult, SocketSendFlags};
+use base_scheduler::{SocketReceiveFlags, SocketReceiveResult, SocketSendFlags};
 use std::{
     io,
     net::SocketAddr,
@@ -248,7 +248,7 @@ impl NativeSocket {
 
     /// Attempt a synchronous nonblocking receive. No buffer access survives this call; `WouldBlock` requires a separate readiness wait.
     #[inline]
-    pub fn try_recv(&self, buffer: &mut [u8], flags: SocketRecvFlags) -> io::Result<usize> {
+    pub fn try_recv(&self, buffer: &mut [u8], flags: SocketReceiveFlags) -> io::Result<usize> {
         crate::socket_io::recv_poll(self.get_ref(), buffer, flags)
     }
 
@@ -265,8 +265,8 @@ impl NativeSocket {
     pub fn try_recvmsg(
         &self,
         buffers: &mut [io::IoSliceMut<'_>],
-        flags: SocketRecvFlags,
-    ) -> io::Result<SocketRecvResult> {
+        flags: SocketReceiveFlags,
+    ) -> io::Result<SocketReceiveResult> {
         crate::socket_io::recvmsg_poll(
             self.get_ref(),
             buffers,

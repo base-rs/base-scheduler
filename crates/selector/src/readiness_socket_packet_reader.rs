@@ -5,7 +5,8 @@ use crate::Interest;
 use crate::{NativeSocket, ReadinessSelector};
 use base_scheduler::{
     BufferPool, BufferPoolOptions, BufferPooling, Cancellation, OperationResult,
-    OwnedSocketRecvMessage, SocketPacketReader, SocketRecvFlags, SocketRecvResult, SocketType,
+    OwnedSocketReceiveMessage, SocketPacketReader, SocketReceiveFlags, SocketReceiveResult,
+    SocketType,
 };
 use std::{
     future::poll_fn,
@@ -47,7 +48,8 @@ impl<'a> ReadinessSocketPacketReader<'a> {
 }
 
 impl SocketPacketReader for ReadinessSocketPacketReader<'_> {
-    type Message = OwnedSocketRecvMessage<<base_scheduler::HeapBufferPool as BufferPool>::Buffer>;
+    type Message =
+        OwnedSocketReceiveMessage<<base_scheduler::HeapBufferPool as BufferPool>::Buffer>;
 
     async fn read(
         &mut self,
@@ -71,7 +73,7 @@ impl SocketPacketReader for ReadinessSocketPacketReader<'_> {
                 let mut receive = pin!(self.scheduler.socket_recvmsg_poll(
                     &self.socket,
                     &mut vectors,
-                    SocketRecvFlags::default(),
+                    SocketReceiveFlags::default(),
                     cancellation,
                 ));
                 poll_fn(|context| Poll::Ready(receive.as_mut().poll(context))).await
@@ -80,7 +82,7 @@ impl SocketPacketReader for ReadinessSocketPacketReader<'_> {
                 Poll::Ready(result) => {
                     return result.map(|result| {
                         buffer.truncate(result.bytes);
-                        Some(OwnedSocketRecvMessage::new(result, buffer))
+                        Some(OwnedSocketReceiveMessage::new(result, buffer))
                     });
                 }
                 Poll::Pending => drop(buffer),
@@ -96,7 +98,7 @@ impl SocketPacketReader for ReadinessSocketPacketReader<'_> {
         &mut self,
         buffer: &mut [u8],
         cancellation: &Cancellation,
-    ) -> OperationResult<SocketRecvResult> {
+    ) -> OperationResult<SocketReceiveResult> {
         self.read_vectored(&mut [IoSliceMut::new(buffer)], cancellation)
             .await
     }
@@ -105,7 +107,7 @@ impl SocketPacketReader for ReadinessSocketPacketReader<'_> {
         &mut self,
         buffers: &mut [IoSliceMut<'_>],
         cancellation: &Cancellation,
-    ) -> OperationResult<SocketRecvResult> {
+    ) -> OperationResult<SocketReceiveResult> {
         cancellation.check()?;
         if self.closing {
             return Err(io::Error::from(io::ErrorKind::BrokenPipe).into());
@@ -114,7 +116,7 @@ impl SocketPacketReader for ReadinessSocketPacketReader<'_> {
             .socket_recvmsg_poll(
                 &self.socket,
                 buffers,
-                SocketRecvFlags::default(),
+                SocketReceiveFlags::default(),
                 cancellation,
             )
             .await
@@ -123,9 +125,9 @@ impl SocketPacketReader for ReadinessSocketPacketReader<'_> {
     async fn read_vectored_with_flags(
         &mut self,
         buffers: &mut [IoSliceMut<'_>],
-        flags: SocketRecvFlags,
+        flags: SocketReceiveFlags,
         cancellation: &Cancellation,
-    ) -> OperationResult<base_scheduler::SocketRecvResult> {
+    ) -> OperationResult<base_scheduler::SocketReceiveResult> {
         cancellation.check()?;
         if self.closing {
             return Err(io::Error::from(io::ErrorKind::BrokenPipe).into());
@@ -138,9 +140,12 @@ impl SocketPacketReader for ReadinessSocketPacketReader<'_> {
     async fn read_owned_vectored<Buffers: base_scheduler::IoBufSequenceMut>(
         &mut self,
         buffers: Buffers,
-        flags: SocketRecvFlags,
+        flags: SocketReceiveFlags,
         cancellation: &Cancellation,
-    ) -> (OperationResult<base_scheduler::SocketRecvResult>, Buffers) {
+    ) -> (
+        OperationResult<base_scheduler::SocketReceiveResult>,
+        Buffers,
+    ) {
         if self.closing {
             return (
                 Err(io::Error::from(io::ErrorKind::BrokenPipe).into()),

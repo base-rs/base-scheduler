@@ -37,7 +37,7 @@ pub(crate) async fn socket_recv_poll<S: SocketTestScheduler>(
     scheduler: &S,
     socket: &S::Socket,
     buffer: &mut [u8],
-    flags: SocketRecvFlags,
+    flags: SocketReceiveFlags,
     cancellation: &Cancellation,
 ) -> OperationResult<usize> {
     let mut reader = scheduler.socket_stream_reader(socket).unwrap();
@@ -63,9 +63,9 @@ pub(crate) async fn socket_recvmsg<S: SocketTestScheduler, B: IoBufSequenceMut>(
     scheduler: &S,
     socket: &S::Socket,
     buffer: B,
-    flags: SocketRecvFlags,
+    flags: SocketReceiveFlags,
     cancellation: &Cancellation,
-) -> (OperationResult<SocketRecvResult>, B) {
+) -> (OperationResult<SocketReceiveResult>, B) {
     if let Ok(mut reader) = scheduler.socket_stream_reader(socket) {
         let result = reader
             .read_owned_vectored(buffer, flags, cancellation)
@@ -109,9 +109,9 @@ pub(crate) async fn socket_recvmsg_poll<S: SocketTestScheduler>(
     scheduler: &S,
     socket: &S::Socket,
     buffers: &mut [IoSliceMut<'_>],
-    flags: SocketRecvFlags,
+    flags: SocketReceiveFlags,
     cancellation: &Cancellation,
-) -> OperationResult<SocketRecvResult> {
+) -> OperationResult<SocketReceiveResult> {
     if let Ok(mut reader) = scheduler.socket_stream_reader(socket) {
         let result = reader
             .read_vectored_with_flags(buffers, flags, cancellation)

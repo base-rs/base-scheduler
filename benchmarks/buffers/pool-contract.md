@@ -7,7 +7,7 @@ The common pool API works with backend-associated implementations and independen
 ```rust,ignore
 let pool = scheduler.buffer_pool(BufferPoolOptions::new(128, 64 * 1024))?;
 let mut receiver = scheduler
-    .socket_receiver(&socket, pool.clone(), SocketRecvFlags::default(), cancellation)
+    .socket_receiver(&socket, pool.clone(), SocketReceiveFlags::default(), cancellation)
     .await?;
 if let Some(message) = receiver.recv(scheduler, cancellation).await? {
     let frozen = message.buffer.freeze();

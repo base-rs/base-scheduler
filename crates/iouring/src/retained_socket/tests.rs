@@ -21,29 +21,29 @@ fn scalar_stream_reads_preserve_peek_empty_ranges_and_would_block() {
     let socket = registered(socket);
     let mut bytes = [0; 16];
     assert_eq!(
-        recv(&socket, &mut bytes, SocketRecvFlags::default())
+        recv(&socket, &mut bytes, SocketReceiveFlags::default())
             .unwrap_err()
             .kind(),
         io::ErrorKind::WouldBlock
     );
     peer.write_all(b"hello").unwrap();
     assert_eq!(
-        recv(&socket, &mut [], SocketRecvFlags::default()).unwrap(),
+        recv(&socket, &mut [], SocketReceiveFlags::default()).unwrap(),
         0
     );
     assert_eq!(
-        recv(&socket, &mut bytes[..2], SocketRecvFlags { peek: true }).unwrap(),
+        recv(&socket, &mut bytes[..2], SocketReceiveFlags { peek: true }).unwrap(),
         2
     );
     assert_eq!(&bytes[..2], b"he");
     assert_eq!(
-        recv(&socket, &mut bytes, SocketRecvFlags::default()).unwrap(),
+        recv(&socket, &mut bytes, SocketReceiveFlags::default()).unwrap(),
         5
     );
     assert_eq!(&bytes[..5], b"hello");
     drop(peer);
     assert_eq!(
-        recv(&socket, &mut bytes, SocketRecvFlags::default()).unwrap(),
+        recv(&socket, &mut bytes, SocketReceiveFlags::default()).unwrap(),
         0
     );
 }
@@ -77,11 +77,11 @@ fn scalar_datagrams_transfer_and_consume_empty_messages() {
     let mut bytes = [0; 16];
     assert_eq!(send(&sender, &[], SocketSendFlags::default()).unwrap(), 0);
     assert_eq!(
-        recv(&receiver, &mut bytes, SocketRecvFlags::default()).unwrap(),
+        recv(&receiver, &mut bytes, SocketReceiveFlags::default()).unwrap(),
         0
     );
     assert_eq!(
-        recv(&receiver, &mut bytes, SocketRecvFlags::default())
+        recv(&receiver, &mut bytes, SocketReceiveFlags::default())
             .unwrap_err()
             .kind(),
         io::ErrorKind::WouldBlock
@@ -91,11 +91,11 @@ fn scalar_datagrams_transfer_and_consume_empty_messages() {
         5
     );
     assert_eq!(
-        recv(&receiver, &mut [], SocketRecvFlags::default()).unwrap(),
+        recv(&receiver, &mut [], SocketReceiveFlags::default()).unwrap(),
         0
     );
     assert_eq!(
-        recv(&receiver, &mut bytes, SocketRecvFlags::default())
+        recv(&receiver, &mut bytes, SocketReceiveFlags::default())
             .unwrap_err()
             .kind(),
         io::ErrorKind::WouldBlock
@@ -118,7 +118,7 @@ fn oversized_native_messages_are_rejected_before_accessing_payload_pages() {
         recvmsg(
             &retained,
             &mut [IoSliceMut::new(mapping.bytes_mut())],
-            SocketRecvFlags::default(),
+            SocketReceiveFlags::default(),
             Receive::Packet,
         )
         .unwrap_err()

@@ -62,13 +62,13 @@ The submission token continues to govern accepted output until its send result. 
 
 ### Packet input and output
 
-[`SocketPacketReader`](https://github.com/base-rs/base-scheduler/blob/main/src/socket_packet_reader.rs) associates an owned `Message: SocketRecvMessageMut`. Each successful read represents one packet.
+[`SocketPacketReader`](https://github.com/base-rs/base-scheduler/blob/main/src/socket_packet_reader.rs) associates an owned `Message: SocketReceiveMessageMut`. Each successful read represents one packet.
 
 | Method | Arguments → awaited result | Semantics |
 | --- | --- | --- |
 | `read` | `(C) → OperationResult<Option<Message>>` | One independently owned message with payload, source metadata, and truncation status. An empty datagram is `Some`; `None` means closed input. |
-| `read_into` | `(&mut [u8], C) → OperationResult<SocketRecvResult>` | Receive one packet into borrowed storage, preserving source and truncation metadata. |
-| `read_vectored` | `(&mut [IoSliceMut], C) → OperationResult<SocketRecvResult>` | Receive one packet across borrowed ranges; preserve the same message metadata. A packet cannot be split, so more ranges than the system's vector limit fail with its error (`EMSGSIZE` on Linux and macOS). |
+| `read_into` | `(&mut [u8], C) → OperationResult<SocketReceiveResult>` | Receive one packet into borrowed storage, preserving source and truncation metadata. |
+| `read_vectored` | `(&mut [IoSliceMut], C) → OperationResult<SocketReceiveResult>` | Receive one packet across borrowed ranges; preserve the same message metadata. A packet cannot be split, so more ranges than the system's vector limit fail with its error (`EMSGSIZE` on Linux and macOS). |
 | `close` | `() → io::Result<()>` | Stop input and await registration retirement, preserving already returned messages. |
 
 [`SocketPacketWriter`](https://github.com/base-rs/base-scheduler/blob/main/src/socket_packet_writer.rs) sends one packet per operation. `address: Option<SocketAddress>` selects a destination; `None` uses the connected peer.
@@ -80,7 +80,7 @@ The submission token continues to govern accepted output until its send result. 
 | `write_owned` | `(B: IoBuf, address, C) → BufferResult<B>` | Retain a stable owner through one send and return it alongside the result. |
 | `close` | `() → io::Result<()>` | Await registration retirement without closing or shutting down the socket. |
 
-`SocketRecvResult` contains the copied byte count, optional source address, payload truncation, ancillary-data truncation, and a packet's ECN marking. Packet receives pass room for one marking message and report it as `ecn: Option<Ecn>` when the system supplied it, which it does while reporting is enabled; otherwise, after truncated control data, and for streams, `ecn` is `None`, never `Ecn::NotEct`. Other ancillary bytes are not exposed. Ordinary packet reads consume packets; explicit receive flags can request peeking. Buffer registration remains an implementation strategy.
+`SocketReceiveResult` contains the copied byte count, optional source address, payload truncation, ancillary-data truncation, and a packet's ECN marking. Packet receives pass room for one marking message and report it as `ecn: Option<Ecn>` when the system supplied it, which it does while reporting is enabled; otherwise, after truncated control data, and for streams, `ecn` is `None`, never `Ecn::NotEct`. Other ancillary bytes are not exposed. Ordinary packet reads consume packets; explicit receive flags can request peeking. Buffer registration remains an implementation strategy.
 
 ## Bound file I/O
 
@@ -115,10 +115,10 @@ The ordinary methods remain the fast path. Use these variants when protocol sema
 
 | Method | Arguments → awaited result | Semantics |
 | --- | --- | --- |
-| Reader `read_into_with_flags` | `(&mut [u8], SocketRecvFlags, C) → usize` for streams, `SocketRecvResult` for packets | One borrowed receive; `peek` observes bytes without consuming them. |
-| Reader `read_vectored_with_flags` | `(&mut [IoSliceMut], SocketRecvFlags, C) → SocketRecvResult` | Borrowed scatter receive retaining metadata and truncation flags. |
+| Reader `read_into_with_flags` | `(&mut [u8], SocketReceiveFlags, C) → usize` for streams, `SocketReceiveResult` for packets | One borrowed receive; `peek` observes bytes without consuming them. |
+| Reader `read_vectored_with_flags` | `(&mut [IoSliceMut], SocketReceiveFlags, C) → SocketReceiveResult` | Borrowed scatter receive retaining metadata and truncation flags. |
 | Reader `read_owned` | `(B: IoBufMut, C) → (OperationResult<count>, B)` | Stable owner returned on every result; packet count includes receive metadata. |
-| Reader `read_owned_vectored` | `(Buffers: IoBufSequenceMut, SocketRecvFlags, C) → (OperationResult<SocketRecvResult>, Buffers)` | One owned scatter receive. The owner and its ranges are returned unchanged. |
+| Reader `read_owned_vectored` | `(Buffers: IoBufSequenceMut, SocketReceiveFlags, C) → (OperationResult<SocketReceiveResult>, Buffers)` | One owned scatter receive. The owner and its ranges are returned unchanged. |
 | Writer `write_with_flags` / `write_vectored_with_flags` | `(borrowed bytes/vectors, [destination], SocketSendFlags, C) → usize` | One borrowed transfer; `dont_route` requests local routing. Packets accept an optional destination. |
 | Writer `write_owned` | `(B: IoBuf, [destination], C) → BufferResult<B>` | One owned transfer returning the owner on every result. |
 | Writer `write_owned_vectored` | `(Buffers: IoBufSequence, [destination], SocketSendFlags, C) → (OperationResult<usize>, Buffers)` | One owned gather send; packets preserve one message boundary. |
@@ -221,12 +221,12 @@ Dropping an ordinary clock wait releases its registration. Reusable timer waits 
 
 | Buffer/message method | Arguments → result | Semantics |
 | --- | --- | --- |
-| `SocketRecvMessage::address` | `(&message) → Option<impl SocketAddressView>` | Borrow source metadata in its backend representation. |
+| `SocketReceiveMessage::address` | `(&message) → Option<impl SocketAddressView>` | Borrow source metadata in its backend representation. |
 | `payload` | `(&message) → &[u8]` | Exactly completed bytes, excluding metadata and unused capacity. |
 | `truncated`, `control_truncated` | `(&message) → bool` | Describe the receive independently of later payload edits. |
 | `ecn` | `(&message) → Option<Ecn>` | The datagram's ECN marking when the system supplied it. Provided as `None` for message types that cannot carry it. |
 | `into_payload` | `(message by value) → Payload: IoBuf` | Transfer ownership of exactly the visible payload range. Borrowed address views cannot survive extraction. |
-| `SocketRecvMessageMut::payload_mut` | `(&mut message) → &mut [u8]` | Exclusive parsing or decryption access. |
+| `SocketReceiveMessageMut::payload_mut` | `(&mut message) → &mut [u8]` | Exclusive parsing or decryption access. |
 | `SocketAddressView::to_socket_address` | `(&view) → SocketAddress` | Explicit portable endpoint conversion preserving IPv6 scope and flow information. |
 | `ReceiveBuffer::truncate` | `(&mut buffer, length: usize) → ()` | Narrow the initialized visible prefix without moving storage; oversized lengths panic. |
 | `ReceiveBuffer::freeze` | `(buffer by value) → Frozen: IoBuf + Clone` | End mutable access and create independently retained immutable storage. Final ownership release permits reuse. |

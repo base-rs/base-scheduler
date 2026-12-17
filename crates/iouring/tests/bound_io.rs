@@ -59,7 +59,7 @@ fn stream_reads_can_switch_between_owned_and_borrowed_storage() {
     assert_eq!(
         drive(
             &mut driver,
-            reader.read_into_with_flags(&mut peek, SocketRecvFlags { peek: true }, &never)
+            reader.read_into_with_flags(&mut peek, SocketReceiveFlags { peek: true }, &never)
         )
         .unwrap(),
         2
@@ -73,7 +73,7 @@ fn stream_reads_can_switch_between_owned_and_borrowed_storage() {
     assert_eq!(block_on(reader.read_into(&mut [], &never)).unwrap(), 0);
     let (empty, _) = block_on(reader.read_owned_vectored(
         [Vec::<u8>::new(), Vec::new()],
-        SocketRecvFlags::default(),
+        SocketReceiveFlags::default(),
         &never,
     ));
     assert_eq!(empty.unwrap().bytes, 0);
@@ -136,7 +136,7 @@ fn packet_reads_keep_peek_addresses_truncation_and_empty_datagrams() {
     let mut peek = [0; 2];
     let result = drive(
         &mut driver,
-        reader.read_into_with_flags(&mut peek, SocketRecvFlags { peek: true }, &never),
+        reader.read_into_with_flags(&mut peek, SocketReceiveFlags { peek: true }, &never),
     )
     .unwrap();
     assert_eq!(result.address, Some(peer));
@@ -149,7 +149,11 @@ fn packet_reads_keep_peek_addresses_truncation_and_empty_datagrams() {
     assert_eq!(untouched, [42; 2]);
     let (result, buffers) = drive(
         &mut driver,
-        reader.read_owned_vectored([vec![0; 1], vec![0; 1]], SocketRecvFlags::default(), &never),
+        reader.read_owned_vectored(
+            [vec![0; 1], vec![0; 1]],
+            SocketReceiveFlags::default(),
+            &never,
+        ),
     );
     let result = result.unwrap();
     assert_eq!(result.address, Some(peer));
@@ -257,7 +261,7 @@ fn abandoned_owned_socket_transfers_reserve_the_lane_until_retirement() {
         let mut reader = scheduler.socket_packet_reader(&socket).unwrap();
         let mut bytes = [0; 1];
         exercise!(
-            reader.read_owned_vectored([vec![0; 8]], SocketRecvFlags::default(), &never),
+            reader.read_owned_vectored([vec![0; 8]], SocketReceiveFlags::default(), &never),
             reader.read_into(&mut bytes, &never),
             reader.close()
         );

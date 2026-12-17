@@ -43,7 +43,7 @@ impl ReceiveBuffer for IoUringBuffer {
 unsafe impl IoBuf for IoUringBuffer {}
 unsafe impl IoBufMut for IoUringBuffer {}
 
-impl crate::io_uring_recv_message::MessageStorage for IoUringBuffer {
+impl crate::io_uring_receive_message::MessageStorage for IoUringBuffer {
     fn storage(&self) -> &[u8] {
         self.buffer.as_ref()
     }

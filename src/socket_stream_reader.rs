@@ -72,7 +72,7 @@ pub trait SocketStreamReader: Send {
     fn read_into_with_flags(
         &mut self,
         buffer: &mut [u8],
-        flags: crate::SocketRecvFlags,
+        flags: crate::SocketReceiveFlags,
         cancellation: &Cancellation,
     ) -> impl Future<Output = OperationResult<usize>> + Send {
         async move {
@@ -90,9 +90,9 @@ pub trait SocketStreamReader: Send {
     fn read_vectored_with_flags(
         &mut self,
         buffers: &mut [std::io::IoSliceMut<'_>],
-        flags: crate::SocketRecvFlags,
+        flags: crate::SocketReceiveFlags,
         cancellation: &Cancellation,
-    ) -> impl Future<Output = OperationResult<crate::SocketRecvResult>> + Send;
+    ) -> impl Future<Output = OperationResult<crate::SocketReceiveResult>> + Send;
 
     /// Perform one transfer while retaining a stable owner and return that original owner with every collected result. Backends may retain it independently until access retires after waiter abandonment.
     fn read_owned<B: crate::IoBufMut>(
@@ -110,9 +110,9 @@ pub trait SocketStreamReader: Send {
     fn read_owned_vectored<Buffers: crate::IoBufSequenceMut>(
         &mut self,
         buffers: Buffers,
-        flags: crate::SocketRecvFlags,
+        flags: crate::SocketReceiveFlags,
         cancellation: &Cancellation,
-    ) -> impl Future<Output = (OperationResult<crate::SocketRecvResult>, Buffers)> + Send;
+    ) -> impl Future<Output = (OperationResult<crate::SocketReceiveResult>, Buffers)> + Send;
 
     /// Stop input and await backend access and registration retirement. This does not close or shut down the socket. Cleanup remains available after cancellation; retry it if its future is dropped. Returned chunks remain valid. Drop the retired reader before exclusively closing its socket.
     fn close(&mut self) -> impl Future<Output = io::Result<()>> + Send;

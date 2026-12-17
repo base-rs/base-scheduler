@@ -9,13 +9,13 @@ use base_scheduler::vectors::sequence_window;
 use base_scheduler_selector::ecn;
 use std::{cell::UnsafeCell, ops::Range};
 
-type MessageResult<B> = (io::Result<SocketRecvResult>, B);
+type MessageResult<B> = (io::Result<SocketReceiveResult>, B);
 type Prepare<B> = fn(&mut B, &mut Vec<libc::iovec>) -> (*mut libc::iovec, usize);
 
 #[derive(Clone, Copy)]
 enum MessageOperation {
     Send(SocketSendFlags, Option<SocketAddress>),
-    Receive(SocketRecvFlags, crate::retained_socket::Receive),
+    Receive(SocketReceiveFlags, crate::retained_socket::Receive),
 }
 
 // The request is boxed before entry() derives any pointers. It stays at that address until the original CQE. UnsafeCell permits kernel-written metadata and inline prepared vectors to coexist with the driver's shared bookkeeping references; exclusive access resumes only after retirement.
@@ -130,7 +130,7 @@ impl<B: IoBufSequence> PendingRequest for MessageRequest<B> {
 }
 
 impl<B: IoBufSequence> MessageRequest<B> {
-    fn received(&mut self, bytes: usize) -> SocketRecvResult {
+    fn received(&mut self, bytes: usize) -> SocketReceiveResult {
         let header = self.header.get_mut();
         let address = if header.msg_namelen == 0 {
             None
@@ -151,7 +151,7 @@ impl<B: IoBufSequence> MessageRequest<B> {
         let control_truncated = header.msg_flags & libc::MSG_CTRUNC != 0;
         // A stream receive passed no control storage, so its length stays zero.
         let control = &self.control.get_mut().0[..header.msg_controllen.min(ecn::CONTROL_SPACE)];
-        SocketRecvResult {
+        SocketReceiveResult {
             bytes,
             address,
             truncated: header.msg_flags & libc::MSG_TRUNC != 0,
@@ -388,10 +388,10 @@ impl IoUringSelector {
         &self,
         socket: &impl SocketSource,
         buffers: B,
-        flags: SocketRecvFlags,
+        flags: SocketReceiveFlags,
         receive: crate::retained_socket::Receive,
         cancellation: &Cancellation,
-    ) -> (OperationResult<SocketRecvResult>, B) {
+    ) -> (OperationResult<SocketReceiveResult>, B) {
         let (window, prepare): (_, Prepare<B>) = match receive {
             crate::retained_socket::Receive::Stream => {
                 (sequence_window(&buffers), receiving_stream)

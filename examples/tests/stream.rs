@@ -43,17 +43,17 @@ impl SocketStreamReader for EmptyReader {
     async fn read_vectored_with_flags(
         &mut self,
         _: &mut [io::IoSliceMut<'_>],
-        _: SocketRecvFlags,
+        _: SocketReceiveFlags,
         _: &Cancellation,
-    ) -> OperationResult<SocketRecvResult> {
+    ) -> OperationResult<SocketReceiveResult> {
         unreachable!("This recipe only reads contiguous storage")
     }
     async fn read_owned_vectored<B: IoBufSequenceMut>(
         &mut self,
         _: B,
-        _: SocketRecvFlags,
+        _: SocketReceiveFlags,
         _: &Cancellation,
-    ) -> (OperationResult<SocketRecvResult>, B) {
+    ) -> (OperationResult<SocketReceiveResult>, B) {
         unreachable!("This recipe only reads contiguous storage")
     }
     async fn close(&mut self) -> io::Result<()> {

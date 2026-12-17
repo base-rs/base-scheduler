@@ -78,14 +78,14 @@ fn stream_flags_owned_vectors_and_default_pool_preserve_byte_order() {
         assert!(reader.read_owned(vec![0; 1], &cancelled).await.0.is_err());
         assert!(
             reader
-                .read_owned_vectored(vec![vec![0]], SocketRecvFlags::default(), &cancelled)
+                .read_owned_vectored(vec![vec![0]], SocketReceiveFlags::default(), &cancelled)
                 .await
                 .0
                 .is_err()
         );
         assert_eq!(
             reader
-                .read_owned_vectored(vec![Vec::new()], SocketRecvFlags::default(), &never)
+                .read_owned_vectored(vec![Vec::new()], SocketReceiveFlags::default(), &never)
                 .await
                 .0
                 .unwrap()
@@ -94,7 +94,7 @@ fn stream_flags_owned_vectors_and_default_pool_preserve_byte_order() {
         );
         assert_eq!(
             reader
-                .read_vectored_with_flags(&mut [], SocketRecvFlags::default(), &never)
+                .read_vectored_with_flags(&mut [], SocketReceiveFlags::default(), &never)
                 .await
                 .unwrap()
                 .bytes,
@@ -102,7 +102,7 @@ fn stream_flags_owned_vectors_and_default_pool_preserve_byte_order() {
         );
         assert!(
             reader
-                .read_vectored_with_flags(&mut [], SocketRecvFlags::default(), &cancelled)
+                .read_vectored_with_flags(&mut [], SocketReceiveFlags::default(), &cancelled)
                 .await
                 .is_err()
         );
@@ -113,7 +113,7 @@ fn stream_flags_owned_vectors_and_default_pool_preserve_byte_order() {
         let (result, parts) = reader
             .read_owned_vectored(
                 vec![vec![0; 2], vec![0; 2]],
-                SocketRecvFlags { peek: true },
+                SocketReceiveFlags { peek: true },
                 &never,
             )
             .await;
@@ -146,14 +146,14 @@ fn stream_flags_owned_vectors_and_default_pool_preserve_byte_order() {
         assert!(reader.read_vectored(&mut [], &never).await.is_err());
         assert!(
             reader
-                .read_vectored_with_flags(&mut [], SocketRecvFlags::default(), &never)
+                .read_vectored_with_flags(&mut [], SocketReceiveFlags::default(), &never)
                 .await
                 .is_err()
         );
         assert!(reader.read_owned(vec![0], &never).await.0.is_err());
         assert!(
             reader
-                .read_owned_vectored(vec![vec![0]], SocketRecvFlags::default(), &never)
+                .read_owned_vectored(vec![vec![0]], SocketReceiveFlags::default(), &never)
                 .await
                 .0
                 .is_err()
@@ -194,14 +194,14 @@ fn packet_flags_preserve_addresses_and_owned_ranges_after_close_or_cancellation(
         assert!(scheduler.socket_stream_writer(&sender).is_err());
         assert!(
             reader
-                .read_owned_vectored(vec![vec![0]], SocketRecvFlags::default(), &cancelled)
+                .read_owned_vectored(vec![vec![0]], SocketReceiveFlags::default(), &cancelled)
                 .await
                 .0
                 .is_err()
         );
         assert!(
             reader
-                .read_vectored_with_flags(&mut [], SocketRecvFlags::default(), &cancelled)
+                .read_vectored_with_flags(&mut [], SocketReceiveFlags::default(), &cancelled)
                 .await
                 .is_err()
         );
@@ -240,7 +240,7 @@ fn packet_flags_preserve_addresses_and_owned_ranges_after_close_or_cancellation(
         let (result, parts) = reader
             .read_owned_vectored(
                 vec![vec![0; 2], vec![0; 2]],
-                SocketRecvFlags { peek: true },
+                SocketReceiveFlags { peek: true },
                 &never,
             )
             .await;
@@ -277,13 +277,13 @@ fn packet_flags_preserve_addresses_and_owned_ranges_after_close_or_cancellation(
         assert!(reader.read_into(&mut bytes, &never).await.is_err());
         assert!(
             reader
-                .read_vectored_with_flags(&mut [], SocketRecvFlags::default(), &never)
+                .read_vectored_with_flags(&mut [], SocketReceiveFlags::default(), &never)
                 .await
                 .is_err()
         );
         assert!(
             reader
-                .read_owned_vectored(vec![vec![0]], SocketRecvFlags::default(), &never)
+                .read_owned_vectored(vec![vec![0]], SocketReceiveFlags::default(), &never)
                 .await
                 .0
                 .is_err()
@@ -450,7 +450,7 @@ fn stream_storage_supports_owned_peeks_cancellation_and_every_eof_form() {
         assert!(reader.read_vectored(&mut [], &cancelled).await.is_err());
         assert!(
             reader
-                .read_owned_vectored(vec![vec![0]], SocketRecvFlags::default(), &cancelled)
+                .read_owned_vectored(vec![vec![0]], SocketReceiveFlags::default(), &cancelled)
                 .await
                 .0
                 .is_err()
@@ -459,7 +459,7 @@ fn stream_storage_supports_owned_peeks_cancellation_and_every_eof_form() {
         {
             let mut reading = Box::pin(reader.read_owned_vectored(
                 vec![vec![0; 2]],
-                SocketRecvFlags::default(),
+                SocketReceiveFlags::default(),
                 &cancellation,
             ));
             assert!(poll_once(reading.as_mut()).await.is_none());
@@ -468,7 +468,7 @@ fn stream_storage_supports_owned_peeks_cancellation_and_every_eof_form() {
         }
         writer.write(b"data", &never).await.unwrap();
         let (result, parts) = reader
-            .read_owned_vectored(vec![vec![0]], SocketRecvFlags { peek: true }, &never)
+            .read_owned_vectored(vec![vec![0]], SocketReceiveFlags { peek: true }, &never)
             .await;
         assert_eq!(result.unwrap().bytes, 1);
         assert_eq!(parts, [b"d"]);
@@ -490,7 +490,7 @@ fn stream_storage_supports_owned_peeks_cancellation_and_every_eof_form() {
             .await
             .unwrap();
         let (result, parts) = reader
-            .read_owned_vectored(vec![vec![0; 1]], SocketRecvFlags::default(), &never)
+            .read_owned_vectored(vec![vec![0; 1]], SocketReceiveFlags::default(), &never)
             .await;
         assert_eq!(result.unwrap().bytes, 0);
         assert_eq!(parts, [vec![0]]);
@@ -505,7 +505,7 @@ fn stream_storage_supports_owned_peeks_cancellation_and_every_eof_form() {
         assert!(reader.read(&never).await.unwrap().is_none());
         assert_eq!(
             reader
-                .read_vectored_with_flags(&mut [], SocketRecvFlags::default(), &never)
+                .read_vectored_with_flags(&mut [], SocketReceiveFlags::default(), &never)
                 .await
                 .unwrap()
                 .bytes,
@@ -515,7 +515,7 @@ fn stream_storage_supports_owned_peeks_cancellation_and_every_eof_form() {
         assert!(reader.read_vectored(&mut [], &never).await.is_err());
         assert!(
             reader
-                .read_owned_vectored(vec![vec![0]], SocketRecvFlags::default(), &never)
+                .read_owned_vectored(vec![vec![0]], SocketReceiveFlags::default(), &never)
                 .await
                 .0
                 .is_err()
@@ -555,7 +555,7 @@ fn packet_borrowing_preserves_peek_and_cancellation_before_closed_rejection() {
         }
         writer.write(b"peek", Some(address), &never).await.unwrap();
         let (result, parts) = reader
-            .read_owned_vectored(vec![vec![0; 2]], SocketRecvFlags { peek: true }, &never)
+            .read_owned_vectored(vec![vec![0; 2]], SocketReceiveFlags { peek: true }, &never)
             .await;
         assert!(result.unwrap().truncated);
         assert_eq!(parts, [b"pe"]);
@@ -569,13 +569,13 @@ fn packet_borrowing_preserves_peek_and_cancellation_before_closed_rejection() {
         reader.close().await.unwrap();
         assert!(
             reader
-                .read_vectored_with_flags(&mut [], SocketRecvFlags::default(), &never)
+                .read_vectored_with_flags(&mut [], SocketReceiveFlags::default(), &never)
                 .await
                 .is_err()
         );
         assert!(
             reader
-                .read_owned_vectored(vec![vec![0]], SocketRecvFlags::default(), &never)
+                .read_owned_vectored(vec![vec![0]], SocketReceiveFlags::default(), &never)
                 .await
                 .0
                 .is_err()
@@ -656,7 +656,7 @@ fn abandoned_operations_reject_owned_successors_until_retirement() {
             reader
                 .read_vectored_with_flags(
                     &mut [IoSliceMut::new(&mut target)],
-                    SocketRecvFlags::default(),
+                    SocketReceiveFlags::default(),
                     &never
                 )
                 .await
@@ -670,7 +670,7 @@ fn abandoned_operations_reject_owned_successors_until_retirement() {
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::WouldBlock);
         assert_eq!(bytes.as_ptr(), pointer);
         let (result, parts) = reader
-            .read_owned_vectored(vec![bytes], SocketRecvFlags::default(), &never)
+            .read_owned_vectored(vec![bytes], SocketReceiveFlags::default(), &never)
             .await;
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::WouldBlock);
         assert_eq!(parts[0].as_ptr(), pointer);
@@ -703,7 +703,7 @@ fn abandoned_operations_reject_owned_successors_until_retirement() {
         let mut reader = scheduler.socket_packet_reader(&receiver).unwrap();
         let mut reading = Box::pin(reader.read_owned_vectored(
             vec![vec![0; 8]],
-            SocketRecvFlags::default(),
+            SocketReceiveFlags::default(),
             &never,
         ));
         assert!(poll_once(reading.as_mut()).await.is_none());
@@ -717,7 +717,7 @@ fn abandoned_operations_reject_owned_successors_until_retirement() {
             reader
                 .read_vectored_with_flags(
                     &mut [IoSliceMut::new(&mut target)],
-                    SocketRecvFlags::default(),
+                    SocketReceiveFlags::default(),
                     &never
                 )
                 .await
@@ -726,7 +726,7 @@ fn abandoned_operations_reject_owned_successors_until_retirement() {
             io::ErrorKind::WouldBlock
         );
         let (result, parts) = reader
-            .read_owned_vectored(vec![vec![0x5a; 4]], SocketRecvFlags::default(), &never)
+            .read_owned_vectored(vec![vec![0x5a; 4]], SocketReceiveFlags::default(), &never)
             .await;
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::WouldBlock);
         assert_eq!(parts, [[0x5a; 4]]);
@@ -897,7 +897,7 @@ fn stream_socket_failures_preserve_borrowed_and_owned_storage() {
             // An unconnected stream rejects the transfer without touching caller storage.
             if owned {
                 let (result, parts) = reader
-                    .read_owned_vectored(vec![vec![0x5a; 4]], SocketRecvFlags::default(), &never)
+                    .read_owned_vectored(vec![vec![0x5a; 4]], SocketReceiveFlags::default(), &never)
                     .await;
                 assert!(result.is_err());
                 assert_eq!(parts, [[0x5a; 4]]);

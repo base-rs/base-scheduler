@@ -158,7 +158,7 @@ fn invalid_vector_counts_fail_before_iterating_or_performing_native_io() {
             .recv(
                 &socket,
                 &mut buffers,
-                SocketRecvFlags::default(),
+                SocketReceiveFlags::default(),
                 Receive::Packet
             )
             .unwrap_err()
@@ -175,7 +175,7 @@ fn invalid_vector_counts_fail_before_iterating_or_performing_native_io() {
             .recv(
                 &socket,
                 &mut target,
-                SocketRecvFlags::default(),
+                SocketReceiveFlags::default(),
                 Receive::Packet
             )
             .unwrap_err()
@@ -238,7 +238,7 @@ fn prepared_messages_bypass_scratch_and_native_attempts_need_no_vector_allocatio
             vectors.recv(
                 &receiver,
                 &mut target,
-                SocketRecvFlags::default(),
+                SocketReceiveFlags::default(),
                 Receive::Packet,
             )
         })
@@ -287,7 +287,7 @@ fn zero_capacity_message_receives_use_a_real_native_vector_and_report_os_results
         vectors.recv(
             &receiver,
             &mut Vec::<Vec<u8>>::new(),
-            SocketRecvFlags::default(),
+            SocketReceiveFlags::default(),
             Receive::Packet,
         )
     })
@@ -324,7 +324,7 @@ fn missing_control_storage_reports_discarded_packet_metadata() {
         IoVectors::new().recv(
             &receiver,
             &mut [vec![0; 4]],
-            SocketRecvFlags::default(),
+            SocketReceiveFlags::default(),
             Receive::Packet,
         )
     })
@@ -347,7 +347,7 @@ fn message_receive_preserves_shutdown_errors() {
         .recv(
             &socket,
             &mut [vec![0; 1]],
-            SocketRecvFlags::default(),
+            SocketReceiveFlags::default(),
             Receive::Packet,
         )
         .unwrap_err();
@@ -368,7 +368,7 @@ fn borrowed_native_io_enforces_nonblocking_without_allocating_vectors() {
     receiver.set_nonblocking(false).unwrap();
     let mut target = [0x5a; 4];
     assert_eq!(
-        recv_poll(&receiver, &mut target, SocketRecvFlags::default())
+        recv_poll(&receiver, &mut target, SocketReceiveFlags::default())
             .unwrap_err()
             .kind(),
         io::ErrorKind::WouldBlock
@@ -378,7 +378,7 @@ fn borrowed_native_io_enforces_nonblocking_without_allocating_vectors() {
         recvmsg_poll(
             &receiver,
             &mut [IoSliceMut::new(&mut target)],
-            SocketRecvFlags::default(),
+            SocketReceiveFlags::default(),
             Receive::Packet
         )
         .unwrap_err()
@@ -392,7 +392,7 @@ fn borrowed_native_io_enforces_nonblocking_without_allocating_vectors() {
             3
         );
         let count =
-            retry(|| recv_poll(&receiver, &mut target, SocketRecvFlags { peek: true })).unwrap();
+            retry(|| recv_poll(&receiver, &mut target, SocketReceiveFlags { peek: true })).unwrap();
         assert_eq!(count, 3);
         assert_eq!(target, [b'a', b'b', b'c', 0x5a]);
         let mut first = [0; 1];
@@ -401,7 +401,7 @@ fn borrowed_native_io_enforces_nonblocking_without_allocating_vectors() {
             recvmsg_poll(
                 &receiver,
                 &mut [IoSliceMut::new(&mut first), IoSliceMut::new(&mut second)],
-                SocketRecvFlags::default(),
+                SocketReceiveFlags::default(),
                 Receive::Packet,
             )
         })
@@ -420,7 +420,7 @@ fn borrowed_native_io_enforces_nonblocking_without_allocating_vectors() {
             3
         );
         assert_eq!(
-            retry(|| recv_poll(&receiver, &mut target, SocketRecvFlags::default())).unwrap(),
+            retry(|| recv_poll(&receiver, &mut target, SocketReceiveFlags::default())).unwrap(),
             3
         );
     });
@@ -458,11 +458,11 @@ fn every_borrowed_attempt_propagates_nonblocking_setup_failure_before_io() {
                 SocketSendFlags::default(),
             )
             .unwrap_err(),
-            2 => recv_poll(&receiver, &mut target, SocketRecvFlags::default()).unwrap_err(),
+            2 => recv_poll(&receiver, &mut target, SocketReceiveFlags::default()).unwrap_err(),
             _ => recvmsg_poll(
                 &receiver,
                 &mut [IoSliceMut::new(&mut target)],
-                SocketRecvFlags::default(),
+                SocketReceiveFlags::default(),
                 Receive::Packet,
             )
             .unwrap_err(),
@@ -471,7 +471,7 @@ fn every_borrowed_attempt_propagates_nonblocking_setup_failure_before_io() {
         assert_eq!(target, [0x5a]);
     }
     assert_eq!(
-        recv_poll(&receiver, &mut target, SocketRecvFlags::default())
+        recv_poll(&receiver, &mut target, SocketReceiveFlags::default())
             .unwrap_err()
             .kind(),
         io::ErrorKind::WouldBlock
@@ -565,7 +565,7 @@ fn borrowed_message_lengths_are_validated_before_native_access() {
         recvmsg_poll(
             &socket,
             &mut [IoSliceMut::new(mapping.bytes())],
-            SocketRecvFlags::default(),
+            SocketReceiveFlags::default(),
             Receive::Packet
         )
         .unwrap_err()
@@ -612,7 +612,7 @@ fn packet_transfers_beyond_the_vector_limit_fail_rather_than_split() {
     let error = recvmsg_poll(
         &receiver,
         &mut slices,
-        SocketRecvFlags::default(),
+        SocketReceiveFlags::default(),
         Receive::Packet,
     )
     .unwrap_err();

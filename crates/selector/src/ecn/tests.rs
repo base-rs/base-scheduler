@@ -300,7 +300,7 @@ mod supported {
             crate::socket_io::recvmsg_poll(
                 &receiver,
                 &mut vectors,
-                base_scheduler::SocketRecvFlags::default(),
+                base_scheduler::SocketReceiveFlags::default(),
                 kind,
             )
         };

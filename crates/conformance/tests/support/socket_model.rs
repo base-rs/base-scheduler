@@ -40,7 +40,7 @@ impl<'a, M: SocketModel> Reader<'a, M> {
         &mut self,
         buffers: &mut [IoSliceMut<'_>],
         cancellation: &Cancellation,
-    ) -> OperationResult<SocketRecvResult> {
+    ) -> OperationResult<SocketReceiveResult> {
         let mut storage = vec![0; buffers.iter().map(|buffer| buffer.len()).sum()];
         let result = self
             .scheduler
@@ -51,7 +51,7 @@ impl<'a, M: SocketModel> Reader<'a, M> {
             buffer.copy_from_slice(&storage[offset..end]);
             offset = end;
         }
-        result.map(|bytes| SocketRecvResult {
+        result.map(|bytes| SocketReceiveResult {
             bytes,
             address: None,
             truncated: false,
@@ -63,7 +63,7 @@ impl<'a, M: SocketModel> Reader<'a, M> {
         &mut self,
         mut buffers: B,
         cancellation: &Cancellation,
-    ) -> (OperationResult<SocketRecvResult>, B) {
+    ) -> (OperationResult<SocketReceiveResult>, B) {
         let mut storage = Vec::new();
         for index in 0..buffers.buffer_count() {
             storage.extend_from_slice(buffers.buffer(index));
@@ -79,7 +79,7 @@ impl<'a, M: SocketModel> Reader<'a, M> {
             offset = end;
         }
         (
-            result.map(|bytes| SocketRecvResult {
+            result.map(|bytes| SocketReceiveResult {
                 bytes,
                 address: None,
                 truncated: false,
@@ -150,17 +150,17 @@ impl<M: SocketModel> SocketStreamReader for Reader<'_, M> {
     async fn read_vectored_with_flags(
         &mut self,
         buffers: &mut [IoSliceMut<'_>],
-        _: SocketRecvFlags,
+        _: SocketReceiveFlags,
         cancellation: &Cancellation,
-    ) -> OperationResult<SocketRecvResult> {
+    ) -> OperationResult<SocketReceiveResult> {
         self.vectors(buffers, cancellation).await
     }
     async fn read_owned_vectored<B: IoBufSequenceMut>(
         &mut self,
         buffers: B,
-        _: SocketRecvFlags,
+        _: SocketReceiveFlags,
         cancellation: &Cancellation,
-    ) -> (OperationResult<SocketRecvResult>, B) {
+    ) -> (OperationResult<SocketReceiveResult>, B) {
         self.owned(buffers, cancellation).await
     }
     async fn close(&mut self) -> io::Result<()> {
@@ -217,7 +217,7 @@ impl<M: SocketModel, B: IoBuf> SocketStreamWriter for Writer<'_, M, B> {
     }
 }
 impl<M: SocketModel> SocketPacketReader for Reader<'_, M> {
-    type Message = OwnedSocketRecvMessage<BufferLease>;
+    type Message = OwnedSocketReceiveMessage<BufferLease>;
     async fn read(&mut self, _: &Cancellation) -> OperationResult<Option<Self::Message>> {
         Err(io::Error::from(io::ErrorKind::Unsupported).into())
     }
@@ -225,10 +225,10 @@ impl<M: SocketModel> SocketPacketReader for Reader<'_, M> {
         &mut self,
         buffer: &mut [u8],
         cancellation: &Cancellation,
-    ) -> OperationResult<SocketRecvResult> {
+    ) -> OperationResult<SocketReceiveResult> {
         self.scheduler
             .recv(&self.socket, buffer, cancellation)
-            .map(|bytes| SocketRecvResult {
+            .map(|bytes| SocketReceiveResult {
                 bytes,
                 address: None,
                 truncated: false,
@@ -240,23 +240,23 @@ impl<M: SocketModel> SocketPacketReader for Reader<'_, M> {
         &mut self,
         buffers: &mut [IoSliceMut<'_>],
         cancellation: &Cancellation,
-    ) -> OperationResult<SocketRecvResult> {
+    ) -> OperationResult<SocketReceiveResult> {
         self.vectors(buffers, cancellation).await
     }
     async fn read_vectored_with_flags(
         &mut self,
         buffers: &mut [IoSliceMut<'_>],
-        _: SocketRecvFlags,
+        _: SocketReceiveFlags,
         cancellation: &Cancellation,
-    ) -> OperationResult<SocketRecvResult> {
+    ) -> OperationResult<SocketReceiveResult> {
         self.vectors(buffers, cancellation).await
     }
     async fn read_owned_vectored<B: IoBufSequenceMut>(
         &mut self,
         buffers: B,
-        _: SocketRecvFlags,
+        _: SocketReceiveFlags,
         cancellation: &Cancellation,
-    ) -> (OperationResult<SocketRecvResult>, B) {
+    ) -> (OperationResult<SocketReceiveResult>, B) {
         self.owned(buffers, cancellation).await
     }
     async fn close(&mut self) -> io::Result<()> {
@@ -357,7 +357,7 @@ macro_rules! socket_factories {
                 &'a self,
                 socket: &Self::Socket,
             ) -> std::io::Result<
-                impl SocketPacketReader<Message: SocketRecvMessageMut<Payload = BufferLease>>
+                impl SocketPacketReader<Message: SocketReceiveMessageMut<Payload = BufferLease>>
                 + 'a
                 + use<'a>,
             > {
@@ -368,7 +368,7 @@ macro_rules! socket_factories {
                 socket: &Self::Socket,
                 _: Self::Pool,
             ) -> std::io::Result<
-                impl SocketPacketReader<Message: SocketRecvMessageMut<Payload = BufferLease>>
+                impl SocketPacketReader<Message: SocketReceiveMessageMut<Payload = BufferLease>>
                 + 'a
                 + use<'a>,
             > {

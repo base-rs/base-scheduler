@@ -7,9 +7,9 @@ use base_scheduler::*;
 
 #[cfg(target_os = "linux")]
 pub trait Receiver: Send {
-    type Message: SocketRecvMessage;
+    type Message: SocketReceiveMessage;
     #[cfg(target_os = "linux")]
-    fn recv(
+    fn receive(
         &mut self,
         cancellation: &Cancellation,
     ) -> impl std::future::Future<Output = OperationResult<Option<Self::Message>>> + Send;
@@ -98,13 +98,13 @@ mod iouring {
 
     impl Receiver for RingReceiver {
         type Message =
-            base_scheduler_iouring::IoUringRecvMessage<base_scheduler_iouring::RecvMsgBuffer>;
+            base_scheduler_iouring::IoUringReceiveMessage<base_scheduler_iouring::RecvMsgBuffer>;
 
-        async fn recv(
+        async fn receive(
             &mut self,
             cancellation: &Cancellation,
         ) -> OperationResult<Option<Self::Message>> {
-            self.0.recv(cancellation).await
+            self.0.receive(cancellation).await
         }
 
         async fn close(&mut self) -> std::io::Result<()> {
@@ -129,7 +129,7 @@ mod iouring {
                         buffers: buffers.try_into().unwrap(),
                         buffer_size: size,
                     },
-                    SocketRecvFlags::default(),
+                    SocketReceiveFlags::default(),
                     cancellation,
                 )
                 .await

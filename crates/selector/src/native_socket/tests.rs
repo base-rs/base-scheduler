@@ -46,7 +46,7 @@ fn direct_nonblocking_calls_support_scalar_and_vectored_datagrams() {
             let mut target = [0; 3];
             assert_eq!(
                 receiver
-                    .try_recv(&mut target, SocketRecvFlags::default())
+                    .try_recv(&mut target, SocketReceiveFlags::default())
                     .unwrap_err()
                     .kind(),
                 io::ErrorKind::WouldBlock
@@ -58,7 +58,7 @@ fn direct_nonblocking_calls_support_scalar_and_vectored_datagrams() {
             assert_eq!(
                 receiver
                     .io(Interest::Readable, |_| receiver
-                        .try_recv(&mut target, SocketRecvFlags::default()))
+                        .try_recv(&mut target, SocketReceiveFlags::default()))
                     .await
                     .unwrap(),
                 3
@@ -78,7 +78,7 @@ fn direct_nonblocking_calls_support_scalar_and_vectored_datagrams() {
                 .io(Interest::Readable, |_| {
                     receiver.try_recvmsg(
                         &mut [io::IoSliceMut::new(&mut target)],
-                        SocketRecvFlags::default(),
+                        SocketReceiveFlags::default(),
                     )
                 })
                 .await
@@ -225,7 +225,7 @@ fn unrelated_polls_do_not_retry_a_blocked_socket_operation() {
             crate::socket_io::recv_poll(
                 socket,
                 &mut buffer,
-                base_scheduler::SocketRecvFlags::default(),
+                base_scheduler::SocketReceiveFlags::default(),
             )
         }));
         for _ in 0..5 {

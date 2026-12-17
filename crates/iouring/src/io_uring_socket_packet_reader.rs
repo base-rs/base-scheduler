@@ -5,8 +5,8 @@ use crate::Interest;
 use crate::{IoUringBufferPool, IoUringSelector, MonitorStorage};
 use base_scheduler::{
     BufferPool, BufferPoolOptions, BufferPooling, Cancellation, OperationResult,
-    OwnedSocketRecvMessage, ReceiveBuffer, SocketPacketReader, SocketRecvFlags, SocketRecvResult,
-    SocketType,
+    OwnedSocketReceiveMessage, ReceiveBuffer, SocketPacketReader, SocketReceiveFlags,
+    SocketReceiveResult, SocketType,
 };
 use base_scheduler_selector::NativeSocket;
 use std::{
@@ -53,7 +53,7 @@ impl<'a> IoUringSocketPacketReader<'a> {
 }
 
 impl SocketPacketReader for IoUringSocketPacketReader<'_> {
-    type Message = crate::IoUringRecvMessage;
+    type Message = crate::IoUringReceiveMessage;
 
     async fn read(
         &mut self,
@@ -78,7 +78,7 @@ impl SocketPacketReader for IoUringSocketPacketReader<'_> {
                 let mut receive = pin!(self.scheduler.socket_monitor_recvmsg_poll(
                     &mut self.monitor,
                     &mut vectors,
-                    SocketRecvFlags::default(),
+                    SocketReceiveFlags::default(),
                     crate::retained_socket::Receive::Packet,
                     cancellation,
                 ));
@@ -88,8 +88,8 @@ impl SocketPacketReader for IoUringSocketPacketReader<'_> {
                 Poll::Ready(result) => {
                     return result.map(|result| {
                         buffer.truncate(result.bytes);
-                        Some(crate::IoUringRecvMessage::portable(
-                            OwnedSocketRecvMessage::new(result, buffer),
+                        Some(crate::IoUringReceiveMessage::portable(
+                            OwnedSocketReceiveMessage::new(result, buffer),
                         ))
                     });
                 }
@@ -106,7 +106,7 @@ impl SocketPacketReader for IoUringSocketPacketReader<'_> {
         &mut self,
         buffer: &mut [u8],
         cancellation: &Cancellation,
-    ) -> OperationResult<SocketRecvResult> {
+    ) -> OperationResult<SocketReceiveResult> {
         self.read_vectored(&mut [IoSliceMut::new(buffer)], cancellation)
             .await
     }
@@ -115,7 +115,7 @@ impl SocketPacketReader for IoUringSocketPacketReader<'_> {
         &mut self,
         buffers: &mut [IoSliceMut<'_>],
         cancellation: &Cancellation,
-    ) -> OperationResult<SocketRecvResult> {
+    ) -> OperationResult<SocketReceiveResult> {
         cancellation.check()?;
         if self.closing {
             return Err(io::Error::from(io::ErrorKind::BrokenPipe).into());
@@ -125,7 +125,7 @@ impl SocketPacketReader for IoUringSocketPacketReader<'_> {
             .socket_monitor_recvmsg_poll(
                 &mut self.monitor,
                 buffers,
-                SocketRecvFlags::default(),
+                SocketReceiveFlags::default(),
                 crate::retained_socket::Receive::Packet,
                 cancellation,
             )
@@ -135,9 +135,9 @@ impl SocketPacketReader for IoUringSocketPacketReader<'_> {
     async fn read_vectored_with_flags(
         &mut self,
         buffers: &mut [IoSliceMut<'_>],
-        flags: SocketRecvFlags,
+        flags: SocketReceiveFlags,
         cancellation: &Cancellation,
-    ) -> OperationResult<base_scheduler::SocketRecvResult> {
+    ) -> OperationResult<base_scheduler::SocketReceiveResult> {
         cancellation.check()?;
         if self.closing {
             return Err(io::Error::from(io::ErrorKind::BrokenPipe).into());
@@ -156,9 +156,12 @@ impl SocketPacketReader for IoUringSocketPacketReader<'_> {
     async fn read_owned_vectored<Buffers: base_scheduler::IoBufSequenceMut>(
         &mut self,
         buffers: Buffers,
-        flags: SocketRecvFlags,
+        flags: SocketReceiveFlags,
         cancellation: &Cancellation,
-    ) -> (OperationResult<base_scheduler::SocketRecvResult>, Buffers) {
+    ) -> (
+        OperationResult<base_scheduler::SocketReceiveResult>,
+        Buffers,
+    ) {
         if self.closing {
             return (
                 Err(io::Error::from(io::ErrorKind::BrokenPipe).into()),

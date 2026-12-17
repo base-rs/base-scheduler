@@ -12,7 +12,7 @@ use std::io;
 ///
 /// ```
 /// use base_scheduler::{BufferPoolOptions, BufferPooling, Cancellation, IoBuf,
-///     OperationResult, ReceiveBuffer, SocketPacketReading, SocketPacketReader, SocketRecvMessage};
+///     OperationResult, ReceiveBuffer, SocketPacketReading, SocketPacketReader, SocketReceiveMessage};
 ///
 /// async fn receive<S: SocketPacketReading>(scheduler: &S, socket: &S::Socket,
 ///     cancellation: &Cancellation) -> OperationResult<()>

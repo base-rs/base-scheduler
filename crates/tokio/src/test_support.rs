@@ -2,7 +2,7 @@
 // Copyright, 2026, by Samuel Williams.
 
 use crate::{TokioScheduler, TokioSocket};
-use base_scheduler::{BufferResult, Cancellation, IoBufMut, OperationResult, SocketRecvFlags};
+use base_scheduler::{BufferResult, Cancellation, IoBufMut, OperationResult, SocketReceiveFlags};
 use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     sync::mpsc,
@@ -113,7 +113,7 @@ impl TokioScheduler {
         &self,
         socket: &TokioSocket,
         buffer: &mut [u8],
-        flags: SocketRecvFlags,
+        flags: SocketReceiveFlags,
         cancellation: &Cancellation,
     ) -> OperationResult<usize> {
         self.socket_recv_poll_with(socket, buffer, flags, cancellation, false)
@@ -125,7 +125,7 @@ impl TokioScheduler {
         &self,
         socket: &TokioSocket,
         buffer: &mut [u8],
-        flags: SocketRecvFlags,
+        flags: SocketReceiveFlags,
         cancellation: &Cancellation,
         drain_short: bool,
     ) -> OperationResult<usize> {

@@ -78,7 +78,7 @@ where
                 scheduler,
                 receiver,
                 &mut incoming,
-                SocketRecvFlags::default(),
+                SocketReceiveFlags::default(),
                 &never,
             )
             .await
@@ -347,7 +347,7 @@ async fn receive<S: SocketTestScheduler>(scheduler: &S, socket: &S::Socket, expe
             scheduler,
             socket,
             &mut buffer[..capacity],
-            SocketRecvFlags::default(),
+            SocketReceiveFlags::default(),
             &Cancellation::never(),
         )
         .await
@@ -469,8 +469,8 @@ where
         .await
         .unwrap();
     check(count, &storage, true);
-    let peek = SocketRecvFlags { peek: true };
-    for flags in [peek, SocketRecvFlags::default()] {
+    let peek = SocketReceiveFlags { peek: true };
+    for flags in [peek, SocketReceiveFlags::default()] {
         let mut storage = ranges();
         let result = reader
             .read_vectored_with_flags(&mut slices(&mut storage), flags, &never)
@@ -478,7 +478,7 @@ where
             .unwrap();
         check(result.bytes, &storage, !flags.peek);
     }
-    for flags in [peek, SocketRecvFlags::default()] {
+    for flags in [peek, SocketReceiveFlags::default()] {
         let (result, storage) = reader.read_owned_vectored(ranges(), flags, &never).await;
         check(result.unwrap().bytes, &storage, !flags.peek);
         let (result, storage) = reader

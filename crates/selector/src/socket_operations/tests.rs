@@ -371,7 +371,7 @@ fn prepared_message_io_reuses_vectors_and_payload_without_fresh_allocations() {
             let received = wait(scheduler.socket_recvmsg(
                 &server,
                 buffers.take().unwrap(),
-                SocketRecvFlags::default(),
+                SocketReceiveFlags::default(),
                 &token,
             ));
             assert_eq!(received.0.unwrap().bytes, 8);
@@ -421,7 +421,7 @@ fn borrowed_operations_reject_closed_schedulers_and_preserve_storage_on_errors()
     let mut pending = Box::pin(scheduler.socket_recv_poll(
         &socket,
         &mut target,
-        SocketRecvFlags::default(),
+        SocketReceiveFlags::default(),
         &never,
     ));
     assert!(block_on(poll_once(&mut pending)).is_none());
@@ -434,7 +434,7 @@ fn borrowed_operations_reject_closed_schedulers_and_preserve_storage_on_errors()
         block_on(scheduler.socket_recv_poll(
             &socket,
             &mut target,
-            SocketRecvFlags::default(),
+            SocketReceiveFlags::default(),
             &never
         ))
         .unwrap_err()
@@ -445,7 +445,7 @@ fn borrowed_operations_reject_closed_schedulers_and_preserve_storage_on_errors()
         block_on(scheduler.socket_recvmsg_poll(
             &socket,
             &mut [IoSliceMut::new(&mut target)],
-            SocketRecvFlags::default(),
+            SocketReceiveFlags::default(),
             &never
         ))
         .unwrap_err()

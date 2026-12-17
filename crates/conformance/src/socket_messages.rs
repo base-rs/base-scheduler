@@ -113,7 +113,7 @@ pub async fn pre_cancelled<S: SocketTestScheduler>(
         scheduler,
         receiver,
         buffers,
-        SocketRecvFlags::default(),
+        SocketReceiveFlags::default(),
         &token,
     )
     .await;
@@ -124,7 +124,7 @@ pub async fn pre_cancelled<S: SocketTestScheduler>(
         scheduler,
         receiver,
         [vec![0; 1]],
-        SocketRecvFlags::default(),
+        SocketReceiveFlags::default(),
         &never,
     )
     .await;
@@ -180,7 +180,7 @@ pub async fn transfer<S: SocketTestScheduler>(
         scheduler,
         receiver,
         [vec![0; 8]],
-        SocketRecvFlags::default(),
+        SocketReceiveFlags::default(),
         &never,
     ));
     let mut received = 0;
@@ -189,7 +189,7 @@ pub async fn transfer<S: SocketTestScheduler>(
             scheduler,
             receiver,
             buffers,
-            SocketRecvFlags::default(),
+            SocketReceiveFlags::default(),
             &never,
         )
         .await;
@@ -212,7 +212,7 @@ pub async fn transfer<S: SocketTestScheduler>(
             scheduler,
             receiver,
             [vec![0; 2 - tail.len()]],
-            SocketRecvFlags::default(),
+            SocketReceiveFlags::default(),
             &never,
         )
         .await;
@@ -263,7 +263,7 @@ pub async fn datagram_truncation<S: SocketTestScheduler + SocketLocalAddress>(
         scheduler,
         receiver,
         [vec![0; 2], vec![0; 2]],
-        SocketRecvFlags { peek: true },
+        SocketReceiveFlags { peek: true },
         &never,
     )
     .await;
@@ -276,7 +276,7 @@ pub async fn datagram_truncation<S: SocketTestScheduler + SocketLocalAddress>(
         scheduler,
         receiver,
         IoBuffersMut::new([vec![0; 1], vec![0; 2]]),
-        SocketRecvFlags::default(),
+        SocketReceiveFlags::default(),
         &never,
     )
     .await;
@@ -302,7 +302,7 @@ pub async fn datagram_truncation<S: SocketTestScheduler + SocketLocalAddress>(
         scheduler,
         receiver,
         [vec![0; 16]],
-        SocketRecvFlags::default(),
+        SocketReceiveFlags::default(),
         &never,
     )
     .await;
@@ -341,7 +341,7 @@ pub async fn datagram_boundaries<S: SocketTestScheduler + SocketLocalAddress>(
             scheduler,
             receiver,
             vec![vec![0; 8]],
-            SocketRecvFlags::default(),
+            SocketReceiveFlags::default(),
             &never,
         )
         .await;
@@ -361,7 +361,7 @@ pub async fn pending_cancellation<S: SocketTestScheduler>(scheduler: &S, receive
         scheduler,
         receiver,
         [vec![0x5a; 4]],
-        SocketRecvFlags::default(),
+        SocketReceiveFlags::default(),
         &token
     ));
     assert!(poll_once(&mut reading).await.is_none());
