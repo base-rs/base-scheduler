@@ -209,8 +209,6 @@ pub use notify::Notify;
 pub use operation_error::{OperationError, OperationResult};
 pub use owned_socket_recv_message::OwnedSocketRecvMessage;
 pub use parent::Parent;
-/// The name of [`Parent`] in 0.6.2, kept as an alias until 0.7.
-pub use parent::Parent as Placement;
 #[cfg(unix)]
 pub use pipe_reader::PipeReader;
 #[cfg(unix)]

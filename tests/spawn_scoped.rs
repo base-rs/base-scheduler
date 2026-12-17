@@ -371,24 +371,6 @@ async fn supervise<'a, P: Parent<'a, Scheduler = Inline>>(parent: P, value: &'a 
     placed.await.unwrap()
 }
 
-// Supervision written against the trait's name in 0.6.2.
-async fn supervise_placed<'a, P: base_scheduler::Placement<'a, Scheduler = Inline>>(
-    placement: P,
-    value: &'a u32,
-) -> u32 {
-    supervise(placement, value).await
-}
-
-#[test]
-fn placement_is_the_former_name_of_parent() {
-    let inline = Inline::default();
-    let value = 1;
-    assert_eq!(
-        futures_lite::future::block_on(supervise_placed(&inline, &value)),
-        2
-    );
-}
-
 #[test]
 fn the_scheduler_places_work_in_place() {
     let inline = Inline::default();
