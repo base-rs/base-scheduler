@@ -4,8 +4,8 @@
 /// Limits for synchronous Tokio adapter work. Cleanup has its own worker and bounded queue.
 #[derive(Clone, Copy, Debug)]
 pub struct TokioOptions {
-    /// Maximum number of simultaneous synchronous operations. Must be nonzero.
-    pub threads: usize,
+    /// Number of blocking threads, started together on first blocking use. Must be nonzero.
+    pub blocking_thread_count: usize,
     /// Maximum admitted jobs, including queued and running work. Must be nonzero.
     pub capacity: usize,
 }
@@ -13,7 +13,7 @@ pub struct TokioOptions {
 impl Default for TokioOptions {
     fn default() -> Self {
         Self {
-            threads: 4,
+            blocking_thread_count: 4,
             capacity: 64,
         }
     }

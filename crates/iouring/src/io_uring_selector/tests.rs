@@ -184,7 +184,7 @@ fn setup_probes_and_errors_are_explicit() {
         },
         IoUringOptions {
             fallback: base_scheduler_selector::SelectorOptions {
-                threads: 0,
+                blocking_thread_count: 0,
                 capacity: 1,
             },
             ..Default::default()

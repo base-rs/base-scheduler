@@ -11,7 +11,7 @@ use std::{
 const TIMEOUT: Duration = Duration::from_secs(10);
 fn scheduler(capacity: usize) -> TokioScheduler {
     crate::test_support::with_options(crate::TokioOptions {
-        threads: 1,
+        blocking_thread_count: 1,
         capacity,
     })
     .unwrap()
@@ -420,7 +420,7 @@ fn native_cleanup_failure_is_reported_by_each_cleanup_operation() {
             SocketDomain::Ipv4,
         ));
         scheduler.cleanup = crate::blocking_pool::BlockingPool::new(crate::TokioOptions {
-            threads: 1,
+            blocking_thread_count: 1,
             capacity: 1,
         });
         scheduler.cleanup.fail_start_at = Some(0);

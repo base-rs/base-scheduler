@@ -4,15 +4,15 @@
 /// Limits for synchronous work. Cleanup uses a separate worker with the same admission capacity.
 #[derive(Clone, Copy, Debug)]
 pub struct SelectorOptions {
-    /// Maximum simultaneous synchronous operations. Must be nonzero.
-    pub threads: usize,
+    /// Number of blocking threads, started together on first blocking use. Must be nonzero.
+    pub blocking_thread_count: usize,
     /// Maximum admitted blocking jobs, including queued and running work. Must be nonzero.
     pub capacity: usize,
 }
 impl Default for SelectorOptions {
     fn default() -> Self {
         Self {
-            threads: 4,
+            blocking_thread_count: 4,
             capacity: 64,
         }
     }

@@ -9,7 +9,7 @@ use std::{sync::Arc, task::Poll};
 fn scheduler(capacity: usize) -> NativeScheduler {
     NativeScheduler::with_options(NativeOptions {
         workers: 1,
-        threads: 1,
+        blocking_thread_count: 1,
         capacity,
         ..Default::default()
     })
@@ -54,7 +54,7 @@ fn default_scheduler_and_borrowed_non_send_root_future_work() {
 fn zero_executor_workers_and_timer_slots_are_rejected() {
     for options in [
         NativeOptions {
-            threads: 0,
+            blocking_thread_count: 0,
             ..Default::default()
         },
         NativeOptions {

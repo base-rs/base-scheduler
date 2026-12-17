@@ -52,7 +52,7 @@ use base_scheduler_native::{NativeExecutorOptions, NativeScheduler};
 use base_scheduler_selector::{ReadinessSelector, SelectorOptions};
 
 let selector = ReadinessSelector::with_options(SelectorOptions {
-    threads: 2,
+    blocking_thread_count: 2,
     capacity: 128,
 })?;
 let scheduler = NativeScheduler::with_selector(selector, NativeExecutorOptions {

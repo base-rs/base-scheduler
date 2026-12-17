@@ -6,8 +6,8 @@
 pub struct NativeOptions {
     /// Number of work-stealing task workers. Must be nonzero.
     pub workers: usize,
-    /// Maximum simultaneous synchronous operations. Must be nonzero.
-    pub threads: usize,
+    /// Number of blocking threads, started together on first blocking use. Must be nonzero.
+    pub blocking_thread_count: usize,
     /// Maximum admitted blocking jobs, including queued and running work. Must be nonzero.
     pub capacity: usize,
     /// Reserve at least this many simultaneous timer registrations per worker. Must be nonzero. A full owning queue returns `WouldBlock`; spare capacity on other workers is not borrowed.
@@ -19,7 +19,7 @@ impl Default for NativeOptions {
     fn default() -> Self {
         Self {
             workers: std::thread::available_parallelism().map_or(1, usize::from),
-            threads: 4,
+            blocking_thread_count: 4,
             capacity: 64,
             timer_capacity: 1024,
             stall_rescue: true,

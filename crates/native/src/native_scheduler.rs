@@ -25,7 +25,7 @@ impl NativeScheduler {
     pub fn with_options(options: NativeOptions) -> io::Result<Self> {
         let (selector, drivers) = ReadinessSelector::with_workers(
             SelectorOptions {
-                threads: options.threads,
+                blocking_thread_count: options.blocking_thread_count,
                 capacity: options.capacity,
             },
             options.workers,

@@ -63,7 +63,7 @@ pub(crate) fn scheduler() -> crate::NativeScheduler {
 pub(crate) fn scheduler_with_rescue(stall_rescue: bool) -> crate::NativeScheduler {
     crate::NativeScheduler::with_options(crate::NativeOptions {
         workers: 1,
-        threads: 1,
+        blocking_thread_count: 1,
         capacity: 4,
         stall_rescue,
         ..Default::default()

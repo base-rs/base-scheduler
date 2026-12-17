@@ -99,7 +99,7 @@ impl BlockingPool {
     ) -> Result<(), BlockingError> {
         self.started
             .get_or_init(|| {
-                for identifier in 0..self.options.threads {
+                for identifier in 0..self.options.blocking_thread_count {
                     if let Err(error) = spawn(Arc::clone(&self.shared), identifier) {
                         // A partial startup must release any threads already waiting for work.
                         self.close();

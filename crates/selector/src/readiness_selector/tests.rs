@@ -14,7 +14,7 @@ use std::time::Duration;
 const TIMEOUT: Duration = Duration::from_secs(10);
 fn scheduler(capacity: usize) -> ReadinessSelector {
     ReadinessSelector::with_options(SelectorOptions {
-        threads: 1,
+        blocking_thread_count: 1,
         capacity,
     })
     .unwrap()
@@ -24,11 +24,11 @@ fn scheduler(capacity: usize) -> ReadinessSelector {
 fn invalid_options_and_closed_services_return_errors_and_buffers() {
     for options in [
         SelectorOptions {
-            threads: 0,
+            blocking_thread_count: 0,
             capacity: 1,
         },
         SelectorOptions {
-            threads: 1,
+            blocking_thread_count: 1,
             capacity: 0,
         },
     ] {

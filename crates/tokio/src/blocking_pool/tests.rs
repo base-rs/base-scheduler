@@ -33,7 +33,7 @@ fn prepared_work_allocates_only_jobs_and_completion_channels() {
     }
 
     let scheduler = crate::test_support::with_options(TokioOptions {
-        threads: 1,
+        blocking_thread_count: 1,
         capacity: 1,
     })
     .unwrap();
@@ -108,7 +108,7 @@ fn capacity_wait_rechecks_available_or_closed_state_before_sleeping() {
     use std::task::{Context, Waker};
 
     let pool = BlockingPool::new(TokioOptions {
-        threads: 1,
+        blocking_thread_count: 1,
         capacity: 1,
     });
     for closed in [false, true] {
@@ -132,7 +132,7 @@ fn immediate_admission_and_empty_drain_need_no_listeners_or_allocations() {
     use std::task::{Context, Waker};
 
     let pool = BlockingPool::new(TokioOptions {
-        threads: 1,
+        blocking_thread_count: 1,
         capacity: 1,
     });
     // Initialize worker synchronization and queue storage before measuring reuse.
@@ -180,7 +180,7 @@ fn pending_capacity_and_drain_waits_do_not_allocate_and_unregister_on_drop() {
     use std::task::{Context, Waker};
 
     let pool = BlockingPool::new(TokioOptions {
-        threads: 1,
+        blocking_thread_count: 1,
         capacity: 1,
     });
     let (release, released) = mpsc::channel();
@@ -220,7 +220,7 @@ fn pending_capacity_and_drain_waits_do_not_allocate_and_unregister_on_drop() {
 #[test]
 fn submitted_jobs_survive_abandonment_and_shutdown_with_bounded_admission() {
     let pool = BlockingPool::new(TokioOptions {
-        threads: 1,
+        blocking_thread_count: 1,
         capacity: 2,
     });
     let (started, start) = mpsc::channel();
@@ -257,7 +257,7 @@ fn submitted_jobs_survive_abandonment_and_shutdown_with_bounded_admission() {
 #[test]
 fn draining_waits_for_running_work_and_releases_capacity() {
     let pool = BlockingPool::new(TokioOptions {
-        threads: 1,
+        blocking_thread_count: 1,
         capacity: 1,
     });
     let (started, start) = mpsc::channel();
@@ -294,7 +294,7 @@ impl Drop for DropGate {
 fn skipped_jobs_release_captures_before_reporting_completion() {
     for shutdown in [false, true] {
         let pool = BlockingPool::new(TokioOptions {
-            threads: 1,
+            blocking_thread_count: 1,
             capacity: 2,
         });
         let (release_worker, worker_released) = mpsc::channel();
@@ -339,7 +339,7 @@ fn skipped_jobs_release_captures_before_reporting_completion() {
 #[test]
 fn admission_reports_worker_startup_failure() {
     let mut pool = BlockingPool::new(TokioOptions {
-        threads: 2,
+        blocking_thread_count: 2,
         capacity: 2,
     });
     pool.fail_start_at = Some(1);
@@ -355,7 +355,7 @@ fn admission_reports_worker_startup_failure() {
 #[test]
 fn partial_startup_failure_closes_admission_and_releases_started_workers() {
     let pool = BlockingPool::new(TokioOptions {
-        threads: 2,
+        blocking_thread_count: 2,
         capacity: 2,
     });
     let (exited, exit) = mpsc::channel();
@@ -387,7 +387,7 @@ fn partial_startup_failure_closes_admission_and_releases_started_workers() {
 #[test]
 fn shutdown_during_startup_cannot_admit_work() {
     let pool = BlockingPool::new(TokioOptions {
-        threads: 1,
+        blocking_thread_count: 1,
         capacity: 1,
     });
     pool.start_with(|shared, _| {
@@ -412,7 +412,7 @@ fn dropping_a_queued_handle_on_another_thread_skips_execution_and_preserves_the_
     use std::sync::atomic::{AtomicBool, Ordering};
 
     let pool = BlockingPool::new(TokioOptions {
-        threads: 1,
+        blocking_thread_count: 1,
         capacity: 2,
     });
     let (started, start) = mpsc::channel();
@@ -467,7 +467,7 @@ impl Drop for Destructor {
 #[test]
 fn abandoned_result_panics_release_capacity_and_preserve_the_worker() {
     let pool = BlockingPool::new(TokioOptions {
-        threads: 1,
+        blocking_thread_count: 1,
         capacity: 1,
     });
     let (release, released) = mpsc::channel();
@@ -499,7 +499,7 @@ fn abandoned_result_panics_release_capacity_and_preserve_the_worker() {
 #[test]
 fn shutdown_catches_capture_destructor_panics_and_cancels_other_queued_jobs() {
     let pool = BlockingPool::new(TokioOptions {
-        threads: 1,
+        blocking_thread_count: 1,
         capacity: 3,
     });
     let (release, released) = mpsc::channel();
@@ -537,7 +537,7 @@ fn shutdown_catches_capture_destructor_panics_and_cancels_other_queued_jobs() {
 #[test]
 fn concurrent_first_admissions_share_one_startup() {
     let pool = BlockingPool::new(TokioOptions {
-        threads: 2,
+        blocking_thread_count: 2,
         capacity: 2,
     });
     thread::scope(|scope| {
@@ -556,7 +556,7 @@ fn concurrent_first_admissions_share_one_startup() {
 #[test]
 fn io_cancellation_returns_owned_input_and_worker_panics_resume_in_the_waiter() {
     let pool = BlockingPool::new(TokioOptions {
-        threads: 1,
+        blocking_thread_count: 1,
         capacity: 2,
     });
     let (started, start) = mpsc::channel();
@@ -599,7 +599,7 @@ fn io_cancellation_returns_owned_input_and_worker_panics_resume_in_the_waiter() 
 #[test]
 fn shutdown_drain_waits_until_discarded_capture_destructors_finish() {
     let pool = BlockingPool::new(TokioOptions {
-        threads: 1,
+        blocking_thread_count: 1,
         capacity: 2,
     });
     let (started, start) = mpsc::channel();
@@ -656,7 +656,7 @@ fn panicking_unobserved_payloads_preserve_native_capacity_and_shutdown() {
     crate::test_support::run(|| {
         // A queued capture is destroyed synchronously during admission close.
         let pool = BlockingPool::new(TokioOptions {
-            threads: 1,
+            blocking_thread_count: 1,
             capacity: 2,
         });
         let (started, start) = mpsc::channel();
@@ -681,7 +681,7 @@ fn panicking_unobserved_payloads_preserve_native_capacity_and_shutdown() {
         // Both an abandoned result and an abandoned execution panic can create a second panic payload when destroyed on the worker.
         for panics in [false, true] {
             let pool = BlockingPool::new(TokioOptions {
-                threads: 1,
+                blocking_thread_count: 1,
                 capacity: 1,
             });
             let (started, start) = mpsc::channel();
@@ -716,7 +716,7 @@ fn panicking_unobserved_payloads_preserve_native_capacity_and_shutdown() {
 fn submitted_io_retains_its_buffer_and_capacity_after_unpolled_completion_drop() {
     block_on(async {
         let pool = BlockingPool::new(TokioOptions {
-            threads: 1,
+            blocking_thread_count: 1,
             capacity: 1,
         });
         let buffers = base_scheduler::HeapBufferPool::new(1, 8).unwrap();
@@ -758,7 +758,7 @@ fn submitted_io_retains_its_buffer_and_capacity_after_unpolled_completion_drop()
 fn forgetting_an_accepted_completion_can_leak_storage_but_does_not_block_retirement() {
     block_on(async {
         let pool = BlockingPool::new(TokioOptions {
-            threads: 1,
+            blocking_thread_count: 1,
             capacity: 1,
         });
         let buffers = base_scheduler::HeapBufferPool::new(1, 8).unwrap();
