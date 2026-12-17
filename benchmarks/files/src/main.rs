@@ -81,7 +81,7 @@ fn execute(args: &[String]) -> serde_json::Value {
         "iouring" | "iouring-unregistered" => {
             let (selector, drivers) = base_scheduler_iouring::IoUringSelector::with_workers(
                 base_scheduler_iouring::IoUringOptions {
-                    fixed_files: if backend == "iouring-unregistered" {
+                    fixed_file_count_limit: if backend == "iouring-unregistered" {
                         0
                     } else {
                         256

@@ -565,7 +565,9 @@ impl IoUringSelector {
             notification,
             next_identifier: AtomicU64::new(0),
             buffer_groups: Arc::clone(&group.buffer_groups),
-            files: std::sync::Mutex::new(registered_file::Files::new(options.fixed_files)),
+            files: std::sync::Mutex::new(registered_file::Files::new(
+                options.fixed_file_count_limit,
+            )),
             closed: AtomicBool::new(false),
             shutdown: Arc::clone(&shutdown),
         });

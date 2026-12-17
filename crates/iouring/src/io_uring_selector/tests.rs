@@ -80,7 +80,7 @@ pub(super) fn pair(request_count_limit: usize) -> (IoUringSelector, IoUringDrive
     // Driver wake tests avoid optional persistent file registrations; their lifecycle is covered by file-resource tests.
     IoUringSelector::new(IoUringOptions {
         request_count_limit,
-        fixed_files: 0,
+        fixed_file_count_limit: 0,
         ..Default::default()
     })
     .unwrap()

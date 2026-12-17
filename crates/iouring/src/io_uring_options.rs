@@ -11,7 +11,7 @@ pub struct IoUringOptions {
     /// Maximum accepted original ring requests, including queued and in-flight requests. Synchronous socket attempts do not consume capacity. Must be nonzero.
     pub request_count_limit: usize,
     /// Maximum cached fixed-file registrations per ring. Zero disables this optional optimization; unavailable registration or exhausted capacity falls back to ordinary descriptors.
-    pub fixed_files: u32,
+    pub fixed_file_count_limit: u32,
     /// Limits for synchronous fallback operations and cleanup.
     pub fallback: SelectorOptions,
 }
@@ -20,7 +20,7 @@ impl Default for IoUringOptions {
         Self {
             entries: 256,
             request_count_limit: 256,
-            fixed_files: 256,
+            fixed_file_count_limit: 256,
             fallback: SelectorOptions::default(),
         }
     }
