@@ -27,7 +27,7 @@ pub trait Multishot: SocketOperation + BufferPooling + Sync {
     fn multishot(
         &self,
         _socket: &Self::Socket,
-        _buffers: usize,
+        _buffer_count: usize,
         _size: usize,
         _cancellation: &Cancellation,
     ) -> impl std::future::Future<Output = OperationResult<Self::Receiver>> + Send {
@@ -118,7 +118,7 @@ mod iouring {
         async fn multishot(
             &self,
             socket: &Self::Socket,
-            buffers: usize,
+            buffer_count: usize,
             size: usize,
             cancellation: &Cancellation,
         ) -> OperationResult<Self::Receiver> {
@@ -126,7 +126,7 @@ mod iouring {
                 .socket_recvmsg_multishot(
                     socket,
                     RecvMsgMultishotOptions {
-                        buffers: buffers.try_into().unwrap(),
+                        buffer_count: buffer_count.try_into().unwrap(),
                         buffer_size: size,
                     },
                     SocketReceiveFlags::default(),

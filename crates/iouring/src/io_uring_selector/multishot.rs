@@ -239,7 +239,7 @@ impl IoUringSelector {
         let stream = syscall("socket-type", || socket.get_ref().r#type())? == socket2::Type::STREAM;
         let state = Arc::new(State {
             received: Mutex::new(Received {
-                messages: VecDeque::with_capacity(options.buffers as usize),
+                messages: VecDeque::with_capacity(options.buffer_count as usize),
                 ..Default::default()
             }),
             ..Default::default()

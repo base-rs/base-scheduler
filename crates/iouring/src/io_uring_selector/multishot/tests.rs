@@ -33,13 +33,13 @@ fn driven<F: Future>(worker: &mut crate::IoUringWorker, future: F) -> F::Output 
 fn receiver(
     selector: &IoUringSelector,
     socket: &NativeSocket,
-    buffers: u16,
+    buffer_count: u16,
     buffer_size: usize,
 ) -> RecvMsgMultishot {
     block_on(selector.socket_recvmsg_multishot(
         socket,
         RecvMsgMultishotOptions {
-            buffers,
+            buffer_count,
             buffer_size,
         },
         SocketReceiveFlags::default(),
@@ -237,7 +237,7 @@ fn construction_is_lazy_and_rejects_invalid_options_peeking_cancellation_and_clo
             .load(Ordering::Relaxed),
         0
     );
-    for (buffers, buffer_size) in [
+    for (buffer_count, buffer_size) in [
         (0, 1),
         (65535, 1),
         (1, 0),
@@ -245,7 +245,7 @@ fn construction_is_lazy_and_rejects_invalid_options_peeking_cancellation_and_clo
         (1, i32::MAX as usize),
     ] {
         assert!(
-            matches!(block_on(selector.socket_recvmsg_multishot(&socket, RecvMsgMultishotOptions { buffers, buffer_size }, SocketReceiveFlags::default(), &never)), Err(OperationError::Io(error)) if error.kind() == io::ErrorKind::InvalidInput)
+            matches!(block_on(selector.socket_recvmsg_multishot(&socket, RecvMsgMultishotOptions { buffer_count, buffer_size }, SocketReceiveFlags::default(), &never)), Err(OperationError::Io(error)) if error.kind() == io::ErrorKind::InvalidInput)
         );
     }
     assert!(
@@ -679,7 +679,7 @@ fn terminal_decoding_preserves_payload_before_rearm_and_accepts_eof_without_a_bu
     let pool = Pool::new(
         controller,
         RecvMsgMultishotOptions {
-            buffers: 1,
+            buffer_count: 1,
             buffer_size: 8,
         },
         0,

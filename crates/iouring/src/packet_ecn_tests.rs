@@ -66,7 +66,7 @@ fn multishot_reports_the_marking_with_unchanged_capacity() {
                 .socket_recvmsg_multishot(
                     receiver,
                     RecvMsgMultishotOptions {
-                        buffers: 4,
+                        buffer_count: 4,
                         buffer_size: 8,
                     },
                     SocketReceiveFlags::default(),
