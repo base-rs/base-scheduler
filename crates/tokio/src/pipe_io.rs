@@ -10,10 +10,10 @@ use std::{
 };
 
 // Linux and the BSDs, including macOS, define `IOV_MAX` as 1024. Longer requests make a short transfer instead of failing with `EINVAL`, matching the standard library.
-const MAX_VECTORS: usize = 1024;
+const VECTOR_COUNT_LIMIT: usize = 1024;
 
 // macOS rejects scalar transfers longer than `INT_MAX` with `EINVAL`; Linux already limits a single transfer below this. Longer requests make a short transfer, matching the standard library.
-const MAX_LENGTH: usize = libc::c_int::MAX as usize - 1;
+const TRANSFER_SIZE_LIMIT: usize = libc::c_int::MAX as usize - 1;
 
 // Skip leading empty ranges so that the vector limit cannot hide nonempty storage and report a false end of file or zero write.
 fn nonempty<T: std::ops::Deref<Target = [u8]>>(buffers: &[T]) -> usize {
@@ -37,7 +37,7 @@ pub(crate) fn read(pipe: &Socket, buffer: &mut [u8]) -> io::Result<usize> {
         libc::read(
             pipe.as_raw_fd(),
             buffer.as_mut_ptr().cast(),
-            buffer.len().min(MAX_LENGTH),
+            buffer.len().min(TRANSFER_SIZE_LIMIT),
         )
     })
 }
@@ -50,7 +50,7 @@ pub(crate) fn read_vectored(pipe: &Socket, buffers: &mut [IoSliceMut<'_>]) -> io
         libc::readv(
             pipe.as_raw_fd(),
             buffers.as_mut_ptr().cast(),
-            buffers.len().min(MAX_VECTORS) as libc::c_int,
+            buffers.len().min(VECTOR_COUNT_LIMIT) as libc::c_int,
         )
     })
 }
@@ -61,7 +61,7 @@ pub(crate) fn write(pipe: &Socket, buffer: &[u8]) -> io::Result<usize> {
         libc::write(
             pipe.as_raw_fd(),
             buffer.as_ptr().cast(),
-            buffer.len().min(MAX_LENGTH),
+            buffer.len().min(TRANSFER_SIZE_LIMIT),
         )
     })
 }
@@ -73,7 +73,7 @@ pub(crate) fn write_vectored(pipe: &Socket, buffers: &[IoSlice<'_>]) -> io::Resu
         libc::writev(
             pipe.as_raw_fd(),
             buffers.as_ptr().cast(),
-            buffers.len().min(MAX_VECTORS) as libc::c_int,
+            buffers.len().min(VECTOR_COUNT_LIMIT) as libc::c_int,
         )
     })
 }

@@ -594,7 +594,7 @@ fn packet_transfers_beyond_the_vector_limit_fail_rather_than_split() {
         .bind(&"127.0.0.1:0".parse::<SocketAddr>().unwrap().into())
         .unwrap();
     let destination = super::address(receiver.local_addr().unwrap());
-    let ranges = vec![vec![1u8]; base_scheduler::vectors::MAX_STREAM_VECTORS + 1];
+    let ranges = vec![vec![1u8]; base_scheduler::vectors::STREAM_VECTOR_COUNT_LIMIT + 1];
     let slices: Vec<IoSlice<'_>> = ranges.iter().map(|range| IoSlice::new(range)).collect();
     let error = sendmsg_poll(
         &sender,

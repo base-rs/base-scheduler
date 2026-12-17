@@ -9,7 +9,7 @@ struct PartialSocket {
     input: Mutex<VecDeque<Vec<u8>>>,
     output: Mutex<Vec<u8>>,
     reads: Mutex<Vec<usize>>,
-    max_write: usize,
+    write_size_limit: usize,
 }
 impl SocketOperation for PartialSocket {
     type Socket = ();
@@ -21,12 +21,12 @@ impl BufferPooling for PartialSocket {
     }
 }
 impl PartialSocket {
-    fn new(input: impl IntoIterator<Item = Vec<u8>>, max_write: usize) -> Self {
+    fn new(input: impl IntoIterator<Item = Vec<u8>>, write_size_limit: usize) -> Self {
         Self {
             input: Mutex::new(input.into_iter().collect()),
             output: Mutex::new(Vec::new()),
             reads: Mutex::new(Vec::new()),
-            max_write,
+            write_size_limit,
         }
     }
     fn next_input(&self) -> Vec<u8> {
@@ -42,12 +42,12 @@ impl PartialSocket {
         assert!(rest.is_empty(), "test input exceeds the read storage");
         input.len()
     }
-    // Accept at most `max_write` bytes from the ranges in order.
+    // Accept at most `write_size_limit` bytes from the ranges in order.
     fn gather<'b>(&self, ranges: impl IntoIterator<Item = &'b [u8]>) -> usize {
         let mut output = self.output.lock().unwrap();
         let mut written = 0;
         for range in ranges {
-            let count = range.len().min(self.max_write - written);
+            let count = range.len().min(self.write_size_limit - written);
             output.extend_from_slice(&range[..count]);
             written += count;
         }
@@ -141,7 +141,7 @@ struct Writer<'a, B: IoBuf>(&'a PartialSocket, PhantomData<B>);
 impl<B: IoBuf> SocketStreamWriter for Writer<'_, B> {
     type Buffer = B;
     async fn write(&mut self, buffer: &[u8], _: &Cancellation) -> OperationResult<usize> {
-        let bytes = &buffer[..buffer.len().min(self.0.max_write)];
+        let bytes = &buffer[..buffer.len().min(self.0.write_size_limit)];
         self.0.output.lock().unwrap().extend_from_slice(bytes);
         Ok(bytes.len())
     }
@@ -221,7 +221,7 @@ fn echo_reuses_the_allocation_and_completes_partial_writes() {
         input: Mutex::new([b"abcdef".to_vec(), b"xyz".to_vec()].into()),
         output: Mutex::new(Vec::new()),
         reads: Mutex::new(Vec::new()),
-        max_write: 2,
+        write_size_limit: 2,
     };
     crate::runtime(1).block_on(echo(&scheduler, ()));
     assert_eq!(&*scheduler.output.lock().unwrap(), b"abcdefxyz");
@@ -236,7 +236,7 @@ fn zero_progress_is_an_error_instead_of_an_infinite_loop() {
         input: Mutex::new([b"x".to_vec()].into()),
         output: Mutex::new(Vec::new()),
         reads: Mutex::new(Vec::new()),
-        max_write: 0,
+        write_size_limit: 0,
     };
     assert!(std::panic::catch_unwind(|| crate::runtime(1).block_on(echo(&scheduler, ()))).is_err());
 }
@@ -247,7 +247,7 @@ fn poll_echo_reuses_the_allocation_and_completes_partial_writes() {
         input: Mutex::new([b"abcdef".to_vec(), b"xyz".to_vec()].into()),
         output: Mutex::new(Vec::new()),
         reads: Mutex::new(Vec::new()),
-        max_write: 2,
+        write_size_limit: 2,
     };
     crate::runtime(1).block_on(echo_poll(&scheduler, ()));
     assert_eq!(&*scheduler.output.lock().unwrap(), b"abcdefxyz");
@@ -262,7 +262,7 @@ fn poll_zero_progress_is_an_error_instead_of_an_infinite_loop() {
         input: Mutex::new([b"x".to_vec()].into()),
         output: Mutex::new(Vec::new()),
         reads: Mutex::new(Vec::new()),
-        max_write: 0,
+        write_size_limit: 0,
     };
     assert!(
         std::panic::catch_unwind(|| crate::runtime(1).block_on(echo_poll(&scheduler, ()))).is_err()
@@ -275,7 +275,7 @@ fn monitor_echo_reuses_payload_storage_and_completes_partial_writes() {
         input: Mutex::new([b"abcdef".to_vec(), b"xyz".to_vec()].into()),
         output: Mutex::new(Vec::new()),
         reads: Mutex::new(Vec::new()),
-        max_write: 2,
+        write_size_limit: 2,
     };
     crate::runtime(1).block_on(echo_monitor(&scheduler, ()));
     assert_eq!(&*scheduler.output.lock().unwrap(), b"abcdefxyz");
@@ -290,7 +290,7 @@ fn monitor_echo_rejects_zero_progress() {
         input: Mutex::new([b"x".to_vec()].into()),
         output: Mutex::new(Vec::new()),
         reads: Mutex::new(Vec::new()),
-        max_write: 0,
+        write_size_limit: 0,
     };
     assert!(
         std::panic::catch_unwind(|| crate::runtime(1).block_on(echo_monitor(&scheduler, ())))
