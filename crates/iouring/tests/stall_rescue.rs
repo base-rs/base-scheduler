@@ -26,7 +26,7 @@ fn an_in_flight_ring_read_waits_for_its_stuck_owner_while_timers_are_rescued() {
             selector,
             drivers,
             NativeExecutorOptions {
-                workers: 1,
+                worker_count: 1,
                 ..Default::default()
             },
         )

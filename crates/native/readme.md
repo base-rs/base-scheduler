@@ -56,7 +56,7 @@ let selector = ReadinessSelector::with_options(SelectorOptions {
     blocking_operation_count_limit: 128,
 })?;
 let scheduler = NativeScheduler::with_selector(selector, NativeExecutorOptions {
-    workers: 2,
+    worker_count: 2,
     timer_capacity: 128,
     ..Default::default()
 })?;

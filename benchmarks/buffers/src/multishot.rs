@@ -64,7 +64,7 @@ mod tests {
         crate::test_support::run(|| {
             let scheduler = base_scheduler_native::NativeScheduler::with_options(
                 base_scheduler_native::NativeOptions {
-                    workers: 1,
+                    worker_count: 1,
                     ..Default::default()
                 },
             )

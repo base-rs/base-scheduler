@@ -47,7 +47,7 @@ fn run_file(test: impl AsyncFnOnce(&FileFixture) + Send + 'static) {
         let directory = tempfile::tempdir().unwrap();
         let fixture = FileFixture {
             scheduler: NativeScheduler::with_options(NativeOptions {
-                workers: 1,
+                worker_count: 1,
                 ..Default::default()
             })
             .unwrap(),
@@ -79,12 +79,12 @@ fn files_move_between_threads_and_compatible_scheduler_instances() {
     run(|| {
         block_on(async {
             let first = NativeScheduler::with_options(NativeOptions {
-                workers: 1,
+                worker_count: 1,
                 ..Default::default()
             })
             .unwrap();
             let second = NativeScheduler::with_options(NativeOptions {
-                workers: 1,
+                worker_count: 1,
                 blocking_thread_count: 1,
                 blocking_operation_count_limit: 1,
                 ..Default::default()
@@ -123,7 +123,7 @@ fn unix_positioned_operations_preserve_the_shared_cursor() {
 
     block_on(async {
         let scheduler = NativeScheduler::with_options(NativeOptions {
-            workers: 1,
+            worker_count: 1,
             ..Default::default()
         })
         .unwrap();
@@ -201,7 +201,7 @@ impl blocking::BlockingFixture for QueueFixture {
 fn run_blocking(test: impl AsyncFnOnce(&NativeScheduler) + Send + 'static) {
     run(move || {
         let scheduler = NativeScheduler::with_options(NativeOptions {
-            workers: 1,
+            worker_count: 1,
             ..Default::default()
         })
         .unwrap();
@@ -217,7 +217,7 @@ fn run_queue(test: impl AsyncFnOnce(&QueueFixture) + Send + 'static) {
     run(move || {
         let fixture = QueueFixture(
             NativeScheduler::with_options(NativeOptions {
-                workers: 1,
+                worker_count: 1,
                 blocking_thread_count: 1,
                 blocking_operation_count_limit: 2,
                 ..Default::default()
@@ -335,7 +335,7 @@ fn queue_conformance_rejects_cancellation_capacity_and_handle_ownership_violatio
     ] {
         let fixture = IncorrectFixture(IncorrectQueue {
             native: NativeScheduler::with_options(NativeOptions {
-                workers: 1,
+                worker_count: 1,
                 blocking_thread_count: 1,
                 blocking_operation_count_limit: 2,
                 ..Default::default()

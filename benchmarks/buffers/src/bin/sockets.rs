@@ -469,7 +469,7 @@ fn execute(args: &[String]) -> serde_json::Value {
             let scheduler = Arc::new(
                 base_scheduler_native::NativeScheduler::with_options(
                     base_scheduler_native::NativeOptions {
-                        workers,
+                        worker_count: workers,
                         ..Default::default()
                     },
                 )
@@ -490,7 +490,7 @@ fn execute(args: &[String]) -> serde_json::Value {
                     selector,
                     drivers,
                     base_scheduler_native::NativeExecutorOptions {
-                        workers,
+                        worker_count: workers,
                         ..Default::default()
                     },
                 )

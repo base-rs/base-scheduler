@@ -72,7 +72,7 @@ fn assert_prompt(label: &str, elapsed: Duration) {
 fn root_sleeps_fire_while_a_worker_is_blocked() {
     for (workers, busy) in [(2, 1), (4, 3)] {
         let scheduler = NativeScheduler::with_options(NativeOptions {
-            workers,
+            worker_count: workers,
             ..Default::default()
         })
         .unwrap();
@@ -112,7 +112,7 @@ fn root_sleeps_fire_while_a_worker_is_blocked() {
 fn concurrent_external_sleeps_fire_while_a_worker_is_blocked() {
     for (workers, busy) in [(2, 1), (4, 3)] {
         let scheduler = NativeScheduler::with_options(NativeOptions {
-            workers,
+            worker_count: workers,
             ..Default::default()
         })
         .unwrap();
@@ -143,7 +143,7 @@ fn concurrent_external_sleeps_fire_while_a_worker_is_blocked() {
 fn pending_root_deadline_moves_off_a_worker_that_starts_a_long_poll() {
     for (workers, busy) in [(2, 1), (4, 3)] {
         let scheduler = NativeScheduler::with_options(NativeOptions {
-            workers,
+            worker_count: workers,
             ..Default::default()
         })
         .unwrap();
@@ -178,7 +178,7 @@ fn pending_root_deadline_moves_off_a_worker_that_starts_a_long_poll() {
 fn root_sleeps_wait_for_a_blocked_worker_when_rescue_is_disabled() {
     let hold = Duration::from_millis(500);
     let scheduler = NativeScheduler::with_options(NativeOptions {
-        workers: 1,
+        worker_count: 1,
         stall_rescue: false,
         ..Default::default()
     })
@@ -202,7 +202,7 @@ fn root_sleeps_wait_for_a_blocked_worker_when_rescue_is_disabled() {
 #[test]
 fn root_sleeps_fire_when_no_worker_is_idle() {
     let scheduler = NativeScheduler::with_options(NativeOptions {
-        workers: 1,
+        worker_count: 1,
         ..Default::default()
     })
     .unwrap();

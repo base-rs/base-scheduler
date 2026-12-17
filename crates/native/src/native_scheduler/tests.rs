@@ -8,7 +8,7 @@ use std::{sync::Arc, task::Poll};
 
 fn scheduler(blocking_operation_count_limit: usize) -> NativeScheduler {
     NativeScheduler::with_options(NativeOptions {
-        workers: 1,
+        worker_count: 1,
         blocking_thread_count: 1,
         blocking_operation_count_limit,
         ..Default::default()
@@ -58,7 +58,7 @@ fn zero_executor_workers_and_timer_slots_are_rejected() {
             ..Default::default()
         },
         NativeOptions {
-            workers: 0,
+            worker_count: 0,
             ..Default::default()
         },
         NativeOptions {

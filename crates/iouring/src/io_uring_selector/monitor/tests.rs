@@ -1433,7 +1433,7 @@ fn dropping_a_task_retires_its_cached_waker_without_socket_activity() {
             selector,
             vec![driver],
             NativeExecutorOptions {
-                workers: 1,
+                worker_count: 1,
                 ..Default::default()
             },
         )

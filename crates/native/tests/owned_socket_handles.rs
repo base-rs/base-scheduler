@@ -53,7 +53,7 @@ where
 #[test]
 fn connection_owns_socket_and_all_factory_handle_variants() {
     let scheduler = NativeScheduler::with_options(NativeOptions {
-        workers: 1,
+        worker_count: 1,
         ..Default::default()
     })
     .unwrap();

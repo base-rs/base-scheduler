@@ -28,13 +28,13 @@ impl NativeScheduler {
                 blocking_thread_count: options.blocking_thread_count,
                 blocking_operation_count_limit: options.blocking_operation_count_limit,
             },
-            options.workers,
+            options.worker_count,
         )?;
         Self::with_drivers(
             selector,
             drivers,
             NativeExecutorOptions {
-                workers: options.workers,
+                worker_count: options.worker_count,
                 timer_capacity: options.timer_capacity,
                 stall_rescue: options.stall_rescue,
             },
@@ -48,14 +48,14 @@ impl<S: Selector> NativeScheduler<S> {
     /// The caller arranges the selector's driver and keeps it progressing through shutdown. If construction fails, the supplied selector is closed.
     pub fn with_selector(selector: S, options: NativeExecutorOptions) -> io::Result<Self> {
         let result = (|| {
-            if options.workers == 0 || options.timer_capacity == 0 {
+            if options.worker_count == 0 || options.timer_capacity == 0 {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     "worker count and timer capacity must be nonzero",
                 ));
             }
             crate::task_service::TaskService::new(
-                options.workers,
+                options.worker_count,
                 options.timer_capacity,
                 options.stall_rescue,
             )
@@ -77,9 +77,9 @@ impl<S: Selector> NativeScheduler<S> {
         drivers: Vec<D>,
         options: NativeExecutorOptions,
     ) -> io::Result<Self> {
-        let result = if options.workers == 0
+        let result = if options.worker_count == 0
             || options.timer_capacity == 0
-            || drivers.len() != options.workers
+            || drivers.len() != options.worker_count
         {
             Err(io::Error::new(
                 io::ErrorKind::InvalidInput,

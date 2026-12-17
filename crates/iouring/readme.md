@@ -16,10 +16,10 @@ Add this package with `cargo add base-scheduler-iouring base-scheduler-native`.
 use base_scheduler_iouring::{IoUringOptions, IoUringSelector};
 use base_scheduler_native::{NativeExecutorOptions, NativeScheduler};
 
-let workers = 2;
-let (selector, drivers) = IoUringSelector::with_workers(IoUringOptions::default(), workers)?;
+let worker_count = 2;
+let (selector, drivers) = IoUringSelector::with_workers(IoUringOptions::default(), worker_count)?;
 let scheduler = NativeScheduler::with_drivers(selector, drivers, NativeExecutorOptions {
-    workers,
+    worker_count,
     timer_capacity: 128,
     ..Default::default()
 })?;

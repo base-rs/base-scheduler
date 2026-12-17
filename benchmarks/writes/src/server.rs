@@ -269,7 +269,7 @@ fn serve(backend: &str, workers: usize, workload: Workload, sockets: Vec<TcpStre
             use base_scheduler_native::{NativeOptions, NativeScheduler};
             let scheduler = Arc::new(crate::setup("native runtime", || {
                 NativeScheduler::with_options(NativeOptions {
-                    workers,
+                    worker_count: workers,
                     ..Default::default()
                 })
             })?);
@@ -309,7 +309,7 @@ fn serve(backend: &str, workers: usize, workload: Workload, sockets: Vec<TcpStre
                     selector,
                     drivers,
                     NativeExecutorOptions {
-                        workers,
+                        worker_count: workers,
                         ..Default::default()
                     },
                 )

@@ -5,7 +5,7 @@
 #[derive(Clone, Copy, Debug)]
 pub struct NativeOptions {
     /// Number of work-stealing task workers. Must be nonzero.
-    pub workers: usize,
+    pub worker_count: usize,
     /// Number of blocking threads, started together on first blocking use. Must be nonzero.
     pub blocking_thread_count: usize,
     /// Maximum admitted blocking operations, queued and running. Must be nonzero.
@@ -18,7 +18,7 @@ pub struct NativeOptions {
 impl Default for NativeOptions {
     fn default() -> Self {
         Self {
-            workers: std::thread::available_parallelism().map_or(1, usize::from),
+            worker_count: std::thread::available_parallelism().map_or(1, usize::from),
             blocking_thread_count: 4,
             blocking_operation_count_limit: 64,
             timer_capacity: 1024,

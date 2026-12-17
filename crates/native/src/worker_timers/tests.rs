@@ -134,7 +134,7 @@ fn earlier_external_deadline_interrupts_worker_wait() {
 fn full_capacity_reclaims_cancelled_timers_and_shutdown_rejects_waits() {
     test_support::run(|| {
         let scheduler = NativeScheduler::with_options(NativeOptions {
-            workers: 1,
+            worker_count: 1,
             timer_capacity: 1,
             ..Default::default()
         })
@@ -252,7 +252,7 @@ fn moving_a_sleep_to_another_worker_updates_and_releases_its_original_queue() {
     test_support::run(|| {
         let scheduler = Arc::new(
             NativeScheduler::with_options(NativeOptions {
-                workers: 2,
+                worker_count: 2,
                 ..Default::default()
             })
             .unwrap(),
@@ -378,7 +378,7 @@ fn local_capacity_and_delayed_updates_obey_registration_ownership() {
     test_support::run(|| {
         let scheduler = Arc::new(
             NativeScheduler::with_options(NativeOptions {
-                workers: 1,
+                worker_count: 1,
                 timer_capacity: 1,
                 ..Default::default()
             })

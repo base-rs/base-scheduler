@@ -480,7 +480,7 @@ pub(crate) fn run(backend: &str, workers: usize, connections: usize) -> Result<(
             use base_scheduler_native::{NativeOptions, NativeScheduler};
             let scheduler = Arc::new(
                 NativeScheduler::with_options(NativeOptions {
-                    workers,
+                    worker_count: workers,
                     ..Default::default()
                 })
                 .expect("Native runtime setup"),
@@ -512,7 +512,7 @@ pub(crate) fn run(backend: &str, workers: usize, connections: usize) -> Result<(
                     selector,
                     drivers,
                     NativeExecutorOptions {
-                        workers,
+                        worker_count: workers,
                         ..Default::default()
                     },
                 )
