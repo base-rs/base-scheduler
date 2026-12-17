@@ -271,6 +271,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "base-scheduler-benchmark-blocking"
+version = "0.0.0"
+dependencies = [
+ "base-scheduler",
+ "base-scheduler-native",
+ "base-scheduler-tokio",
+ "hdrhistogram",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "base-scheduler-benchmark-buffers"
 version = "0.0.0"
 dependencies = [
