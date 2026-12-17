@@ -44,15 +44,15 @@ impl TokioScheduler {
     pub fn new(runtime: tokio::runtime::Handle) -> Self {
         Self::with_options(runtime, TokioOptions::default()).expect("default limits are nonzero")
     }
-    /// Configure native syscall and cleanup admission independently of Tokio's executor and blocking pool. Both limits must be nonzero.
+    /// Configure native syscall admission independently of Tokio's executor and blocking pool. The blocking operation count limit must be nonzero.
     pub fn with_options(
         runtime: tokio::runtime::Handle,
         options: TokioOptions,
     ) -> io::Result<Self> {
-        if options.blocking_thread_count == 0 || options.blocking_operation_count_limit == 0 {
+        if options.blocking_operation_count_limit == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "thread count and capacity must be nonzero",
+                "the blocking operation count limit must be nonzero",
             ));
         }
         Ok(Self {
@@ -60,11 +60,11 @@ impl TokioScheduler {
             runtime,
             closed: AtomicBool::new(false),
             process_closed: Cancellation::new(),
-            work: BlockingPool::new(options),
-            cleanup: BlockingPool::new(TokioOptions {
-                blocking_thread_count: 1,
-                blocking_operation_count_limit: options.blocking_operation_count_limit,
-            }),
+            work: BlockingPool::new(
+                options.blocking_operation_count_limit,
+                options.blocking_operation_count_limit,
+            ),
+            cleanup: BlockingPool::new(1, crate::blocking_pool::CLEANUP_OPERATION_COUNT_LIMIT),
             #[cfg(test)]
             timers: Default::default(),
             #[cfg(test)]

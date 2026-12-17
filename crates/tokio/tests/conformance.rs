@@ -88,7 +88,6 @@ fn files_move_between_threads_and_compatible_scheduler_instances() {
         block_on(async {
             let first = with_options(TokioOptions::default()).unwrap();
             let second = with_options(TokioOptions {
-                blocking_thread_count: 1,
                 blocking_operation_count_limit: 1,
             })
             .unwrap();
@@ -158,7 +157,7 @@ fn unix_positioned_operations_preserve_the_shared_cursor() {
     });
 }
 
-struct QueueFixture(TokioScheduler);
+struct AdmissionFixture(TokioScheduler);
 struct Hold {
     release: Option<mpsc::Sender<()>>,
     _handle: base_scheduler_tokio::BlockingTask<()>,
@@ -168,7 +167,7 @@ impl Drop for Hold {
         let _ = self.release.take().unwrap().send(());
     }
 }
-impl blocking::BlockingFixture for QueueFixture {
+impl blocking::BlockingFixture for AdmissionFixture {
     type Scheduler = TokioScheduler;
     type Guard = Hold;
     fn scheduler(&self) -> &Self::Scheduler {
@@ -207,12 +206,11 @@ fn run_blocking(test: impl AsyncFnOnce(&TokioScheduler) + Send + 'static) {
         }
     });
 }
-fn run_queue(test: impl AsyncFnOnce(&QueueFixture) + Send + 'static) {
+fn run_admission(test: impl AsyncFnOnce(&AdmissionFixture) + Send + 'static) {
     run(move || {
-        let fixture = QueueFixture(
+        let fixture = AdmissionFixture(
             with_options(TokioOptions {
-                blocking_thread_count: 1,
-                blocking_operation_count_limit: 2,
+                blocking_operation_count_limit: 1,
             })
             .unwrap(),
         );
@@ -228,7 +226,7 @@ mod blocking_work {
     use super::*;
     base_scheduler_conformance::blocking_tests!(run: run_blocking);
 }
-mod blocking_queue {
+mod blocking_admission {
     use super::*;
-    base_scheduler_conformance::blocking_queue_tests!(run: run_queue);
+    base_scheduler_conformance::blocking_admission_tests!(run: run_admission);
 }

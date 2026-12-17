@@ -12,7 +12,6 @@ use std::{
 const TIMEOUT: Duration = Duration::from_secs(10);
 fn scheduler(blocking_operation_count_limit: usize) -> ReadinessSelector {
     ReadinessSelector::with_options(crate::SelectorOptions {
-        blocking_thread_count: 1,
         blocking_operation_count_limit,
     })
     .unwrap()
@@ -244,10 +243,7 @@ fn native_cleanup_failure_is_reported_by_each_cleanup_operation() {
             &scheduler,
             SocketDomain::Ipv4,
         ));
-        scheduler.cleanup = crate::blocking_pool::BlockingPool::new(crate::SelectorOptions {
-            blocking_thread_count: 1,
-            blocking_operation_count_limit: 1,
-        });
+        scheduler.cleanup = crate::blocking_pool::BlockingPool::new(1, 1);
         scheduler.cleanup.fail_start_at = Some(0);
         let error = match operation {
             0 => block_on(scheduler.socket_close(client)),

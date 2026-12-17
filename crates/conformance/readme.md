@@ -27,7 +27,7 @@ A runner receives one async closure and creates a **fresh isolated fixture for e
 | Macro | Runner supplies | Required capabilities or fixture |
 | --- | --- | --- |
 | `blocking_tests!` | Scheduler | `Blocking` |
-| `blocking_queue_tests!` | Fixture | `blocking::BlockingFixture` |
+| `blocking_admission_tests!` | Fixture | `blocking::BlockingFixture` |
 | `file_tests!` | Fixture | `FileTestFixture` with the complete `FileTestScheduler` profile |
 | `socket_tests!` | Scheduler and fresh connected stream pair | `SocketTestScheduler`, `SocketShutdown` |
 | `socket_message_tests!` | Scheduler and fresh connected stream pair | `SocketTestScheduler` |

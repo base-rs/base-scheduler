@@ -1,7 +1,7 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-use crate::{BlockingTask, TokioOptions};
+use crate::BlockingTask;
 use base_scheduler::{BlockingError, Cancellation, OperationError, OperationResult, TaskError};
 use event_listener::Event;
 use futures_channel::oneshot;
@@ -13,6 +13,9 @@ use std::pin::pin;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::task::Poll;
 use std::thread;
+
+/// The most operations a scheduler's cleanup pool admits, queued and running: socket and file closes, shutdowns and file advice. Cleanup runs on one thread, so operations that block, such as a close under `SO_LINGER` or on a slow file system, wait in this queue rather than holding the callers that submitted them. Every submitter awaits admission and none submits from `Drop`, so a full queue makes callers wait rather than lose work. The bound is the blocking pools' former default capacity.
+pub(crate) const CLEANUP_OPERATION_COUNT_LIMIT: usize = 64;
 
 struct Job {
     run: Box<dyn FnOnce() + Send + 'static>,
@@ -52,14 +55,16 @@ struct Shared {
 /// A scheduler-owned service, independent of its future workers and I/O selector.
 pub(crate) struct BlockingPool {
     shared: Arc<Shared>,
-    pub(crate) options: TokioOptions,
+    thread_count: usize,
+    operation_count_limit: usize,
     started: OnceLock<io::Result<()>>,
     #[cfg(test)]
     pub(crate) fail_start_at: Option<usize>,
 }
 
 impl BlockingPool {
-    pub(crate) fn new(options: TokioOptions) -> Self {
+    /// A pool of `thread_count` threads, started together on first use, that admits at most `operation_count_limit` operations, queued and running.
+    pub(crate) fn new(thread_count: usize, operation_count_limit: usize) -> Self {
         let capacity = Event::new();
         // Waiting uses inline listeners; initialize their shared state during setup.
         capacity.notify(0);
@@ -73,7 +78,8 @@ impl BlockingPool {
                 work: Condvar::new(),
                 capacity,
             }),
-            options,
+            thread_count,
+            operation_count_limit,
             started: OnceLock::new(),
             #[cfg(test)]
             fail_start_at: None,
@@ -99,7 +105,7 @@ impl BlockingPool {
     ) -> Result<(), BlockingError> {
         self.started
             .get_or_init(|| {
-                for identifier in 0..self.options.blocking_thread_count {
+                for identifier in 0..self.thread_count {
                     if let Err(error) = spawn(Arc::clone(&self.shared), identifier) {
                         // A partial startup must release any threads already waiting for work.
                         self.close();
@@ -267,7 +273,7 @@ impl BlockingPool {
                 if state.closed {
                     return Err(BlockingError::SchedulerClosed);
                 }
-                if state.outstanding < self.options.blocking_operation_count_limit {
+                if state.outstanding < self.operation_count_limit {
                     // Initialize without the queue lock: startup failure closes the pool.
                     if self.started.get().is_none() {
                         drop(state);
@@ -291,7 +297,7 @@ impl BlockingPool {
         // Capacity or closure may have changed since admission observed a full pool.
         {
             let state = self.shared.state.lock().unwrap();
-            if state.closed || state.outstanding < self.options.blocking_operation_count_limit {
+            if state.closed || state.outstanding < self.operation_count_limit {
                 return;
             }
         }

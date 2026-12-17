@@ -14,7 +14,6 @@ use std::time::Duration;
 const TIMEOUT: Duration = Duration::from_secs(10);
 fn scheduler(blocking_operation_count_limit: usize) -> TokioScheduler {
     crate::test_support::with_options(TokioOptions {
-        blocking_thread_count: 1,
         blocking_operation_count_limit,
     })
     .unwrap()
@@ -22,16 +21,10 @@ fn scheduler(blocking_operation_count_limit: usize) -> TokioScheduler {
 
 #[test]
 fn invalid_options_and_closed_services_return_errors_and_buffers() {
-    for options in [
-        TokioOptions {
-            blocking_thread_count: 0,
-            blocking_operation_count_limit: 1,
-        },
-        TokioOptions {
-            blocking_thread_count: 1,
+    {
+        let options = TokioOptions {
             blocking_operation_count_limit: 0,
-        },
-    ] {
+        };
         assert_eq!(
             crate::test_support::with_options(options)
                 .err()

@@ -12,7 +12,7 @@ pub struct IoUringOptions {
     pub request_count_limit: usize,
     /// Maximum cached fixed-file registrations per ring. Zero disables this optional optimization; unavailable registration or exhausted capacity falls back to ordinary descriptors.
     pub fixed_file_count_limit: u32,
-    /// Limits for synchronous fallback operations and cleanup.
+    /// Limits for the fallback selector's blocking operations.
     pub fallback: SelectorOptions,
 }
 impl Default for IoUringOptions {

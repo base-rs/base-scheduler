@@ -85,7 +85,6 @@ fn files_move_between_threads_and_compatible_scheduler_instances() {
             .unwrap();
             let second = NativeScheduler::with_options(NativeOptions {
                 worker_count: 1,
-                blocking_thread_count: 1,
                 blocking_operation_count_limit: 1,
                 ..Default::default()
             })
@@ -160,7 +159,7 @@ fn unix_positioned_operations_preserve_the_shared_cursor() {
     });
 }
 
-struct QueueFixture(NativeScheduler);
+struct AdmissionFixture(NativeScheduler);
 struct Hold {
     release: Option<mpsc::Sender<()>>,
     _handle: base_scheduler_native::BlockingTask<()>,
@@ -170,7 +169,7 @@ impl Drop for Hold {
         let _ = self.release.take().unwrap().send(());
     }
 }
-impl blocking::BlockingFixture for QueueFixture {
+impl blocking::BlockingFixture for AdmissionFixture {
     type Scheduler = NativeScheduler;
     type Guard = Hold;
     fn scheduler(&self) -> &Self::Scheduler {
@@ -213,13 +212,12 @@ fn run_blocking(test: impl AsyncFnOnce(&NativeScheduler) + Send + 'static) {
         }
     });
 }
-fn run_queue(test: impl AsyncFnOnce(&QueueFixture) + Send + 'static) {
+fn run_admission(test: impl AsyncFnOnce(&AdmissionFixture) + Send + 'static) {
     run(move || {
-        let fixture = QueueFixture(
+        let fixture = AdmissionFixture(
             NativeScheduler::with_options(NativeOptions {
                 worker_count: 1,
-                blocking_thread_count: 1,
-                blocking_operation_count_limit: 2,
+                blocking_operation_count_limit: 1,
                 ..Default::default()
             })
             .unwrap(),
@@ -236,24 +234,21 @@ mod blocking_work {
     use super::*;
     base_scheduler_conformance::blocking_tests!(run: run_blocking);
 }
-mod blocking_queue {
+mod blocking_admission {
     use super::*;
-    base_scheduler_conformance::blocking_queue_tests!(run: run_queue);
+    base_scheduler_conformance::blocking_admission_tests!(run: run_admission);
 }
 
 #[derive(Clone, Copy)]
-enum QueueFault {
-    IgnoreQueuedCancellation,
-    IgnoreCapacity,
+enum AdmissionFault {
+    IgnoreBound,
     AdmitOnCancellation,
-    DetachOnDrop,
 }
-struct IncorrectQueue {
+struct IncorrectAdmission {
     native: NativeScheduler,
-    calls: std::sync::atomic::AtomicUsize,
-    fault: QueueFault,
+    fault: AdmissionFault,
 }
-impl Blocking for IncorrectQueue {
+impl Blocking for IncorrectAdmission {
     type Handle<T>
         = std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<T, base_scheduler::TaskError>> + Send>,
@@ -269,38 +264,20 @@ impl Blocking for IncorrectQueue {
         F: FnOnce() -> T + Send + 'static,
         T: Send + 'static,
     {
-        let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        if (call == 1 && matches!(self.fault, QueueFault::IgnoreCapacity))
-            || (call == 1 && matches!(self.fault, QueueFault::AdmitOnCancellation))
-        {
-            if matches!(self.fault, QueueFault::AdmitOnCancellation) {
-                cancellation.cancelled().await;
-            }
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(operation))
-                .map_err(base_scheduler::TaskError::Panicked);
-            return Ok(Box::pin(std::future::ready(result)));
+        // Run the operation on the calling thread, at once or once cancelled, rather than waiting in admission.
+        if matches!(self.fault, AdmissionFault::AdmitOnCancellation) {
+            cancellation.cancelled().await;
         }
-        let never = Cancellation::never();
-        let token = if call == 0 && matches!(self.fault, QueueFault::IgnoreQueuedCancellation) {
-            &never
-        } else {
-            cancellation
-        };
-        let handle = self.native.spawn_blocking(operation, token).await?;
-        if call == 2 && matches!(self.fault, QueueFault::DetachOnDrop) {
-            std::thread::spawn(move || {
-                let _ = block_on(handle);
-            });
-            return Ok(Box::pin(std::future::pending()));
-        }
-        Ok(Box::pin(handle))
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(operation))
+            .map_err(base_scheduler::TaskError::Panicked);
+        Ok(Box::pin(std::future::ready(result)))
     }
 }
-struct IncorrectFixture(IncorrectQueue);
+struct IncorrectFixture(IncorrectAdmission);
 impl blocking::BlockingFixture for IncorrectFixture {
-    type Scheduler = IncorrectQueue;
+    type Scheduler = IncorrectAdmission;
     type Guard = Hold;
-    fn scheduler(&self) -> &IncorrectQueue {
+    fn scheduler(&self) -> &IncorrectAdmission {
         &self.0
     }
     async fn hold_workers(&self) -> Hold {
@@ -326,26 +303,22 @@ impl blocking::BlockingFixture for IncorrectFixture {
     }
 }
 #[test]
-fn queue_conformance_rejects_cancellation_capacity_and_handle_ownership_violations() {
+fn admission_conformance_rejects_ignored_bounds_and_cancellation() {
     for fault in [
-        QueueFault::IgnoreQueuedCancellation,
-        QueueFault::IgnoreCapacity,
-        QueueFault::AdmitOnCancellation,
-        QueueFault::DetachOnDrop,
+        AdmissionFault::IgnoreBound,
+        AdmissionFault::AdmitOnCancellation,
     ] {
-        let fixture = IncorrectFixture(IncorrectQueue {
+        let fixture = IncorrectFixture(IncorrectAdmission {
             native: NativeScheduler::with_options(NativeOptions {
                 worker_count: 1,
-                blocking_thread_count: 1,
-                blocking_operation_count_limit: 2,
+                blocking_operation_count_limit: 1,
                 ..Default::default()
             })
             .unwrap(),
-            calls: std::sync::atomic::AtomicUsize::new(0),
             fault,
         });
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            block_on(blocking::queue(&fixture))
+            block_on(blocking::admission(&fixture))
         }));
         block_on(fixture.0.native.shutdown());
         assert!(result.is_err(), "conformance accepted an incorrect backend");

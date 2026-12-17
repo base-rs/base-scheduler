@@ -20,7 +20,6 @@ pub(crate) fn run(test: impl FnOnce() + Send + 'static) {
 }
 pub(crate) fn scheduler() -> crate::ReadinessSelector {
     crate::ReadinessSelector::with_options(crate::SelectorOptions {
-        blocking_thread_count: 1,
         blocking_operation_count_limit: 4,
     })
     .unwrap()
