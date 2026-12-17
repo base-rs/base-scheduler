@@ -19,7 +19,7 @@ struct Job {
     submitted: bool,
 }
 
-// Field order also releases captures before notifying completion when shutdown discards a queued job.
+// Field order also releases captures before notifying completion when shutdown discards a queued operation.
 struct Operation<F, Output> {
     operation: F,
     completion: oneshot::Sender<Result<Output, TaskError>>,
@@ -222,7 +222,9 @@ impl BlockingPool {
         let mut input = Some(input);
         let admitted = self
             .admit(cancellation, || {
-                let mut input = input.take().expect("admission constructs exactly one job");
+                let mut input = input
+                    .take()
+                    .expect("admission constructs exactly one operation");
                 let cancellation = cancellation.clone();
                 let (completion, result) = oneshot::channel();
                 let job = Job {

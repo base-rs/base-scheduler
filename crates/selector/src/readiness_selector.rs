@@ -81,7 +81,7 @@ impl ReadinessSelector {
         })
     }
 
-    /// Stop admission. Queued general blocking jobs are discarded; accepted I/O and cleanup retire normally. Running closures cannot be interrupted.
+    /// Stop admission. Queued blocking operations are discarded; accepted I/O and cleanup retire normally. Running closures cannot be interrupted.
     ///
     /// Dropping the scheduler also closes admission without blocking the dropping thread. Workers retain outstanding resources until access ends.
     pub fn close(&self) {
@@ -98,7 +98,7 @@ impl ReadinessSelector {
 
     /// Close admission and await retirement of accepted I/O, blocking work, cleanup, and signal delivery, including abandoned results.
     ///
-    /// Coordinate application cancellation and cleanup first. A blocking job must not await shutdown of its own selector. A syscall or closure that never returns can prevent shutdown from completing.
+    /// Coordinate application cancellation and cleanup first. A blocking operation must not await shutdown of its own selector. A syscall or closure that never returns can prevent shutdown from completing.
     pub async fn shutdown(&self) {
         self.close();
         self.work.drain().await;

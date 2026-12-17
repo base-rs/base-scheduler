@@ -31,7 +31,7 @@
 //! | [`Clock`] | Monotonic observations, cancellable relative or absolute waits, and operation timeouts. |
 //! | [`Timers`] | Experimental reusable timer state for repeated deadline waits. |
 //! | [`Spawn`] | Task dispatch with implementation-associated, owning completion handles. |
-//! | [`Blocking`] | Bounded admission of owned synchronous work. |
+//! | [`Blocking`] | Bounded admission of owned blocking operations. |
 //! | [`ProcessWait`] | Individual child and Unix process-group status waits with cooperative cancellation. |
 //! | `PipeReading`, `PipeWriting` | Unix adoption of owned pipe descriptors, such as child process standard streams, as sequential readers and writers. |
 //! | [`Signals`] | Notification subscriptions with implementation-associated guards and signal identifiers. |

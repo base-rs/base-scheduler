@@ -112,12 +112,13 @@ pub async fn queued_cancellation<F: BlockingFixture>(fixture: &F) {
     let guard = fixture.hold_workers().await;
     let token = Cancellation::new();
     let queued = scheduler
-        .spawn_blocking(|| panic!("cancelled queued job ran"), &token)
+        .spawn_blocking(|| panic!("cancelled queued operation ran"), &token)
         .await
         .unwrap();
     let waiting_token = Cancellation::new();
-    let mut waiting =
-        std::pin::pin!(scheduler.spawn_blocking(|| panic!("unadmitted job ran"), &waiting_token));
+    let mut waiting = std::pin::pin!(
+        scheduler.spawn_blocking(|| panic!("unadmitted operation ran"), &waiting_token)
+    );
     assert!(poll_once(waiting.as_mut()).await.is_none());
     waiting_token.cancel();
     assert!(matches!(waiting.await, Err(BlockingError::Cancelled)));

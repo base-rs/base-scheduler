@@ -1,7 +1,7 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-/// Limits for synchronous work. Cleanup uses a separate worker with the same admission capacity.
+/// Limits for blocking operations. Cleanup uses a separate worker with the same admission capacity.
 #[derive(Clone, Copy, Debug)]
 pub struct SelectorOptions {
     /// Number of blocking threads, started together on first blocking use. Must be nonzero.

@@ -1,7 +1,7 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-/// Independent limits for executor workers, blocking work, and timers. Cleanup has its own worker and bounded queue.
+/// Independent limits for executor workers, blocking operations, and timers. Cleanup has its own worker and bounded queue.
 #[derive(Clone, Copy, Debug)]
 pub struct NativeOptions {
     /// Number of work-stealing task workers. Must be nonzero.

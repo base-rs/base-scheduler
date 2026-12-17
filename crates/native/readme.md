@@ -29,7 +29,7 @@ Operation futures receive the scheduler and cancellation explicitly. Task handle
 
 Sockets have no scheduler-instance affinity. Finish outstanding operations before exclusive close. TCP resources imported from the standard library must remain nonblocking through any external aliases.
 
-`NativeOptions` configures executor workers, blocking workers, admitted blocking jobs, and timer slots per worker. A full owning timer queue returns `WouldBlock`, even if another worker has capacity; a closed scheduler returns `BrokenPipe` for pending clock and socket operations.
+`NativeOptions` configures executor workers, blocking threads, admitted blocking operations, and timer slots per worker. A full owning timer queue returns `WouldBlock`, even if another worker has capacity; a closed scheduler returns `BrokenPipe` for pending clock and socket operations.
 
 ## Worker timers
 

@@ -60,7 +60,7 @@ fn prepared_work_allocates_only_jobs_and_completion_channels() {
     let buffer = vec![7; 8];
     let pointer = buffer.as_ptr();
 
-    // Warm queue capacity. This job is also included in the worker's allocation measurement.
+    // Warm queue capacity. This operation is also included in the worker's allocation measurement.
     wait(wait(scheduler.spawn_blocking(|| (), &token)).unwrap()).unwrap();
     wait(scheduler.work.drain());
 
@@ -95,7 +95,7 @@ fn prepared_work_allocates_only_jobs_and_completion_channels() {
     wait(scheduler.shutdown());
     let worker_allocations = worker.unwrap().join().unwrap();
 
-    // The adapter keeps a boxed job and one completion channel for each operation. Prevent additional allocations, including a separate shared abandonment flag, without requiring the adapter to eliminate these two.
+    // The adapter keeps a boxed operation and one completion channel for each operation. Prevent additional allocations, including a separate shared abandonment flag, without requiring the adapter to eliminate these two.
     assert!(
         allocations.count_total <= REPETITIONS * 3 * 2,
         "{allocations:?}"
@@ -188,10 +188,11 @@ fn pending_capacity_and_drain_waits_do_not_allocate_and_unregister_on_drop() {
         block_on(pool.spawn(move || released.recv_timeout(TIMEOUT).unwrap(), &NEVER)).unwrap();
     let cancellation = Cancellation::new();
 
-    // Measure only waiter polling and destruction on this thread, not worker jobs.
+    // Measure only waiter polling and destruction on this thread, not worker operations.
     let allocations = allocation_counter::measure(|| {
         for _ in 0..16 {
-            let mut admission = pin!(pool.spawn(|| panic!("unadmitted job ran"), &cancellation));
+            let mut admission =
+                pin!(pool.spawn(|| panic!("unadmitted operation ran"), &cancellation));
             let mut drain = pin!(pool.drain());
             for _ in 0..2 {
                 assert!(
@@ -238,7 +239,7 @@ fn submitted_jobs_survive_abandonment_and_shutdown_with_bounded_admission() {
     let submitted = block_on(pool.submit(move || completed.send(()).unwrap())).unwrap();
     // Dropping a cleanup result cannot abandon execution, even while it remains queued.
     drop(submitted);
-    let mut waiting = Box::pin(pool.submit(|| panic!("unadmitted job must not run")));
+    let mut waiting = Box::pin(pool.submit(|| panic!("unadmitted operation must not run")));
     assert!(block_on(poll_once(&mut waiting)).is_none());
     let mut drained = Box::pin(pool.drain());
     assert!(block_on(poll_once(&mut drained)).is_none());
@@ -519,7 +520,8 @@ fn shutdown_catches_capture_destructor_panics_and_cancels_other_queued_jobs() {
         dropped,
     };
     let second = block_on(pool.spawn(move || drop(captured), &NEVER)).unwrap();
-    let third = block_on(pool.spawn(|| panic!("queued job ran after shutdown"), &NEVER)).unwrap();
+    let third =
+        block_on(pool.spawn(|| panic!("queued operation ran after shutdown"), &NEVER)).unwrap();
     let mut waiting = pin!(pool.spawn(|| (), &NEVER));
     assert!(block_on(poll_once(waiting.as_mut())).is_none());
     pool.close();
@@ -773,7 +775,7 @@ fn forgetting_an_accepted_completion_can_leak_storage_but_does_not_block_retirem
         std::mem::forget(completion);
         pool.drain().await;
         assert!(buffers.try_acquire().is_none());
-        // The forgotten completion still owns the returned input. Capacity belongs to live jobs, not result collection.
+        // The forgotten completion still owns the returned input. Capacity belongs to live operations, not result collection.
         assert_eq!(pool.execute((), &NEVER, |_| Ok(42)).await.0.unwrap(), 42);
     });
 }

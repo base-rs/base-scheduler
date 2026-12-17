@@ -7,7 +7,7 @@ use base_scheduler::Blocking;
 pub trait BlockingFixture {
     /// Service being tested.
     type Scheduler: Blocking;
-    /// Holding every worker prevents queued jobs from starting. Dropping the guard releases them even during unwinding.
+    /// Holding every worker prevents queued blocking operations from starting. Dropping the guard releases them even during unwinding.
     type Guard;
     fn scheduler(&self) -> &Self::Scheduler;
     /// Hold every worker at an execution boundary, leaving exactly one admission slot available.

@@ -146,7 +146,7 @@ So locality remains the steady-state design, and its cost must stay within the a
   - running rescued tasks when no worker is idle (rescue still wakes root futures in that case);
   - the Tokio adapter;
   - progress of the standalone `async-io` fallback, which is the only readiness path on Windows, illumos, Solaris and Redox;
-  - files, resolution and blocking jobs, which already run on independent pools.
+  - files, resolution and blocking operations, which already run on independent pools.
 
 ## Validation
 
