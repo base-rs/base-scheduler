@@ -298,7 +298,7 @@ fn serve(backend: &str, workers: usize, workload: Workload, sockets: Vec<TcpStre
             let (selector, drivers) = crate::setup("io_uring selector", || {
                 IoUringSelector::with_workers(
                     IoUringOptions {
-                        capacity: (sockets.len() * 2).max(256),
+                        request_count_limit: (sockets.len() * 2).max(256),
                         ..Default::default()
                     },
                     workers,

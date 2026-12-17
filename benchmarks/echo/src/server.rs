@@ -501,7 +501,7 @@ pub(crate) fn run(backend: &str, workers: usize, connections: usize) -> Result<(
             use base_scheduler_native::{NativeExecutorOptions, NativeScheduler};
             let (selector, drivers) = IoUringSelector::with_workers(
                 IoUringOptions {
-                    capacity: connections.saturating_mul(2).max(256),
+                    request_count_limit: connections.saturating_mul(2).max(256),
                     ..Default::default()
                 },
                 workers,

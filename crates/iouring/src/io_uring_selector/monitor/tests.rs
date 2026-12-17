@@ -62,7 +62,7 @@ impl IoUringSelector {
 fn options() -> IoUringOptions {
     IoUringOptions {
         entries: 8,
-        capacity: 8,
+        request_count_limit: 8,
         ..Default::default()
     }
 }
@@ -682,7 +682,7 @@ fn driver_abandonment_notifies_active_queued_and_submission_space_waiters() {
     for turns in [0, 1, 2] {
         let (selector, mut driver) = IoUringSelector::new(IoUringOptions {
             entries: 1,
-            capacity: 1,
+            request_count_limit: 1,
             ..Default::default()
         })
         .unwrap();
@@ -714,7 +714,7 @@ fn driver_abandonment_notifies_active_queued_and_submission_space_waiters() {
 #[test]
 fn registrations_do_not_consume_transient_operation_capacity() {
     let (selector, driver) = IoUringSelector::new(IoUringOptions {
-        capacity: 1,
+        request_count_limit: 1,
         ..options()
     })
     .unwrap();

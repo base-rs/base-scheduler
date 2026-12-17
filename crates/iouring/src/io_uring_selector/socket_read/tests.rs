@@ -43,7 +43,7 @@ fn drive<F: Future>(
 fn repeated_owned_reads_reuse_request_and_completion_storage_without_allocations() {
     let (selector, driver) = IoUringSelector::new(IoUringOptions {
         entries: 8,
-        capacity: 8,
+        request_count_limit: 8,
         ..Default::default()
     })
     .unwrap();

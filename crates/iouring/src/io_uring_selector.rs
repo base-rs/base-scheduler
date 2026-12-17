@@ -481,8 +481,8 @@ impl IoUringSelector {
         workers: usize,
     ) -> io::Result<(Self, Vec<IoUringDriver>)> {
         if options.entries == 0
-            || options.capacity == 0
-            || options.capacity >= CAPACITY_CLOSED
+            || options.request_count_limit == 0
+            || options.request_count_limit >= CAPACITY_CLOSED
             || workers == 0
         {
             return Err(io::Error::new(
@@ -555,7 +555,7 @@ impl IoUringSelector {
         let capacity = Arc::new(Capacity {
             state: AtomicUsize::new(0),
             available: CompletionEvent::new(),
-            limit: options.capacity,
+            limit: options.request_count_limit,
         });
         let controller = Arc::new(Controller {
             worker,
