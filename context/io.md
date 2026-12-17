@@ -27,7 +27,7 @@ Readers create default pool storage lazily for owned reception. Borrowed-only us
 
 Parse while a chunk is uniquely writable when mutation is useful. Freeze it before retaining immutable views. Completed frames wholly inside one chunk can retain ranges; copy or assemble only the incomplete frame crossing chunks when contiguous records are required. A small long-lived view can pin an entire slot, so selective copying can improve memory use. Framing, decryption, and compaction belong to the protocol.
 
-Budget for application-held views and in-flight operations. Bound packet tasks and retained frames; holding every slot while awaiting another read prevents progress. `BufferPoolOptions::buffers` is the exact shared count, independent of worker count, and exhaustion backpressures rather than growing. Do not depend on worker-local allocation or a particular recycling order.
+Budget for application-held views and in-flight operations. Bound packet tasks and retained frames; holding every slot while awaiting another read prevents progress. `BufferPoolOptions::buffer_count` is the exact shared count, independent of worker count, and exhaustion backpressures rather than growing. Do not depend on worker-local allocation or a particular recycling order.
 
 ## Preserve output ordering
 

@@ -12,7 +12,7 @@ pub async fn bounded<S: BufferPooling>(scheduler: &S) {
         ..BufferPoolOptions::new(2, 257)
     };
     let pool = scheduler.buffer_pool(options).unwrap();
-    assert_eq!(pool.capacity(), options.buffers);
+    assert_eq!(pool.capacity(), options.buffer_count);
     assert_eq!(pool.buffer_size(), options.buffer_size);
     assert!(pool.alignment() >= options.alignment);
     let mut first = pool.try_acquire().unwrap();

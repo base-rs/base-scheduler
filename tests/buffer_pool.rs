@@ -271,7 +271,7 @@ fn pool_contract_preserves_alignment_prefixes_and_shared_capacity() {
 
 #[test]
 fn invalid_alignment_and_unrepresentable_padded_capacity_are_rejected() {
-    for (buffers, buffer_size, alignment) in [
+    for (buffer_count, buffer_size, alignment) in [
         (1, 8, 0),
         (1, 8, 3),
         (0, 8, 4096),
@@ -282,7 +282,7 @@ fn invalid_alignment_and_unrepresentable_padded_capacity_are_rejected() {
         (usize::MAX, 8, 4096),
     ] {
         assert!(matches!(HeapBufferPool::with_options(BufferPoolOptions {
-            buffers, buffer_size, alignment,
+            buffer_count, buffer_size, alignment,
         }), Err(error) if error.kind() == std::io::ErrorKind::InvalidInput));
     }
 }
