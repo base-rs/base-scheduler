@@ -140,12 +140,12 @@ fn smoke_with(backend: &str, rate: &[&str]) {
         for field in [
             "paced_send_delay_p50_us",
             "paced_send_delay_p99_us",
-            "paced_send_delay_max_us",
+            "paced_send_delay_maximum_us",
         ] {
             assert!(stats[field].as_f64().unwrap() >= 0.0, "{field}");
         }
     } else {
-        assert!(stats["paced_send_delay_max_us"].is_null());
+        assert!(stats["paced_send_delay_maximum_us"].is_null());
     }
     server.finish(true);
     let rest = recv

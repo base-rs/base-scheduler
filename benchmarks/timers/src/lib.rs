@@ -283,7 +283,7 @@ pub fn with_overshoot(sample: Sample, mut overshoot: Vec<u64>) -> Sample {
     [
         ("overshoot_p50", 0.5),
         ("overshoot_p99", 0.99),
-        ("overshoot_max", 1.0),
+        ("overshoot_maximum", 1.0),
     ]
     .into_iter()
     .filter_map(|(name, quantile)| {

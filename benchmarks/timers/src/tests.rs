@@ -546,7 +546,7 @@ fn overshoot_reports_order_statistics_of_the_expiries() {
         [
             ("overshoot_p50", quantile(0.5, 50.0)),
             ("overshoot_p99", quantile(0.99, 99.0)),
-            ("overshoot_max", quantile(1.0, 100.0)),
+            ("overshoot_maximum", quantile(1.0, 100.0)),
         ]
     );
 }
