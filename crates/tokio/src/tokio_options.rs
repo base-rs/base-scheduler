@@ -6,15 +6,15 @@
 pub struct TokioOptions {
     /// Number of blocking threads, started together on first blocking use. Must be nonzero.
     pub blocking_thread_count: usize,
-    /// Maximum admitted jobs, including queued and running work. Must be nonzero.
-    pub capacity: usize,
+    /// Maximum admitted blocking operations, queued and running. Must be nonzero.
+    pub blocking_operation_count_limit: usize,
 }
 
 impl Default for TokioOptions {
     fn default() -> Self {
         Self {
             blocking_thread_count: 4,
-            capacity: 64,
+            blocking_operation_count_limit: 64,
         }
     }
 }

@@ -49,7 +49,7 @@ impl TokioScheduler {
         runtime: tokio::runtime::Handle,
         options: TokioOptions,
     ) -> io::Result<Self> {
-        if options.blocking_thread_count == 0 || options.capacity == 0 {
+        if options.blocking_thread_count == 0 || options.blocking_operation_count_limit == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "thread count and capacity must be nonzero",
@@ -63,7 +63,7 @@ impl TokioScheduler {
             work: BlockingPool::new(options),
             cleanup: BlockingPool::new(TokioOptions {
                 blocking_thread_count: 1,
-                capacity: options.capacity,
+                blocking_operation_count_limit: options.blocking_operation_count_limit,
             }),
             #[cfg(test)]
             timers: Default::default(),

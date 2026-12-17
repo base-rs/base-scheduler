@@ -181,7 +181,12 @@ fn advice_waiting_for_capacity_can_be_abandoned_and_closed_admission_reports_err
         // Fill cleanup admission without involving the ordinary I/O workers.
         let (gate, started, release) = test_support::Gate::new();
         let mut jobs = Vec::new();
-        for index in 0..fixture.scheduler.cleanup.options.capacity {
+        for index in 0..fixture
+            .scheduler
+            .cleanup
+            .options
+            .blocking_operation_count_limit
+        {
             let gate = Arc::clone(&gate);
             jobs.push(
                 fixture

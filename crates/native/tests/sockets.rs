@@ -49,7 +49,7 @@ fn scheduler() -> NativeScheduler {
     NativeScheduler::with_options(NativeOptions {
         workers: 1,
         blocking_thread_count: 1,
-        capacity: 1,
+        blocking_operation_count_limit: 1,
         ..Default::default()
     })
     .unwrap()

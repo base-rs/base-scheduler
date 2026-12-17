@@ -265,7 +265,7 @@ impl BlockingPool {
                 if state.closed {
                     return Err(BlockingError::SchedulerClosed);
                 }
-                if state.outstanding < self.options.capacity {
+                if state.outstanding < self.options.blocking_operation_count_limit {
                     // Initialize without the queue lock: startup failure closes the pool.
                     if self.started.get().is_none() {
                         drop(state);
@@ -289,7 +289,7 @@ impl BlockingPool {
         // Capacity or closure may have changed since admission observed a full pool.
         {
             let state = self.shared.state.lock().unwrap();
-            if state.closed || state.outstanding < self.options.capacity {
+            if state.closed || state.outstanding < self.options.blocking_operation_count_limit {
                 return;
             }
         }

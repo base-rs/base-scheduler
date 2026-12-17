@@ -55,7 +55,7 @@ impl ReadinessSelector {
 
     /// Configure lazy I/O and signal service startup. Worker count and capacity must be nonzero.
     pub fn with_options(options: SelectorOptions) -> io::Result<Self> {
-        if options.blocking_thread_count == 0 || options.capacity == 0 {
+        if options.blocking_thread_count == 0 || options.blocking_operation_count_limit == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "worker counts and capacities must be nonzero",
@@ -76,7 +76,7 @@ impl ReadinessSelector {
             work: BlockingPool::new(options),
             cleanup: BlockingPool::new(SelectorOptions {
                 blocking_thread_count: 1,
-                capacity: options.capacity,
+                blocking_operation_count_limit: options.blocking_operation_count_limit,
             }),
         })
     }

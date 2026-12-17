@@ -86,7 +86,7 @@ fn files_move_between_threads_and_compatible_scheduler_instances() {
             let second = NativeScheduler::with_options(NativeOptions {
                 workers: 1,
                 blocking_thread_count: 1,
-                capacity: 1,
+                blocking_operation_count_limit: 1,
                 ..Default::default()
             })
             .unwrap();
@@ -219,7 +219,7 @@ fn run_queue(test: impl AsyncFnOnce(&QueueFixture) + Send + 'static) {
             NativeScheduler::with_options(NativeOptions {
                 workers: 1,
                 blocking_thread_count: 1,
-                capacity: 2,
+                blocking_operation_count_limit: 2,
                 ..Default::default()
             })
             .unwrap(),
@@ -337,7 +337,7 @@ fn queue_conformance_rejects_cancellation_capacity_and_handle_ownership_violatio
             native: NativeScheduler::with_options(NativeOptions {
                 workers: 1,
                 blocking_thread_count: 1,
-                capacity: 2,
+                blocking_operation_count_limit: 2,
                 ..Default::default()
             })
             .unwrap(),

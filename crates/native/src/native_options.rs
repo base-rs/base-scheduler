@@ -8,8 +8,8 @@ pub struct NativeOptions {
     pub workers: usize,
     /// Number of blocking threads, started together on first blocking use. Must be nonzero.
     pub blocking_thread_count: usize,
-    /// Maximum admitted blocking jobs, including queued and running work. Must be nonzero.
-    pub capacity: usize,
+    /// Maximum admitted blocking operations, queued and running. Must be nonzero.
+    pub blocking_operation_count_limit: usize,
     /// Reserve at least this many simultaneous timer registrations per worker. Must be nonzero. A full owning queue returns `WouldBlock`; spare capacity on other workers is not borrowed.
     pub timer_capacity: usize,
     /// Rescue timers stranded behind a stuck worker; see `NativeExecutorOptions::stall_rescue`. Enabled by default.
@@ -20,7 +20,7 @@ impl Default for NativeOptions {
         Self {
             workers: std::thread::available_parallelism().map_or(1, usize::from),
             blocking_thread_count: 4,
-            capacity: 64,
+            blocking_operation_count_limit: 64,
             timer_capacity: 1024,
             stall_rescue: true,
         }

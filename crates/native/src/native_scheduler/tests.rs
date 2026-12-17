@@ -6,11 +6,11 @@ use base_scheduler::TaskError;
 use futures_lite::future::block_on;
 use std::{sync::Arc, task::Poll};
 
-fn scheduler(capacity: usize) -> NativeScheduler {
+fn scheduler(blocking_operation_count_limit: usize) -> NativeScheduler {
     NativeScheduler::with_options(NativeOptions {
         workers: 1,
         blocking_thread_count: 1,
-        capacity,
+        blocking_operation_count_limit,
         ..Default::default()
     })
     .unwrap()

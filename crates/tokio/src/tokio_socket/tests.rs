@@ -573,7 +573,7 @@ fn established_stream_empty_reads_do_not_require_reactor_progress() {
         runtime.handle().clone(),
         crate::TokioOptions {
             blocking_thread_count: 1,
-            capacity: 4,
+            blocking_operation_count_limit: 4,
         },
     )
     .unwrap();
@@ -662,7 +662,7 @@ fn datagrams_preserve_direct_syscall_behavior() {
         runtime.handle().clone(),
         crate::TokioOptions {
             blocking_thread_count: 1,
-            capacity: 4,
+            blocking_operation_count_limit: 4,
         },
     )
     .unwrap();
@@ -705,7 +705,7 @@ fn urgent_tcp_boundary_keeps_trailing_bytes_readable() {
         runtime.handle().clone(),
         crate::TokioOptions {
             blocking_thread_count: 1,
-            capacity: 4,
+            blocking_operation_count_limit: 4,
         },
     )
     .unwrap();
@@ -1033,7 +1033,7 @@ fn urgent_tcp_boundary_keeps_trailing_bytes_readable_without_oob_support() {
         runtime.handle().clone(),
         crate::TokioOptions {
             blocking_thread_count: 1,
-            capacity: 4,
+            blocking_operation_count_limit: 4,
         },
     )
     .unwrap();

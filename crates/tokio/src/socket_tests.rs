@@ -38,7 +38,7 @@ fn run(test: impl FnOnce() + Send + 'static) {
 fn scheduler() -> TokioScheduler {
     with_options(TokioOptions {
         blocking_thread_count: 1,
-        capacity: 1,
+        blocking_operation_count_limit: 1,
     })
     .unwrap()
 }

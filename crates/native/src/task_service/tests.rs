@@ -60,7 +60,7 @@ fn scoped_scheduler() -> NativeScheduler {
     NativeScheduler::with_options(crate::NativeOptions {
         workers: 2,
         blocking_thread_count: 1,
-        capacity: 4,
+        blocking_operation_count_limit: 4,
         ..Default::default()
     })
     .unwrap()
@@ -202,7 +202,7 @@ fn worker_startup_failures_are_reported() {
             NativeScheduler::with_options(crate::NativeOptions {
                 workers: 2,
                 blocking_thread_count: 2,
-                capacity: 1,
+                blocking_operation_count_limit: 1,
                 ..Default::default()
             })
             .is_err()

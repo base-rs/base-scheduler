@@ -89,7 +89,7 @@ fn files_move_between_threads_and_compatible_scheduler_instances() {
             let first = with_options(TokioOptions::default()).unwrap();
             let second = with_options(TokioOptions {
                 blocking_thread_count: 1,
-                capacity: 1,
+                blocking_operation_count_limit: 1,
             })
             .unwrap();
             let directory = tempfile::tempdir().unwrap();
@@ -212,7 +212,7 @@ fn run_queue(test: impl AsyncFnOnce(&QueueFixture) + Send + 'static) {
         let fixture = QueueFixture(
             with_options(TokioOptions {
                 blocking_thread_count: 1,
-                capacity: 2,
+                blocking_operation_count_limit: 2,
             })
             .unwrap(),
         );

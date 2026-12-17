@@ -53,7 +53,7 @@ use base_scheduler_selector::{ReadinessSelector, SelectorOptions};
 
 let selector = ReadinessSelector::with_options(SelectorOptions {
     blocking_thread_count: 2,
-    capacity: 128,
+    blocking_operation_count_limit: 128,
 })?;
 let scheduler = NativeScheduler::with_selector(selector, NativeExecutorOptions {
     workers: 2,

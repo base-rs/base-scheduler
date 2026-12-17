@@ -9,10 +9,10 @@ use std::{
 };
 
 const TIMEOUT: Duration = Duration::from_secs(10);
-fn scheduler(capacity: usize) -> TokioScheduler {
+fn scheduler(blocking_operation_count_limit: usize) -> TokioScheduler {
     crate::test_support::with_options(crate::TokioOptions {
         blocking_thread_count: 1,
-        capacity,
+        blocking_operation_count_limit,
     })
     .unwrap()
 }
@@ -421,7 +421,7 @@ fn native_cleanup_failure_is_reported_by_each_cleanup_operation() {
         ));
         scheduler.cleanup = crate::blocking_pool::BlockingPool::new(crate::TokioOptions {
             blocking_thread_count: 1,
-            capacity: 1,
+            blocking_operation_count_limit: 1,
         });
         scheduler.cleanup.fail_start_at = Some(0);
         let error = match operation {
