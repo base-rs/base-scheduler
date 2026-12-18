@@ -198,7 +198,7 @@ impl Drop for CountDrop {
 }
 
 #[test]
-fn a_handed_off_waiter_is_woken_once_when_its_operation_finishes() {
+fn a_handed_off_waiter_takes_its_handle_when_its_operation_starts() {
     use std::task::Context;
 
     let pool = BlockingPool::new(1, 1);
@@ -216,20 +216,21 @@ fn a_handed_off_waiter_is_woken_once_when_its_operation_finishes() {
     let (wakes, waker) = CountWakes::new();
     let mut context = Context::from_waker(&waker);
     assert!(admission.as_mut().poll(&mut context).is_pending());
-    release.send(()).unwrap();
-    start.recv_timeout(TIMEOUT).unwrap();
-    // The hand-off started the operation without waking its caller.
     assert_eq!(wakes.count(), 0);
-    finish.send(()).unwrap();
+    release.send(()).unwrap();
+    // The hand-off wakes the waiter once, as the operation starts, while it is still running.
+    start.recv_timeout(TIMEOUT).unwrap();
     wakes.wait_for(1);
     let Poll::Ready(Ok(mut handle)) = admission.as_mut().poll(&mut context) else {
         panic!("a woken waiter takes its handle");
     };
-    // The handle is already finished.
-    assert!(matches!(
-        Pin::new(&mut handle).poll(&mut Context::from_waker(Waker::noop())),
-        Poll::Ready(Ok(42))
-    ));
+    assert!(
+        Pin::new(&mut handle)
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending()
+    );
+    finish.send(()).unwrap();
+    assert_eq!(block_on(handle).unwrap(), 42);
     assert_eq!(wakes.count(), 1);
     block_on(running).unwrap();
 }
@@ -399,7 +400,6 @@ fn immediate_admission_and_empty_drain_need_no_listeners_or_allocations() {
             Job {
                 run: Box::new(|_| {}),
                 submitted: false,
-                waker: None,
             },
             (),
         )

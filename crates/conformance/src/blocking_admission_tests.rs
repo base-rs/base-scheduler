@@ -26,6 +26,9 @@ macro_rules! blocking_admission_tests {
             dropping_the_admission_after_the_start_never_interrupts => |fixture| {
                 $crate::blocking::dropping_the_admission_after_the_start_never_interrupts(fixture).await;
             },
+            a_waiting_operation_can_wait_for_its_caller => |fixture| {
+                $crate::blocking::a_waiting_operation_can_wait_for_its_caller(fixture).await;
+            },
         }
     };
 }

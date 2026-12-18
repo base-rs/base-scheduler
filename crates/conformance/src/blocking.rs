@@ -94,7 +94,7 @@ pub async fn panic_payload<S: Blocking>(scheduler: &S) {
     assert_eq!(*payload.downcast::<String>().unwrap(), "conformance panic");
 }
 
-/// Check that admission waits at the bound, can be cancelled while it waits, admits a waiting operation once a held one finishes, admits waiting operations in order, admits none that was cancelled or dropped, and never interrupts an operation once it has started.
+/// Check that admission waits at the bound, can be cancelled while it waits, admits a waiting operation once a held one finishes, admits waiting operations in order, admits none that was cancelled or dropped, never interrupts an operation once it has started, and returns the handle of a waiting operation as it starts.
 pub async fn admission<F: BlockingFixture>(fixture: &F) {
     waiting_admission_is_cancellable(fixture).await;
     waiting_admission_starts_after_an_operation_finishes(fixture).await;
@@ -102,6 +102,7 @@ pub async fn admission<F: BlockingFixture>(fixture: &F) {
     cancelled_and_dropped_waiters_leave_the_line(fixture).await;
     cancelling_after_the_start_returns_the_handle(fixture).await;
     dropping_the_admission_after_the_start_never_interrupts(fixture).await;
+    a_waiting_operation_can_wait_for_its_caller(fixture).await;
 }
 
 /// With every operation the backend admits running, a further submission waits; cancelling it returns `BlockingError::Cancelled` and never runs its closure.
@@ -235,4 +236,21 @@ pub async fn dropping_the_admission_after_the_start_never_interrupts<F: Blocking
     drop(waiting);
     release.send(()).unwrap();
     finish.await.unwrap();
+}
+
+/// A call that waited in line returns its handle as its operation starts, so an operation that waits for its caller, here on a channel the caller sends to once it has the handle, completes.
+pub async fn a_waiting_operation_can_wait_for_its_caller<F: BlockingFixture>(fixture: &F) {
+    let scheduler = fixture.scheduler();
+    let guard = fixture.hold_workers().await;
+    let never = Cancellation::never();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let mut waiting = std::pin::pin!(scheduler.spawn_blocking(
+        move || receiver.recv_timeout(std::time::Duration::from_secs(10)),
+        &never
+    ));
+    assert!(poll_once(waiting.as_mut()).await.is_none());
+    drop(guard);
+    let handle = waiting.await.unwrap();
+    sender.send(7).unwrap();
+    assert_eq!(handle.await.unwrap(), Ok(7));
 }

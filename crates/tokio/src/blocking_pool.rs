@@ -10,6 +10,7 @@ use std::future::{Future, poll_fn};
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::task::{Poll, Waker};
 use std::thread;
@@ -27,11 +28,9 @@ enum Start {
 struct Job {
     run: Box<dyn FnOnce(Start) + Send + 'static>,
     submitted: bool,
-    /// The waker of an admission that waited in line, woken once, after the job runs or is discarded, so that its waiter is not woken at the start as well.
-    waker: Option<Waker>,
 }
 
-/// An admission waiting for an operation to finish. It holds its job, so the thread that finishes an operation takes the oldest waiter's job directly and the pool never idles while one waits. The waiter is not woken when its job starts, only once it finishes: until then its caller could do nothing with the handle, as a running operation cannot be interrupted.
+/// An admission waiting for an operation to finish. It holds its job, so the thread that finishes an operation takes the oldest waiter's job directly, starts it, and wakes the waiter, and the pool never idles while one waits.
 struct Waiter {
     identifier: u64,
     job: Job,
@@ -78,6 +77,8 @@ struct Shared {
     work: Condvar,
     /// Notified when the last outstanding operation finishes, for `drain`.
     capacity: Event,
+    /// One more than the identifier of the newest waiter handed a place, so that a woken waiter learns it was admitted without the lock. Waiters leave the line in order, and only a waiter withdraws itself, so every waiter below this that has not withdrawn was handed a place.
+    handed_off: AtomicU64,
 }
 
 /// A scheduler-owned service, independent of its future workers and I/O selector.
@@ -91,7 +92,7 @@ pub(crate) struct BlockingPool {
 }
 
 impl BlockingPool {
-    /// A pool of `thread_count` threads, started together on first use, that admits at most `operation_count_limit` operations, queued and running. Further admissions wait in first-in-first-out order, and a finishing operation hands its place to the oldest, whose admission completes once its job has run. Where the limit equals the thread count, as for blocking work, the job starts at the hand-off; in the cleanup pool it may first wait in the queue.
+    /// A pool of `thread_count` threads, started together on first use, that admits at most `operation_count_limit` operations, queued and running. Further admissions wait in first-in-first-out order, and a finishing operation hands its place to the oldest.
     pub(crate) fn new(thread_count: usize, operation_count_limit: usize) -> Self {
         let capacity = Event::new();
         // Waiting uses inline listeners; initialize their shared state during setup.
@@ -107,6 +108,7 @@ impl BlockingPool {
                 }),
                 work: Condvar::new(),
                 capacity,
+                handed_off: AtomicU64::new(0),
             }),
             thread_count,
             operation_count_limit,
@@ -177,7 +179,6 @@ impl BlockingPool {
                         operation.run(cancelled)
                     }),
                     submitted: false,
-                    waker: None,
                 },
                 BlockingTask { result },
             )
@@ -209,7 +210,6 @@ impl BlockingPool {
                         }
                     }),
                     submitted: true,
-                    waker: None,
                 },
                 result,
             )
@@ -276,7 +276,6 @@ impl BlockingPool {
                 let (completion, result) = oneshot::channel();
                 let job = Job {
                     submitted: true,
-                    waker: None,
                     run: Box::new(move |start| {
                         if let Start::Withdraw = start {
                             // Return the input to the waiter, which reports its own admission error in place of this one.
@@ -320,78 +319,105 @@ impl BlockingPool {
         cancellation: &Cancellation,
         make_job: impl FnOnce() -> (Job, Output),
     ) -> Result<Output, (BlockingError, Option<Output>)> {
-        let (identifier, result) = loop {
-            if cancellation.is_cancelled() {
-                return Err((BlockingError::Cancelled, None));
-            }
-            let mut state = self.shared.state.lock().unwrap();
-            if state.closed {
-                return Err((BlockingError::SchedulerClosed, None));
-            }
-            if state.outstanding < self.operation_count_limit {
-                // Initialize without the queue lock: startup failure closes the pool.
-                if self.started.get().is_none() {
+        let mut make_job = Some(make_job);
+        // Once the call joins the line: its place, and the output it returns when admitted.
+        let mut waiting: Option<(Waiting<'_>, Output)> = None;
+        let mut cancelled = pin!(None);
+        poll_fn(|context| {
+            loop {
+                let Some((place, _)) = &waiting else {
+                    if cancellation.is_cancelled() {
+                        return Poll::Ready(Err((BlockingError::Cancelled, None)));
+                    }
+                    let mut state = self.shared.state.lock().unwrap();
+                    if state.closed {
+                        return Poll::Ready(Err((BlockingError::SchedulerClosed, None)));
+                    }
+                    if state.outstanding < self.operation_count_limit {
+                        // Initialize without the queue lock: startup failure closes the pool.
+                        if self.started.get().is_none() {
+                            drop(state);
+                            if let Err(error) = self.start() {
+                                return Poll::Ready(Err((error, None)));
+                            }
+                            continue;
+                        }
+                        let (job, result) = make_job.take().expect("admission makes one job")();
+                        state.outstanding += 1;
+                        state.queue.push_back(job);
+                        drop(state);
+                        self.shared.work.notify_one();
+                        return Poll::Ready(Ok(result));
+                    }
+                    // Join the line holding the job and this waker, in one lock, so that the thread that finishes an operation can start the job and wake this call.
+                    let (job, result) = make_job.take().expect("admission makes one job")();
+                    let identifier = state.next_waiter;
+                    state.next_waiter += 1;
+                    state.waiters.push_back(Waiter {
+                        identifier,
+                        job,
+                        waker: Some(context.waker().clone()),
+                    });
                     drop(state);
-                    self.start().map_err(|error| (error, None))?;
+                    waiting = Some((
+                        Waiting {
+                            shared: &self.shared,
+                            identifier,
+                            waiting: true,
+                        },
+                        result,
+                    ));
+                    cancelled.set(Some(cancellation.cancelled()));
+                    let cancelled = cancelled.as_mut().as_pin_mut().unwrap();
+                    if cancelled.poll(context).is_pending() {
+                        return Poll::Pending;
+                    }
                     continue;
-                }
-                let (job, result) = make_job();
-                state.outstanding += 1;
-                state.queue.push_back(job);
-                drop(state);
-                self.shared.work.notify_one();
-                return Ok(result);
-            }
-            // Wait in line holding the job, so the thread that finishes an operation can start it at once.
-            let (job, result) = make_job();
-            let identifier = state.next_waiter;
-            state.next_waiter += 1;
-            state.waiters.push_back(Waiter {
-                identifier,
-                job,
-                waker: None,
-            });
-            break (identifier, result);
-        };
-        let mut waiting = Waiting {
-            shared: &self.shared,
-            identifier,
-            waiting: true,
-        };
-        let mut cancelled = pin!(cancellation.cancelled());
-        let withdrawn = poll_fn(|context| {
-            let cancel = cancelled.as_mut().poll(context).is_ready();
-            let mut state = self.shared.state.lock().unwrap();
-            let Some(index) = state.waiter(identifier) else {
-                // A finishing operation handed its place to this waiter and queued its job, which has started; it wakes this waiter once it finishes, but an earlier poll, such as on cancellation, takes the handle now.
-                return Poll::Ready(None);
-            };
-            if cancel || state.closed {
-                let waiter = state.waiters.remove(index).unwrap();
-                let error = if cancel {
-                    BlockingError::Cancelled
-                } else {
-                    BlockingError::SchedulerClosed
                 };
-                return Poll::Ready(Some((waiter.job, error)));
+                if place.handed_off() {
+                    let (mut place, result) = waiting.take().unwrap();
+                    place.waiting = false;
+                    return Poll::Ready(Ok(result));
+                }
+                // Woken by cancellation, closure, or spuriously: check the line under the lock.
+                let identifier = place.identifier;
+                let cancel = cancelled
+                    .as_mut()
+                    .as_pin_mut()
+                    .unwrap()
+                    .poll(context)
+                    .is_ready();
+                let mut state = self.shared.state.lock().unwrap();
+                let Some(index) = state.waiter(identifier) else {
+                    // Handed a place after the check above.
+                    drop(state);
+                    let (mut place, result) = waiting.take().unwrap();
+                    place.waiting = false;
+                    return Poll::Ready(Ok(result));
+                };
+                if cancel || state.closed {
+                    let waiter = state.waiters.remove(index).unwrap();
+                    drop(state);
+                    let (mut place, result) = waiting.take().unwrap();
+                    place.waiting = false;
+                    let error = if cancel {
+                        BlockingError::Cancelled
+                    } else {
+                        BlockingError::SchedulerClosed
+                    };
+                    // Withdraw outside the lock: the job's captures may reenter the scheduler.
+                    (waiter.job.run)(Start::Withdraw);
+                    return Poll::Ready(Err((error, Some(result))));
+                }
+                let waker = &mut state.waiters[index].waker;
+                match waker {
+                    Some(waker) => waker.clone_from(context.waker()),
+                    None => *waker = Some(context.waker().clone()),
+                }
+                return Poll::Pending;
             }
-            let waker = &mut state.waiters[index].waker;
-            match waker {
-                Some(waker) => waker.clone_from(context.waker()),
-                None => *waker = Some(context.waker().clone()),
-            }
-            Poll::Pending
         })
-        .await;
-        waiting.waiting = false;
-        match withdrawn {
-            None => Ok(result),
-            Some((job, error)) => {
-                // Withdraw outside the lock: the job's captures may reenter the scheduler.
-                (job.run)(Start::Withdraw);
-                Err((error, Some(result)))
-            }
-        }
+        .await
     }
 
     pub(crate) async fn drain(&self) {
@@ -431,15 +457,10 @@ impl BlockingPool {
         self.shared.capacity.notify(usize::MAX);
         self.shared.work.notify_all();
         // Destroy closures and wake their result waiters outside the queue lock. Destructors may reenter the scheduler or panic.
-        for mut job in queue {
-            let waker = job.waker.take();
+        for job in queue {
             crate::panic::discard(job);
             self.shared.state.lock().unwrap().outstanding -= 1;
             self.shared.capacity.notify(usize::MAX);
-            // An admitted waiter resolves to its handle, which reports the discarded job as cancelled.
-            if let Some(waker) = waker {
-                crate::panic::contain(|| waker.wake());
-            }
         }
     }
 }
@@ -451,9 +472,15 @@ struct Waiting<'a> {
     waiting: bool,
 }
 
+impl Waiting<'_> {
+    fn handed_off(&self) -> bool {
+        self.shared.handed_off.load(Ordering::Acquire) > self.identifier
+    }
+}
+
 impl Drop for Waiting<'_> {
     fn drop(&mut self) {
-        if !self.waiting {
+        if !self.waiting || self.handed_off() {
             return;
         }
         let job = {
@@ -475,49 +502,60 @@ impl Drop for BlockingPool {
 }
 
 fn work(shared: Arc<Shared>) {
+    let mut finished = false;
     loop {
-        let job = {
+        // Retire the finished operation and take the next in one lock.
+        let (job, admitted, drained, closed) = {
             let mut state = shared.state.lock().unwrap();
-            loop {
-                if let Some(job) = state.queue.pop_front() {
-                    break job;
+            let (mut admitted, mut drained) = (None, false);
+            if std::mem::take(&mut finished) {
+                let waiter = if state.closed {
+                    None
+                } else {
+                    state.waiters.pop_front()
+                };
+                match waiter {
+                    // Hand this operation's place to the oldest waiter: its job runs next, and the count stays.
+                    Some(waiter) => {
+                        shared
+                            .handed_off
+                            .store(waiter.identifier + 1, Ordering::Release);
+                        state.queue.push_back(waiter.job);
+                        admitted = waiter.waker;
+                    }
+                    None => {
+                        state.outstanding -= 1;
+                        drained = state.outstanding == 0;
+                    }
                 }
-                if state.closed {
-                    return;
+            }
+            let job = loop {
+                if let Some(job) = state.queue.pop_front() {
+                    break Some(job);
+                }
+                // Notify outside the lock before sleeping.
+                if state.closed || drained {
+                    break None;
                 }
                 state = wait(&shared.work, state);
-            }
-        };
-        // Catch abandoned-result and capture destructor panics as well as user execution panics, so capacity is always returned and the worker survives.
-        let Job { run, waker, .. } = job;
-        crate::panic::contain(|| run(Start::Run));
-        let drained = {
-            let mut state = shared.state.lock().unwrap();
-            let waiter = if state.closed {
-                None
-            } else {
-                state.waiters.pop_front()
             };
-            match waiter {
-                // Hand this operation's place to the oldest waiter: its job runs next, and the count stays. The waiter is woken when the job finishes, not now.
-                Some(waiter) => {
-                    let mut job = waiter.job;
-                    job.waker = waiter.waker;
-                    state.queue.push_back(job);
-                    false
-                }
-                None => {
-                    state.outstanding -= 1;
-                    state.outstanding == 0
-                }
-            }
+            (job, admitted, drained, state.closed)
         };
-        // The finished job's waiter, if it waited in line, takes its handle with the result already delivered.
-        if let Some(waker) = waker {
+        // The handed-off waiter takes its handle as its job starts.
+        if let Some(waker) = admitted {
             crate::panic::contain(|| waker.wake());
         }
         if drained {
             shared.capacity.notify(usize::MAX);
+        }
+        match job {
+            Some(job) => {
+                // Catch abandoned-result and capture destructor panics as well as user execution panics, so capacity is always returned and the worker survives.
+                crate::panic::contain(|| (job.run)(Start::Run));
+                finished = true;
+            }
+            None if closed => return,
+            None => {}
         }
     }
 }

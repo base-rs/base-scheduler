@@ -158,16 +158,13 @@ fn unix_positioned_operations_preserve_the_shared_cursor() {
 }
 
 struct AdmissionFixture(TokioScheduler);
-/// Releases the held operation when dropped and waits for it to finish, so that the next hold finds a thread free: a call that waits in line may return only once its operation finishes, which would never happen for an operation that waits for its caller.
 struct Hold {
     release: Option<mpsc::Sender<()>>,
-    finished: mpsc::Receiver<()>,
     _handle: base_scheduler_tokio::BlockingTask<()>,
 }
 impl Drop for Hold {
     fn drop(&mut self) {
         let _ = self.release.take().unwrap().send(());
-        let _ = self.finished.recv_timeout(Duration::from_secs(10));
     }
 }
 impl blocking::BlockingFixture for AdmissionFixture {
@@ -179,14 +176,12 @@ impl blocking::BlockingFixture for AdmissionFixture {
     async fn hold_workers(&self) -> Hold {
         let (started, start) = futures_channel::oneshot::channel();
         let (release, released) = mpsc::channel();
-        let (finish, finished) = mpsc::channel();
         let handle = self
             .0
             .spawn_blocking(
                 move || {
                     started.send(()).unwrap();
                     released.recv_timeout(Duration::from_secs(10)).unwrap();
-                    let _ = finish.send(());
                 },
                 &Cancellation::never(),
             )
@@ -195,7 +190,6 @@ impl blocking::BlockingFixture for AdmissionFixture {
         start.await.unwrap();
         Hold {
             release: Some(release),
-            finished,
             _handle: handle,
         }
     }
