@@ -34,7 +34,7 @@ struct Job {
 struct Waiter {
     identifier: u64,
     job: Job,
-    waker: Option<Waker>,
+    waker: Waker,
 }
 
 // Field order also releases captures before notifying completion when shutdown discards a queued operation.
@@ -324,6 +324,7 @@ impl BlockingPool {
         let mut waiting: Option<(Waiting<'_>, Output)> = None;
         let mut cancelled = pin!(None);
         poll_fn(|context| {
+            let mut joined = false;
             loop {
                 let Some((place, _)) = &waiting else {
                     if cancellation.is_cancelled() {
@@ -356,7 +357,7 @@ impl BlockingPool {
                     state.waiters.push_back(Waiter {
                         identifier,
                         job,
-                        waker: Some(context.waker().clone()),
+                        waker: context.waker().clone(),
                     });
                     drop(state);
                     waiting = Some((
@@ -368,53 +369,52 @@ impl BlockingPool {
                         result,
                     ));
                     cancelled.set(Some(cancellation.cancelled()));
-                    let cancelled = cancelled.as_mut().as_pin_mut().unwrap();
-                    if cancelled.poll(context).is_pending() {
-                        return Poll::Pending;
-                    }
+                    joined = true;
                     continue;
                 };
-                if place.handed_off() {
-                    let (mut place, result) = waiting.take().unwrap();
-                    place.waiting = false;
-                    return Poll::Ready(Ok(result));
-                }
-                // Woken by cancellation, closure, or spuriously: check the line under the lock.
-                let identifier = place.identifier;
-                let cancel = cancelled
-                    .as_mut()
-                    .as_pin_mut()
-                    .unwrap()
-                    .poll(context)
-                    .is_ready();
-                let mut state = self.shared.state.lock().unwrap();
-                let Some(index) = state.waiter(identifier) else {
-                    // Handed a place after the check above.
-                    drop(state);
-                    let (mut place, result) = waiting.take().unwrap();
-                    place.waiting = false;
-                    return Poll::Ready(Ok(result));
+                let withdrawn = if place.handed_off() {
+                    None
+                } else {
+                    let identifier = place.identifier;
+                    let cancel = cancelled
+                        .as_mut()
+                        .as_pin_mut()
+                        .unwrap()
+                        .poll(context)
+                        .is_ready();
+                    // The waker was registered as the call joined the line.
+                    if joined && !cancel {
+                        return Poll::Pending;
+                    }
+                    // Woken by cancellation, closure, or spuriously: check the line under the lock. A waiter no longer in it was handed a place after the check above.
+                    let mut state = self.shared.state.lock().unwrap();
+                    let position = state.waiter(identifier);
+                    if let Some(index) = position
+                        && !cancel
+                        && !state.closed
+                    {
+                        state.waiters[index].waker.clone_from(context.waker());
+                        return Poll::Pending;
+                    }
+                    position.map(|index| {
+                        let error = if cancel {
+                            BlockingError::Cancelled
+                        } else {
+                            BlockingError::SchedulerClosed
+                        };
+                        (state.waiters.remove(index).unwrap().job, error)
+                    })
                 };
-                if cancel || state.closed {
-                    let waiter = state.waiters.remove(index).unwrap();
-                    drop(state);
-                    let (mut place, result) = waiting.take().unwrap();
-                    place.waiting = false;
-                    let error = if cancel {
-                        BlockingError::Cancelled
-                    } else {
-                        BlockingError::SchedulerClosed
-                    };
-                    // Withdraw outside the lock: the job's captures may reenter the scheduler.
-                    (waiter.job.run)(Start::Withdraw);
-                    return Poll::Ready(Err((error, Some(result))));
-                }
-                let waker = &mut state.waiters[index].waker;
-                match waker {
-                    Some(waker) => waker.clone_from(context.waker()),
-                    None => *waker = Some(context.waker().clone()),
-                }
-                return Poll::Pending;
+                let (mut place, result) = waiting.take().unwrap();
+                place.waiting = false;
+                return match withdrawn {
+                    None => Poll::Ready(Ok(result)),
+                    Some((job, error)) => {
+                        // Withdraw outside the lock: the job's captures may reenter the scheduler.
+                        (job.run)(Start::Withdraw);
+                        Poll::Ready(Err((error, Some(result))))
+                    }
+                };
             }
         })
         .await
@@ -446,8 +446,8 @@ impl BlockingPool {
             // Waiters withdraw their own jobs once woken, or when dropped.
             let wakers: Vec<Waker> = state
                 .waiters
-                .iter_mut()
-                .filter_map(|waiter| waiter.waker.take())
+                .iter()
+                .map(|waiter| waiter.waker.clone())
                 .collect();
             (abandoned, wakers)
         };
@@ -521,7 +521,7 @@ fn work(shared: Arc<Shared>) {
                             .handed_off
                             .store(waiter.identifier + 1, Ordering::Release);
                         state.queue.push_back(waiter.job);
-                        admitted = waiter.waker;
+                        admitted = Some(waiter.waker);
                     }
                     None => {
                         state.outstanding -= 1;
