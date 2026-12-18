@@ -107,24 +107,86 @@ fn prepared_work_allocates_only_jobs_and_completion_channels() {
     assert_eq!(worker_allocations.count_total, 0, "{worker_allocations:?}");
 }
 
-#[test]
-fn capacity_wait_rechecks_available_or_closed_state_before_sleeping() {
-    use std::task::{Context, Waker};
+/// Hold a pool of one thread with one running operation until the returned sender releases it.
+fn hold(pool: &BlockingPool) -> (mpsc::Sender<()>, BlockingTask<()>) {
+    let (started, start) = mpsc::channel();
+    let (release, released) = mpsc::channel();
+    let running = block_on(pool.spawn(
+        move || {
+            started.send(()).unwrap();
+            released.recv_timeout(TIMEOUT).unwrap();
+        },
+        &NEVER,
+    ))
+    .unwrap();
+    start.recv_timeout(TIMEOUT).unwrap();
+    (release, running)
+}
 
+#[test]
+fn waiting_admissions_start_in_order_and_cancelled_or_dropped_waiters_leave_the_line() {
     let pool = BlockingPool::new(1, 1);
+    let (release, running) = hold(&pool);
+    let (ran, order) = mpsc::channel();
+    let cancellation = Cancellation::new();
+    let first_ran = ran.clone();
+    let mut first = Box::pin(pool.spawn(move || first_ran.send(1).unwrap(), &NEVER));
+    let mut cancelled = Box::pin(pool.spawn(|| panic!("cancelled waiter ran"), &cancellation));
+    let mut dropped = Box::pin(pool.spawn(|| panic!("dropped waiter ran"), &NEVER));
+    let mut last = Box::pin(pool.spawn(move || ran.send(2).unwrap(), &NEVER));
+    // Join the line in this order.
+    assert!(block_on(poll_once(&mut first)).is_none());
+    assert!(block_on(poll_once(&mut cancelled)).is_none());
+    assert!(block_on(poll_once(&mut dropped)).is_none());
+    assert!(block_on(poll_once(&mut last)).is_none());
+    assert_eq!(pool.shared.state.lock().unwrap().waiters.len(), 4);
+    cancellation.cancel();
+    assert!(matches!(block_on(cancelled), Err(BlockingError::Cancelled)));
+    drop(dropped);
+    assert_eq!(pool.shared.state.lock().unwrap().waiters.len(), 2);
+    // Each finishing operation admits the oldest remaining waiter, and the count stays at the limit.
+    release.send(()).unwrap();
+    block_on(running).unwrap();
+    let first = block_on(first).unwrap();
+    let last = block_on(last).unwrap();
+    block_on(first).unwrap();
+    block_on(last).unwrap();
+    assert_eq!(order.try_iter().collect::<Vec<_>>(), [1, 2]);
+    block_on(pool.drain());
+    let state = pool.shared.state.lock().unwrap();
+    assert!(state.waiters.is_empty());
+    assert_eq!(state.outstanding, 0);
+}
+
+#[test]
+fn withdrawn_io_returns_its_input_with_the_admission_error() {
     for closed in [false, true] {
+        let pool = BlockingPool::new(1, 1);
+        let (release, running) = hold(&pool);
+        let token = Cancellation::new();
+        let buffer = vec![7; 8];
+        let pointer = buffer.as_ptr();
+        let mut waiting = Box::pin(pool.execute(buffer, &token, |_| -> io::Result<()> {
+            panic!("withdrawn I/O ran");
+        }));
+        assert!(block_on(poll_once(&mut waiting)).is_none());
         if closed {
             pool.close();
+        } else {
+            token.cancel();
         }
-        // Admission can observe a full pool, then retirement or closure can happen before this wait begins. Its final state check must not sleep.
-        let mut waiting = pin!(pool.wait_for_capacity(&NEVER));
-        assert!(
-            waiting
-                .as_mut()
-                .poll(&mut Context::from_waker(Waker::noop()))
-                .is_ready()
-        );
-        assert_eq!(pool.shared.capacity.total_listeners(), 0);
+        let (result, buffer) = block_on(waiting);
+        match result {
+            Err(OperationError::Io(error)) if closed => {
+                assert_eq!(error.kind(), io::ErrorKind::BrokenPipe)
+            }
+            Err(OperationError::Cancelled(_)) if !closed => {}
+            other => panic!("unexpected admission result: {:?}", other.err()),
+        }
+        assert_eq!(buffer.as_ptr(), pointer);
+        assert!(pool.shared.state.lock().unwrap().waiters.is_empty());
+        release.send(()).unwrap();
+        block_on(running).unwrap();
     }
 }
 
@@ -144,7 +206,7 @@ fn immediate_admission_and_empty_drain_need_no_listeners_or_allocations() {
         assert_eq!(pool.shared.capacity.total_listeners(), 0);
         (
             Job {
-                run: Box::new(|| {}),
+                run: Box::new(|_| {}),
                 submitted: false,
             },
             (),
@@ -174,7 +236,7 @@ fn immediate_admission_and_empty_drain_need_no_listeners_or_allocations() {
 }
 
 #[test]
-fn pending_capacity_and_drain_waits_do_not_allocate_and_unregister_on_drop() {
+fn pending_admission_allocates_only_its_job_and_both_waits_unregister_on_drop() {
     use std::task::{Context, Waker};
 
     let pool = BlockingPool::new(1, 1);
@@ -182,8 +244,9 @@ fn pending_capacity_and_drain_waits_do_not_allocate_and_unregister_on_drop() {
     let running =
         block_on(pool.spawn(move || released.recv_timeout(TIMEOUT).unwrap(), &NEVER)).unwrap();
     let cancellation = Cancellation::new();
+    pool.shared.state.lock().unwrap().waiters.reserve(1);
 
-    // Measure only waiter polling and destruction on this thread, not worker operations.
+    // Measure only waiter polling and destruction on this thread, not worker operations. A waiting admission holds its job, which it would otherwise make on admission: a boxed operation and one completion channel.
     let allocations = allocation_counter::measure(|| {
         for _ in 0..16 {
             let mut admission =
@@ -203,10 +266,12 @@ fn pending_capacity_and_drain_waits_do_not_allocate_and_unregister_on_drop() {
                         .is_pending()
                 );
             }
-            assert_eq!(pool.shared.capacity.total_listeners(), 2);
+            assert_eq!(pool.shared.state.lock().unwrap().waiters.len(), 1);
+            assert_eq!(pool.shared.capacity.total_listeners(), 1);
         }
     });
-    assert_eq!(allocations.count_total, 0);
+    assert!(allocations.count_total <= 16 * 2, "{allocations:?}");
+    assert!(pool.shared.state.lock().unwrap().waiters.is_empty());
     assert_eq!(pool.shared.capacity.total_listeners(), 0);
     release.send(()).unwrap();
     block_on(running).unwrap();

@@ -94,10 +94,12 @@ pub async fn panic_payload<S: Blocking>(scheduler: &S) {
     assert_eq!(*payload.downcast::<String>().unwrap(), "conformance panic");
 }
 
-/// Check that admission waits at the bound, can be cancelled while it waits, and admits a waiting operation once a held one finishes.
+/// Check that admission waits at the bound, can be cancelled while it waits, admits a waiting operation once a held one finishes, admits waiting operations in order, and admits none that was cancelled or dropped.
 pub async fn admission<F: BlockingFixture>(fixture: &F) {
     waiting_admission_is_cancellable(fixture).await;
     waiting_admission_starts_after_an_operation_finishes(fixture).await;
+    waiting_admissions_start_in_order(fixture).await;
+    cancelled_and_dropped_waiters_leave_the_line(fixture).await;
 }
 
 /// With every operation the backend admits running, a further submission waits; cancelling it returns `BlockingError::Cancelled` and never runs its closure.
@@ -123,4 +125,62 @@ pub async fn waiting_admission_starts_after_an_operation_finishes<F: BlockingFix
     drop(guard);
     let handle = waiting.await.unwrap();
     assert_eq!(handle.await.unwrap(), 7);
+}
+
+/// Operations waiting at the bound run in the order they began waiting.
+pub async fn waiting_admissions_start_in_order<F: BlockingFixture>(fixture: &F) {
+    let scheduler = fixture.scheduler();
+    let guard = fixture.hold_workers().await;
+    let never = Cancellation::never();
+    let order = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (first_order, second_order) = (Arc::clone(&order), Arc::clone(&order));
+    let mut first = std::pin::pin!(
+        scheduler.spawn_blocking(move || first_order.lock().unwrap().push(1), &never)
+    );
+    let mut second = std::pin::pin!(
+        scheduler.spawn_blocking(move || second_order.lock().unwrap().push(2), &never)
+    );
+    assert!(poll_once(first.as_mut()).await.is_none());
+    assert!(poll_once(second.as_mut()).await.is_none());
+    drop(guard);
+    let second = second.await.unwrap();
+    let first = first.await.unwrap();
+    first.await.unwrap();
+    second.await.unwrap();
+    assert_eq!(*order.lock().unwrap(), [1, 2]);
+}
+
+/// A waiting operation that is cancelled or whose admission future is dropped leaves the line: its closure never runs and is dropped, and the next waiting operation is admitted in its place.
+pub async fn cancelled_and_dropped_waiters_leave_the_line<F: BlockingFixture>(fixture: &F) {
+    let scheduler = fixture.scheduler();
+    let guard = fixture.hold_workers().await;
+    let never = Cancellation::never();
+    let token = Cancellation::new();
+    let drops = Arc::new(AtomicUsize::new(0));
+    let (cancelled_capture, dropped_capture) =
+        (CountDrop(Arc::clone(&drops)), CountDrop(Arc::clone(&drops)));
+    let mut cancelled = std::pin::pin!(scheduler.spawn_blocking(
+        move || {
+            drop(cancelled_capture);
+            panic!("cancelled waiting operation ran")
+        },
+        &token
+    ));
+    let mut dropped = Box::pin(scheduler.spawn_blocking(
+        move || {
+            drop(dropped_capture);
+            panic!("dropped waiting operation ran")
+        },
+        &never,
+    ));
+    let mut last = std::pin::pin!(scheduler.spawn_blocking(|| 7, &never));
+    assert!(poll_once(cancelled.as_mut()).await.is_none());
+    assert!(poll_once(dropped.as_mut()).await.is_none());
+    assert!(poll_once(last.as_mut()).await.is_none());
+    token.cancel();
+    assert!(matches!(cancelled.await, Err(BlockingError::Cancelled)));
+    drop(dropped);
+    assert_eq!(drops.load(Ordering::SeqCst), 2);
+    drop(guard);
+    assert_eq!(last.await.unwrap().await.unwrap(), 7);
 }

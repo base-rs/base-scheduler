@@ -14,6 +14,12 @@ macro_rules! blocking_admission_tests {
             waiting_admission_starts_after_an_operation_finishes => |fixture| {
                 $crate::blocking::waiting_admission_starts_after_an_operation_finishes(fixture).await;
             },
+            waiting_admissions_start_in_order => |fixture| {
+                $crate::blocking::waiting_admissions_start_in_order(fixture).await;
+            },
+            cancelled_and_dropped_waiters_leave_the_line => |fixture| {
+                $crate::blocking::cancelled_and_dropped_waiters_leave_the_line(fixture).await;
+            },
         }
     };
 }
