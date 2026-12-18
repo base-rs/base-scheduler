@@ -16,7 +16,7 @@ use std::task::{Poll, Waker};
 use std::thread;
 
 /// How many operations a blocking pool queues for each of its threads, beyond those running. A caller that finds a thread free or room in the queue is admitted at once and woken once, when its operation finishes; only callers beyond the queue wait in admission. Derived from the thread count rather than configured.
-pub(crate) const QUEUED_OPERATION_COUNT_PER_THREAD: usize = 4;
+pub(crate) const QUEUED_OPERATION_COUNT_PER_THREAD: usize = 16;
 
 /// The most operations a scheduler's blocking pool admits, running and queued, for `thread_count` threads.
 pub(crate) fn admitted_operation_count_limit(thread_count: usize) -> usize {
