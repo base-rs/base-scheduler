@@ -20,6 +20,12 @@ macro_rules! blocking_admission_tests {
             cancelled_and_dropped_waiters_leave_the_line => |fixture| {
                 $crate::blocking::cancelled_and_dropped_waiters_leave_the_line(fixture).await;
             },
+            cancelling_after_the_start_returns_the_handle => |fixture| {
+                $crate::blocking::cancelling_after_the_start_returns_the_handle(fixture).await;
+            },
+            dropping_the_admission_after_the_start_never_interrupts => |fixture| {
+                $crate::blocking::dropping_the_admission_after_the_start_never_interrupts(fixture).await;
+            },
         }
     };
 }

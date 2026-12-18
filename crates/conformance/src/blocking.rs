@@ -94,12 +94,14 @@ pub async fn panic_payload<S: Blocking>(scheduler: &S) {
     assert_eq!(*payload.downcast::<String>().unwrap(), "conformance panic");
 }
 
-/// Check that admission waits at the bound, can be cancelled while it waits, admits a waiting operation once a held one finishes, admits waiting operations in order, and admits none that was cancelled or dropped.
+/// Check that admission waits at the bound, can be cancelled while it waits, admits a waiting operation once a held one finishes, admits waiting operations in order, admits none that was cancelled or dropped, and never interrupts an operation once it has started.
 pub async fn admission<F: BlockingFixture>(fixture: &F) {
     waiting_admission_is_cancellable(fixture).await;
     waiting_admission_starts_after_an_operation_finishes(fixture).await;
     waiting_admissions_start_in_order(fixture).await;
     cancelled_and_dropped_waiters_leave_the_line(fixture).await;
+    cancelling_after_the_start_returns_the_handle(fixture).await;
+    dropping_the_admission_after_the_start_never_interrupts(fixture).await;
 }
 
 /// With every operation the backend admits running, a further submission waits; cancelling it returns `BlockingError::Cancelled` and never runs its closure.
@@ -178,4 +180,59 @@ pub async fn cancelled_and_dropped_waiters_leave_the_line<F: BlockingFixture>(fi
     assert_eq!(drops.load(Ordering::SeqCst), 2);
     drop(guard);
     assert_eq!(last.await.unwrap().await.unwrap(), 7);
+}
+
+/// A waiting operation that will block on the returned sender, with a receiver that resolves once it starts and one that resolves once it finishes.
+fn gated(
+    value: usize,
+) -> (
+    impl FnOnce() -> usize + Send + 'static,
+    futures_channel::oneshot::Receiver<()>,
+    std::sync::mpsc::Sender<()>,
+    futures_channel::oneshot::Receiver<()>,
+) {
+    let (started, start) = futures_channel::oneshot::channel();
+    let (release, released) = std::sync::mpsc::channel();
+    let (finished, finish) = futures_channel::oneshot::channel();
+    let operation = move || {
+        started.send(()).unwrap();
+        released
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap();
+        finished.send(()).unwrap();
+        value
+    };
+    (operation, start, release, finish)
+}
+
+/// Cancelling a call after its operation has started returns the handle, which reports the operation's own result.
+pub async fn cancelling_after_the_start_returns_the_handle<F: BlockingFixture>(fixture: &F) {
+    let scheduler = fixture.scheduler();
+    let guard = fixture.hold_workers().await;
+    let token = Cancellation::new();
+    let (operation, start, release, _finish) = gated(7);
+    let mut waiting = std::pin::pin!(scheduler.spawn_blocking(operation, &token));
+    assert!(poll_once(waiting.as_mut()).await.is_none());
+    drop(guard);
+    start.await.unwrap();
+    token.cancel();
+    release.send(()).unwrap();
+    assert_eq!(waiting.await.unwrap().await.unwrap(), 7);
+}
+
+/// Dropping a call's future after its operation has started discards the result, and the operation runs to its end.
+pub async fn dropping_the_admission_after_the_start_never_interrupts<F: BlockingFixture>(
+    fixture: &F,
+) {
+    let scheduler = fixture.scheduler();
+    let guard = fixture.hold_workers().await;
+    let never = Cancellation::never();
+    let (operation, start, release, finish) = gated(7);
+    let mut waiting = Box::pin(scheduler.spawn_blocking(operation, &never));
+    assert!(poll_once(waiting.as_mut()).await.is_none());
+    drop(guard);
+    start.await.unwrap();
+    drop(waiting);
+    release.send(()).unwrap();
+    finish.await.unwrap();
 }
