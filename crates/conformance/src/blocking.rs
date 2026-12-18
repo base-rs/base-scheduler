@@ -160,19 +160,14 @@ pub async fn cancelled_and_dropped_waiters_leave_the_line<F: BlockingFixture>(fi
     let (cancelled_capture, dropped_capture) =
         (CountDrop(Arc::clone(&drops)), CountDrop(Arc::clone(&drops)));
     let mut cancelled = std::pin::pin!(scheduler.spawn_blocking(
-        move || {
-            drop(cancelled_capture);
-            panic!("cancelled waiting operation ran")
-        },
+        move || unreachable!(
+            "a cancelled waiting operation never runs, but ran holding {:p}",
+            &cancelled_capture
+        ),
         &token
     ));
-    let mut dropped = Box::pin(scheduler.spawn_blocking(
-        move || {
-            drop(dropped_capture);
-            panic!("dropped waiting operation ran")
-        },
-        &never,
-    ));
+    let dropped_operation = move || unreachable!("a dropped waiter ran: {:p}", &dropped_capture);
+    let mut dropped = Box::pin(scheduler.spawn_blocking(dropped_operation, &never));
     let mut last = std::pin::pin!(scheduler.spawn_blocking(|| 7, &never));
     assert!(poll_once(cancelled.as_mut()).await.is_none());
     assert!(poll_once(dropped.as_mut()).await.is_none());

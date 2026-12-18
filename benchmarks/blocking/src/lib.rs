@@ -133,13 +133,17 @@ pub fn run(args: &[String]) -> Result<serde_json::Value> {
     };
     let (latencies, elapsed) = match backend.as_str() {
         "native" => {
-            let scheduler = std::sync::Arc::new(base_scheduler_native::NativeScheduler::new()?);
+            let scheduler = std::sync::Arc::new(
+                base_scheduler_native::NativeScheduler::new().expect("the native scheduler starts"),
+            );
             let result = scheduler.block_on(measure(&scheduler, workload));
             scheduler.block_on(scheduler.shutdown());
             result
         }
         "tokio" => {
-            let runtime = tokio::runtime::Builder::new_multi_thread().build()?;
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .build()
+                .expect("the Tokio runtime starts");
             let scheduler = std::sync::Arc::new(base_scheduler_tokio::TokioScheduler::new(
                 runtime.handle().clone(),
             ));

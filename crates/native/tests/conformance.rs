@@ -303,6 +303,11 @@ impl blocking::BlockingFixture for IncorrectFixture {
     }
 }
 #[test]
+fn admission_conformance_accepts_native_as_one_suite() {
+    run_admission(async |fixture| blocking::admission(fixture).await);
+}
+
+#[test]
 fn admission_conformance_rejects_ignored_bounds_and_cancellation() {
     for fault in [
         AdmissionFault::IgnoreBound,
