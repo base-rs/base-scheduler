@@ -15,6 +15,14 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::task::{Poll, Waker};
 use std::thread;
 
+/// How many operations a blocking pool queues for each of its threads, beyond those running. A caller that finds a thread free or room in the queue is admitted at once and woken once, when its operation finishes; only callers beyond the queue wait in admission. Derived from the thread count rather than configured.
+pub(crate) const QUEUED_OPERATION_COUNT_PER_THREAD: usize = 4;
+
+/// The most operations a scheduler's blocking pool admits, running and queued, for `thread_count` threads.
+pub(crate) fn admitted_operation_count_limit(thread_count: usize) -> usize {
+    thread_count.saturating_mul(1 + QUEUED_OPERATION_COUNT_PER_THREAD)
+}
+
 /// The most operations a scheduler's cleanup pool admits, queued and running: socket and file closes, shutdowns and file advice. Cleanup runs on one thread, so operations that block, such as a close under `SO_LINGER` or on a slow file system, wait in this queue rather than holding the callers that submitted them. Every submitter awaits admission and none submits from `Drop`, so a full queue makes callers wait rather than lose work. The bound is the blocking pools' former default capacity.
 pub(crate) const CLEANUP_OPERATION_COUNT_LIMIT: usize = 64;
 
@@ -30,7 +38,7 @@ struct Job {
     submitted: bool,
 }
 
-/// An admission waiting for an operation to finish. It holds its job, so the thread that finishes an operation takes the oldest waiter's job directly, starts it, and wakes the waiter, and the pool never idles while one waits.
+/// An admission waiting for an operation to finish. It holds its job, so the thread that finishes an operation moves the oldest waiter's job into the queue, behind those admitted before it, and wakes the waiter, and the pool never idles while one waits.
 struct Waiter {
     identifier: u64,
     job: Job,
@@ -350,7 +358,7 @@ impl BlockingPool {
                         self.shared.work.notify_one();
                         return Poll::Ready(Ok(result));
                     }
-                    // Join the line holding the job and this waker, in one lock, so that the thread that finishes an operation can start the job and wake this call.
+                    // Join the line holding the job and this waker, in one lock, so that the thread that finishes an operation can queue the job and wake this call.
                     let (job, result) = make_job.take().expect("admission makes one job")();
                     let identifier = state.next_waiter;
                     state.next_waiter += 1;
@@ -515,7 +523,7 @@ fn work(shared: Arc<Shared>) {
                     state.waiters.pop_front()
                 };
                 match waiter {
-                    // Hand this operation's place to the oldest waiter: its job runs next, and the count stays.
+                    // Hand this operation's place to the oldest waiter: its job joins the queue behind those admitted before it, and the count stays.
                     Some(waiter) => {
                         shared
                             .handed_off
@@ -541,7 +549,7 @@ fn work(shared: Arc<Shared>) {
             };
             (job, admitted, drained, state.closed)
         };
-        // The handed-off waiter takes its handle as its job starts.
+        // The handed-off waiter takes its handle as its job is queued.
         if let Some(waker) = admitted {
             crate::panic::contain(|| waker.wake());
         }

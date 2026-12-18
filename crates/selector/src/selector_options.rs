@@ -4,7 +4,7 @@
 /// Limits for blocking operations. Cleanup has its own worker and bounded queue.
 #[derive(Clone, Copy, Debug)]
 pub struct SelectorOptions {
-    /// At most this many blocking operations run at once; further `spawn_blocking` calls wait until one finishes. The pool starts this many threads on first blocking use. Must be nonzero.
+    /// At most this many blocking operations run at once, each on its own thread; the pool starts this many threads on first blocking use. Up to four times as many more wait in a first-in-first-out queue, and further `spawn_blocking` calls wait in admission until an operation finishes. Must be nonzero.
     pub blocking_operation_count_limit: usize,
 }
 impl Default for SelectorOptions {

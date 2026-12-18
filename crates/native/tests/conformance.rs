@@ -163,6 +163,39 @@ struct AdmissionFixture(NativeScheduler);
 struct Hold {
     release: Option<mpsc::Sender<()>>,
     _handle: base_scheduler_native::BlockingTask<()>,
+    _queued: Vec<base_scheduler_native::BlockingTask<()>>,
+}
+
+/// Hold the backend's one thread with a running operation, then fill its queue with operations that do nothing, so that a further submission waits in admission.
+async fn hold(scheduler: &NativeScheduler) -> Hold {
+    let (started, start) = futures_channel::oneshot::channel();
+    let (release, released) = mpsc::channel();
+    let handle = scheduler
+        .spawn_blocking(
+            move || {
+                started.send(()).unwrap();
+                released.recv_timeout(Duration::from_secs(10)).unwrap();
+            },
+            &Cancellation::never(),
+        )
+        .await
+        .unwrap();
+    start.await.unwrap();
+    let never = Cancellation::never();
+    let mut queued = Vec::new();
+    loop {
+        let mut filler = Box::pin(scheduler.spawn_blocking(|| (), &never));
+        // A filler that waits has reached the line; dropping it leaves the line.
+        match futures_lite::future::poll_once(filler.as_mut()).await {
+            Some(handle) => queued.push(handle.unwrap()),
+            None => break,
+        }
+    }
+    Hold {
+        release: Some(release),
+        _handle: handle,
+        _queued: queued,
+    }
 }
 impl Drop for Hold {
     fn drop(&mut self) {
@@ -176,24 +209,7 @@ impl blocking::BlockingFixture for AdmissionFixture {
         &self.0
     }
     async fn hold_workers(&self) -> Hold {
-        let (started, start) = futures_channel::oneshot::channel();
-        let (release, released) = mpsc::channel();
-        let handle = self
-            .0
-            .spawn_blocking(
-                move || {
-                    started.send(()).unwrap();
-                    released.recv_timeout(Duration::from_secs(10)).unwrap();
-                },
-                &Cancellation::never(),
-            )
-            .await
-            .unwrap();
-        start.await.unwrap();
-        Hold {
-            release: Some(release),
-            _handle: handle,
-        }
+        hold(&self.0).await
     }
 }
 
@@ -281,25 +297,7 @@ impl blocking::BlockingFixture for IncorrectFixture {
         &self.0
     }
     async fn hold_workers(&self) -> Hold {
-        let (started, start) = futures_channel::oneshot::channel();
-        let (release, released) = mpsc::channel();
-        let handle = self
-            .0
-            .native
-            .spawn_blocking(
-                move || {
-                    started.send(()).unwrap();
-                    released.recv_timeout(Duration::from_secs(10)).unwrap();
-                },
-                &Cancellation::never(),
-            )
-            .await
-            .unwrap();
-        start.await.unwrap();
-        Hold {
-            release: Some(release),
-            _handle: handle,
-        }
+        hold(&self.0.native).await
     }
 }
 #[test]

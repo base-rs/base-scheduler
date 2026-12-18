@@ -6,7 +6,7 @@
 pub struct NativeOptions {
     /// Number of work-stealing task workers. Must be nonzero.
     pub worker_count: usize,
-    /// At most this many blocking operations run at once; further `spawn_blocking` calls wait until one finishes. The pool starts this many threads on first blocking use. Must be nonzero.
+    /// At most this many blocking operations run at once, each on its own thread; the pool starts this many threads on first blocking use. Up to four times as many more wait in a first-in-first-out queue, and further `spawn_blocking` calls wait in admission until an operation finishes. Must be nonzero.
     pub blocking_operation_count_limit: usize,
     /// Reserve at least this many simultaneous timer registrations per worker. Must be nonzero. A full owning queue returns `WouldBlock`; spare capacity on other workers is not borrowed.
     pub timer_capacity: usize,

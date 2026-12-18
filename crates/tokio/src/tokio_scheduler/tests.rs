@@ -268,6 +268,51 @@ fn abandoned_io_and_scheduler_drop_retain_worker_access_until_retirement() {
 }
 
 #[test]
+fn the_work_pool_admits_its_queue_at_once_and_starts_operations_in_order() {
+    let scheduler = scheduler(1);
+    let never = Cancellation::never();
+    let (started, start) = mpsc::channel();
+    let (release, released) = mpsc::channel::<()>();
+    let running = block_on(scheduler.spawn_blocking(
+        move || {
+            started.send(()).unwrap();
+            released.recv_timeout(TIMEOUT).unwrap();
+        },
+        &never,
+    ))
+    .unwrap();
+    start.recv_timeout(TIMEOUT).unwrap();
+    // Every call with room in the queue is admitted at once, with its handle, while the thread is busy.
+    let (ran, order) = mpsc::channel();
+    let queued: Vec<_> = (0..crate::blocking_pool::QUEUED_OPERATION_COUNT_PER_THREAD)
+        .map(|index| {
+            let ran = ran.clone();
+            let mut admission =
+                Box::pin(scheduler.spawn_blocking(move || ran.send(index).unwrap(), &never));
+            block_on(poll_once(&mut admission))
+                .expect("a call with room in the queue is admitted at once")
+                .unwrap()
+        })
+        .collect();
+    let last = crate::blocking_pool::QUEUED_OPERATION_COUNT_PER_THREAD;
+    let mut waiting = Box::pin(scheduler.spawn_blocking(move || ran.send(last).unwrap(), &never));
+    assert!(block_on(poll_once(&mut waiting)).is_none());
+    release.send(()).unwrap();
+    block_on(running).unwrap();
+    let waiting = block_on(waiting).unwrap();
+    for queued in queued {
+        block_on(queued).unwrap();
+    }
+    block_on(waiting).unwrap();
+    // Queued operations, then the one that waited, start in the order they were admitted.
+    assert_eq!(
+        order.try_iter().collect::<Vec<_>>(),
+        (0..=last).collect::<Vec<_>>()
+    );
+    block_on(scheduler.shutdown());
+}
+
+#[test]
 fn running_cancellation_preserves_results_and_abandonment_keeps_capacity_occupied() {
     let scheduler = scheduler(1);
     for abandon in [false, true] {
@@ -288,9 +333,16 @@ fn running_cancellation_preserves_results_and_abandonment_keeps_capacity_occupie
         if abandon {
             drop(running);
             let never = Cancellation::never();
+            // The abandoned operation keeps its place while it runs; fill the queue behind it.
+            let queued: Vec<_> = (0..crate::blocking_pool::QUEUED_OPERATION_COUNT_PER_THREAD)
+                .map(|index| block_on(scheduler.spawn_blocking(move || index, &never)).unwrap())
+                .collect();
             let mut next = Box::pin(scheduler.spawn_blocking(|| 42, &never));
             assert!(block_on(poll_once(&mut next)).is_none());
             release.send(()).unwrap();
+            for (index, queued) in queued.into_iter().enumerate() {
+                assert_eq!(block_on(queued).unwrap(), index);
+            }
             assert_eq!(block_on(block_on(next).unwrap()).unwrap(), 42);
         } else {
             release.send(()).unwrap();
