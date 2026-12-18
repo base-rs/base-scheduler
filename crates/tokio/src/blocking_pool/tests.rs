@@ -4,6 +4,7 @@
 use super::*;
 use crate::TokioOptions;
 use futures_lite::future::{block_on, poll_once};
+use std::pin::Pin;
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -154,6 +155,196 @@ fn waiting_admissions_start_in_order_and_cancelled_or_dropped_waiters_leave_the_
     assert_eq!(state.outstanding, 0);
 }
 
+/// A waker that counts its wakes.
+struct CountWakes(std::sync::atomic::AtomicUsize);
+
+impl std::task::Wake for CountWakes {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl CountWakes {
+    fn new() -> (Arc<Self>, Waker) {
+        let count = Arc::new(Self(std::sync::atomic::AtomicUsize::new(0)));
+        (Arc::clone(&count), Waker::from(count))
+    }
+    fn count(&self) -> usize {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    fn wait_for(&self, count: usize) {
+        let started = std::time::Instant::now();
+        while self.count() < count {
+            assert!(started.elapsed() < TIMEOUT, "waker was not woken");
+            thread::yield_now();
+        }
+    }
+}
+
+/// Counts drops of the capture it is part of.
+struct CountDrop(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Drop for CountDrop {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[test]
+fn a_handed_off_waiter_is_woken_once_when_its_operation_finishes() {
+    use std::task::Context;
+
+    let pool = BlockingPool::new(1, 1);
+    let (release, running) = hold(&pool);
+    let (started, start) = mpsc::channel();
+    let (finish, finished) = mpsc::channel::<()>();
+    let mut admission = Box::pin(pool.spawn(
+        move || {
+            started.send(()).unwrap();
+            finished.recv_timeout(TIMEOUT).unwrap();
+            42
+        },
+        &NEVER,
+    ));
+    let (wakes, waker) = CountWakes::new();
+    let mut context = Context::from_waker(&waker);
+    assert!(admission.as_mut().poll(&mut context).is_pending());
+    release.send(()).unwrap();
+    start.recv_timeout(TIMEOUT).unwrap();
+    // The hand-off started the operation without waking its caller.
+    assert_eq!(wakes.count(), 0);
+    finish.send(()).unwrap();
+    wakes.wait_for(1);
+    let Poll::Ready(Ok(mut handle)) = admission.as_mut().poll(&mut context) else {
+        panic!("a woken waiter takes its handle");
+    };
+    // The handle is already finished.
+    assert!(matches!(
+        Pin::new(&mut handle).poll(&mut Context::from_waker(Waker::noop())),
+        Poll::Ready(Ok(42))
+    ));
+    assert_eq!(wakes.count(), 1);
+    block_on(running).unwrap();
+}
+
+#[test]
+fn a_handed_off_operation_reports_its_panic_through_the_handle() {
+    let pool = BlockingPool::new(1, 1);
+    let (release, running) = hold(&pool);
+    let mut admission = Box::pin(pool.spawn(
+        || std::panic::panic_any(String::from("handed-off panic")),
+        &NEVER,
+    ));
+    assert!(block_on(poll_once(&mut admission)).is_none());
+    release.send(()).unwrap();
+    let Err(TaskError::Panicked(payload)) = block_on(block_on(admission).unwrap()) else {
+        panic!("expected the operation's panic");
+    };
+    assert_eq!(*payload.downcast::<String>().unwrap(), "handed-off panic");
+    block_on(running).unwrap();
+}
+
+#[test]
+fn cancelling_after_the_hand_off_takes_the_handle_and_never_interrupts() {
+    let pool = BlockingPool::new(1, 1);
+    let (release, running) = hold(&pool);
+    let cancellation = Cancellation::new();
+    let (started, start) = mpsc::channel();
+    let (finish, finished) = mpsc::channel::<()>();
+    let (completed, completion) = mpsc::channel();
+    let mut admission = Box::pin(pool.spawn(
+        move || {
+            started.send(()).unwrap();
+            finished.recv_timeout(TIMEOUT).unwrap();
+            completed.send(()).unwrap();
+            7
+        },
+        &cancellation,
+    ));
+    assert!(block_on(poll_once(&mut admission)).is_none());
+    release.send(()).unwrap();
+    start.recv_timeout(TIMEOUT).unwrap();
+    cancellation.cancel();
+    // Admission happened when the operation started, so cancellation yields the handle rather than an error.
+    let handle = block_on(admission).unwrap();
+    // Dropping the handle discards the result, and the operation still runs to its end.
+    drop(handle);
+    finish.send(()).unwrap();
+    completion.recv_timeout(TIMEOUT).unwrap();
+    block_on(running).unwrap();
+    block_on(pool.drain());
+}
+
+#[test]
+fn cancellation_the_hand_off_sees_first_skips_the_operation_and_drops_its_closure() {
+    let pool = BlockingPool::new(1, 1);
+    let (release, running) = hold(&pool);
+    let cancellation = Cancellation::new();
+    let drops = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let capture = CountDrop(Arc::clone(&drops));
+    let mut admission = Box::pin(pool.spawn(
+        move || unreachable!("a cancelled operation ran: {:p}", &capture),
+        &cancellation,
+    ));
+    assert!(block_on(poll_once(&mut admission)).is_none());
+    // Cancel without polling, so the waiter is still in line when the held operation finishes.
+    cancellation.cancel();
+    release.send(()).unwrap();
+    block_on(running).unwrap();
+    block_on(pool.drain());
+    assert_eq!(drops.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let handle = block_on(admission).unwrap();
+    assert!(matches!(block_on(handle), Err(TaskError::Cancelled)));
+}
+
+#[test]
+fn cancellation_racing_the_hand_off_either_withdraws_or_starts_the_operation() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let pool = BlockingPool::new(1, 1);
+    let mut outcomes = [0; 3];
+    for _ in 0..200 {
+        let (release, running) = hold(&pool);
+        let cancellation = Cancellation::new();
+        let drops = Arc::new(AtomicUsize::new(0));
+        let ran = Arc::new(AtomicBool::new(false));
+        let (capture, ran_flag) = (CountDrop(Arc::clone(&drops)), Arc::clone(&ran));
+        let mut admission = Box::pin(pool.spawn(
+            move || {
+                let _capture = capture;
+                ran_flag.store(true, Ordering::SeqCst);
+            },
+            &cancellation,
+        ));
+        assert!(block_on(poll_once(&mut admission)).is_none());
+        thread::scope(|scope| {
+            scope.spawn(|| cancellation.cancel());
+            release.send(()).unwrap();
+        });
+        let outcome = match block_on(admission) {
+            // Withdrawn from the line with its closure.
+            Err(BlockingError::Cancelled) => 0,
+            Ok(handle) => match block_on(handle) {
+                Ok(()) => 1,
+                // Taken by the hand-off after cancellation, which skips it.
+                Err(TaskError::Cancelled) => 2,
+                Err(error) => panic!("unexpected task error: {error:?}"),
+            },
+            Err(error) => panic!("unexpected admission error: {error:?}"),
+        };
+        outcomes[outcome] += 1;
+        block_on(running).unwrap();
+        block_on(pool.drain());
+        assert_eq!(ran.load(Ordering::SeqCst), outcome == 1);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert!(pool.shared.state.lock().unwrap().waiters.is_empty());
+    }
+    assert_eq!(outcomes.iter().sum::<usize>(), 200);
+}
+
 #[test]
 fn withdrawn_io_returns_its_input_with_the_admission_error() {
     for closed in [false, true] {
@@ -204,6 +395,7 @@ fn immediate_admission_and_empty_drain_need_no_listeners_or_allocations() {
             Job {
                 run: Box::new(|_| {}),
                 submitted: false,
+                waker: None,
             },
             (),
         )
