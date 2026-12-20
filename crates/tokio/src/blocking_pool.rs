@@ -393,7 +393,13 @@ impl BlockingPool {
                         && !cancel
                         && !state.closed
                     {
-                        state.waiters[index].waker.clone_from(context.waker());
+                        // Drop the replaced waker outside the lock: it may own a task whose future holds another admission of this pool.
+                        let replaced = std::mem::replace(
+                            &mut state.waiters[index].waker,
+                            context.waker().clone(),
+                        );
+                        drop(state);
+                        drop(replaced);
                         return Poll::Pending;
                     }
                     position.map(|index| {
@@ -402,16 +408,18 @@ impl BlockingPool {
                         } else {
                             BlockingError::SchedulerClosed
                         };
-                        (state.waiters.remove(index).unwrap().job, error)
+                        (state.waiters.remove(index).unwrap(), error)
                     })
                 };
                 let (mut place, result) = waiting.take().unwrap();
                 place.waiting = false;
                 return match withdrawn {
                     None => Poll::Ready(Ok(result)),
-                    Some((job, error)) => {
-                        // Withdraw outside the lock: the job's captures may reenter the scheduler.
+                    Some((waiter, error)) => {
+                        // Withdraw, and drop the waiter's waker, outside the lock: the job's captures and the waker may reenter the scheduler.
+                        let Waiter { job, waker, .. } = waiter;
                         (job.run)(Start::Withdraw);
+                        drop(waker);
                         Poll::Ready(Err((error, Some(result))))
                     }
                 };
@@ -483,15 +491,14 @@ impl Drop for Waiting<'_> {
         if !self.waiting || self.handed_off() {
             return;
         }
-        let job = {
+        let waiter = {
             let mut state = self.shared.state.lock().unwrap();
             state
                 .waiter(self.identifier)
                 .and_then(|index| state.waiters.remove(index))
-                .map(|waiter| waiter.job)
         };
-        // Drop the job's captures outside the lock, as the future it came from would have.
-        drop(job);
+        // Drop the job's captures and the waker outside the lock, as the future it came from would have; either may reenter the scheduler.
+        drop(waiter);
     }
 }
 

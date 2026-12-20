@@ -201,7 +201,7 @@ impl Drop for CountDrop {
 }
 
 #[test]
-fn a_handed_off_waiter_takes_its_handle_when_its_operation_starts() {
+fn a_handed_off_waiter_is_woken_with_its_handle_as_its_operation_is_queued() {
     use std::task::Context;
 
     let pool = BlockingPool::new(1, 1);
@@ -221,7 +221,7 @@ fn a_handed_off_waiter_takes_its_handle_when_its_operation_starts() {
     assert!(admission.as_mut().poll(&mut context).is_pending());
     assert_eq!(wakes.count(), 0);
     release.send(()).unwrap();
-    // The hand-off wakes the waiter once, as the operation starts, while it is still running.
+    // The hand-off wakes the waiter once, as its operation is queued; with no queue ahead of it, the operation starts at once and is still running.
     start.recv_timeout(TIMEOUT).unwrap();
     wakes.wait_for(1);
     let Poll::Ready(Ok(mut handle)) = admission.as_mut().poll(&mut context) else {
@@ -276,7 +276,7 @@ fn cancelling_after_the_hand_off_takes_the_handle_and_never_interrupts() {
     release.send(()).unwrap();
     start.recv_timeout(TIMEOUT).unwrap();
     cancellation.cancel();
-    // Admission happened when the operation started, so cancellation yields the handle rather than an error.
+    // Admission happened at the hand-off, before the operation started, so cancellation yields the handle rather than an error.
     let handle = block_on(admission).unwrap();
     // Dropping the handle discards the result, and the operation still runs to its end.
     drop(handle);
@@ -411,6 +411,103 @@ fn the_bound_holds_after_a_hand_off() {
     assert_eq!(block_on(block_on(beyond).unwrap()).unwrap(), 2);
     block_on(pool.drain());
     assert_eq!(pool.shared.state.lock().unwrap().outstanding, 0);
+}
+
+type Admission = Pin<Box<dyn Future<Output = Result<BlockingTask<()>, BlockingError>> + Send>>;
+
+/// A waker whose last reference owns another task's pending admission of the same pool, as a task's waker owns its future.
+struct OwnsAdmission {
+    _admission: std::sync::Mutex<Admission>,
+    wakes: std::sync::atomic::AtomicUsize,
+}
+
+impl std::task::Wake for OwnsAdmission {
+    fn wake(self: Arc<Self>) {
+        self.wakes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[test]
+fn replacing_or_dropping_a_waker_that_owns_another_admission_does_not_deadlock() {
+    use std::task::Context;
+
+    for withdraw in [false, true] {
+        let pool = Arc::new(BlockingPool::new(1, 1));
+        let (release, running) = hold(&pool);
+        let other = Arc::clone(&pool);
+        let mut owned: Admission = Box::pin(async move { other.spawn(|| (), &NEVER).await });
+        assert!(
+            owned
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        let owner = Arc::new(OwnsAdmission {
+            _admission: std::sync::Mutex::new(owned),
+            wakes: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let waker = Waker::from(Arc::clone(&owner));
+        waker.wake_by_ref();
+        assert_eq!(owner.wakes.load(std::sync::atomic::Ordering::SeqCst), 1);
+        drop(owner);
+        let token = Cancellation::new();
+        let (waiting_pool, waiting_token) = (Arc::clone(&pool), token.clone());
+        let mut waiting = Box::pin(async move { waiting_pool.spawn(|| 7, &waiting_token).await });
+        assert!(
+            waiting
+                .as_mut()
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+        // Only the line now holds the waker, and through it the other admission.
+        drop(waker);
+        if withdraw {
+            token.cancel();
+        }
+        // Re-polling replaces or withdraws the stored waker, whose drop drops the other admission, which locks the pool to leave the line.
+        let (polled, poll) = mpsc::channel();
+        thread::spawn(move || {
+            let pending = waiting
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending();
+            polled.send((pending, waiting)).unwrap();
+        });
+        let (pending, waiting) = poll
+            .recv_timeout(TIMEOUT)
+            .expect("dropping a waker under the pool lock deadlocked");
+        assert_eq!(pending, !withdraw);
+        assert!(pool.shared.state.lock().unwrap().waiters.len() <= 1);
+        release.send(()).unwrap();
+        block_on(running).unwrap();
+        if !withdraw {
+            assert_eq!(block_on(block_on(waiting).unwrap()).unwrap(), 7);
+        }
+        block_on(pool.drain());
+    }
+}
+
+#[test]
+fn an_operation_finishing_after_closure_hands_its_place_to_no_waiter() {
+    let pool = BlockingPool::new(1, 1);
+    let (release, running) = hold(&pool);
+    let drops = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let capture = CountDrop(Arc::clone(&drops));
+    let mut waiting = Box::pin(pool.spawn(
+        move || unreachable!("a waiter behind a closed pool ran: {:p}", &capture),
+        &NEVER,
+    ));
+    assert!(block_on(poll_once(&mut waiting)).is_none());
+    pool.close();
+    // The held operation finishes after closure, before the waiter polls again.
+    release.send(()).unwrap();
+    block_on(running).unwrap();
+    block_on(pool.drain());
+    assert!(matches!(
+        block_on(waiting),
+        Err(BlockingError::SchedulerClosed)
+    ));
+    assert_eq!(drops.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
 
 #[test]

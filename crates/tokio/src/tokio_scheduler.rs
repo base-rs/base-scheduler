@@ -102,7 +102,7 @@ impl TokioScheduler {
         }
         Ok(())
     }
-    /// Close admission without cancelling accepted socket or clock operations. Existing owning task handles remain valid; callers use their explicit cancellation tokens to stop pending operations. Accepted native I/O and cleanup retire normally, while queued general blocking jobs can be discarded, native process notifications are interrupted, and signal delivery stops.
+    /// Close admission without cancelling accepted socket or clock operations. Existing owning task handles remain valid; callers use their explicit cancellation tokens to stop pending operations. Accepted native I/O and cleanup retire normally, while admitted blocking operations that have not started are discarded, native process notifications are interrupted, and signal delivery stops.
     pub fn close(&self) {
         self.closed.store(true, Ordering::Release);
         self.process_closed.cancel();
@@ -114,7 +114,7 @@ impl TokioScheduler {
     }
     /// Close admission and await owned tasks and all accepted native work and cleanup. The Tokio runtime must remain alive and driven throughout shutdown.
     ///
-    /// Coordinate cooperative cancellation and await socket and clock operations before shutdown. These operations are owned by their calling futures and are not separately tracked; shutdown waits for them only through tasks spawned by this adapter. A task cannot await shutdown of the scheduler that must drain it. An uncancelled task or running synchronous work can prevent shutdown indefinitely. This never shuts down the application's Tokio runtime.
+    /// Coordinate cooperative cancellation and await socket and clock operations before shutdown. These operations are owned by their calling futures and are not separately tracked; shutdown waits for them only through tasks spawned by this adapter. A task cannot await shutdown of the scheduler that must drain it. An uncancelled task or a running blocking operation can prevent shutdown indefinitely. This never shuts down the application's Tokio runtime.
     pub async fn shutdown(&self) {
         self.close();
         self.tasks.drain().await;
