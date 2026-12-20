@@ -431,7 +431,8 @@ impl std::task::Wake for OwnsAdmission {
 fn replacing_or_dropping_a_waker_that_owns_another_admission_does_not_deadlock() {
     use std::task::Context;
 
-    for withdraw in [false, true] {
+    // Re-poll to replace the waker, cancel to withdraw it, or drop the waiting future.
+    for case in ["replace", "withdraw", "drop"] {
         let pool = Arc::new(BlockingPool::new(1, 1));
         let (release, running) = hold(&pool);
         let other = Arc::clone(&pool);
@@ -461,27 +462,36 @@ fn replacing_or_dropping_a_waker_that_owns_another_admission_does_not_deadlock()
         );
         // Only the line now holds the waker, and through it the other admission.
         drop(waker);
-        if withdraw {
+        if case == "withdraw" {
             token.cancel();
         }
-        // Re-polling replaces or withdraws the stored waker, whose drop drops the other admission, which locks the pool to leave the line.
+        // Each releases the stored waker, whose drop drops the other admission, which locks the pool to leave the line.
         let (polled, poll) = mpsc::channel();
         thread::spawn(move || {
-            let pending = waiting
-                .as_mut()
-                .poll(&mut Context::from_waker(Waker::noop()))
-                .is_pending();
-            polled.send((pending, waiting)).unwrap();
+            let remaining = (case != "drop").then(|| {
+                let pending = waiting
+                    .as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending();
+                (pending, waiting)
+            });
+            polled.send(remaining).unwrap();
         });
-        let (pending, waiting) = poll
+        let remaining = poll
             .recv_timeout(TIMEOUT)
             .expect("dropping a waker under the pool lock deadlocked");
-        assert_eq!(pending, !withdraw);
-        assert!(pool.shared.state.lock().unwrap().waiters.len() <= 1);
+        // Only a re-polled waiter stays in the line.
+        assert_eq!(
+            pool.shared.state.lock().unwrap().waiters.len(),
+            usize::from(case == "replace")
+        );
         release.send(()).unwrap();
         block_on(running).unwrap();
-        if !withdraw {
-            assert_eq!(block_on(block_on(waiting).unwrap()).unwrap(), 7);
+        if let Some((pending, waiting)) = remaining {
+            assert_eq!(pending, case == "replace");
+            if pending {
+                assert_eq!(block_on(block_on(waiting).unwrap()).unwrap(), 7);
+            }
         }
         block_on(pool.drain());
     }
