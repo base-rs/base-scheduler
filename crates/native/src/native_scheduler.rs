@@ -26,7 +26,8 @@ impl NativeScheduler {
         let (selector, drivers) = ReadinessSelector::with_workers(
             SelectorOptions {
                 blocking_operation_thread_count: options.blocking_operation_thread_count,
-                ..Default::default()
+                blocking_operation_queue_length_limit: options
+                    .blocking_operation_queue_length_limit,
             },
             options.worker_count,
         )?;

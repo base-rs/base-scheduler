@@ -348,6 +348,66 @@ fn cancellation_racing_the_hand_off_either_withdraws_or_starts_the_operation() {
 }
 
 #[test]
+fn closing_wakes_a_parked_waiter_and_withdraws_it_without_running_its_closure() {
+    use std::task::Context;
+
+    let pool = BlockingPool::new(1, 1);
+    let (release, running) = hold(&pool);
+    let drops = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let capture = CountDrop(Arc::clone(&drops));
+    let mut waiting = Box::pin(pool.spawn(
+        move || unreachable!("a waiter withdrawn by closure ran: {:p}", &capture),
+        &NEVER,
+    ));
+    let (wakes, waker) = CountWakes::new();
+    let mut context = Context::from_waker(&waker);
+    assert!(waiting.as_mut().poll(&mut context).is_pending());
+    pool.close();
+    // Closure wakes the parked waiter itself, which then withdraws and drops its closure unrun.
+    wakes.wait_for(1);
+    assert!(matches!(
+        waiting.as_mut().poll(&mut context),
+        Poll::Ready(Err(BlockingError::SchedulerClosed))
+    ));
+    assert_eq!(drops.load(std::sync::atomic::Ordering::SeqCst), 1);
+    release.send(()).unwrap();
+    block_on(running).unwrap();
+}
+
+#[test]
+fn the_bound_holds_after_a_hand_off() {
+    // One thread and room for one queued operation.
+    let pool = BlockingPool::new(1, 2);
+    let (release, running) = hold(&pool);
+    let (started, start) = mpsc::channel();
+    let (finish, finished) = mpsc::channel::<()>();
+    let queued = block_on(pool.spawn(
+        move || {
+            started.send(()).unwrap();
+            finished.recv_timeout(TIMEOUT).unwrap();
+        },
+        &NEVER,
+    ))
+    .unwrap();
+    let mut handed_off = Box::pin(pool.spawn(|| 1, &NEVER));
+    assert!(block_on(poll_once(&mut handed_off)).is_none());
+    // The held operation's place passes to the waiter as the queued one starts, so both places stay taken.
+    release.send(()).unwrap();
+    block_on(running).unwrap();
+    start.recv_timeout(TIMEOUT).unwrap();
+    let handed_off = block_on(handed_off).unwrap();
+    assert_eq!(pool.shared.state.lock().unwrap().outstanding, 2);
+    let mut beyond = Box::pin(pool.spawn(|| 2, &NEVER));
+    assert!(block_on(poll_once(&mut beyond)).is_none());
+    finish.send(()).unwrap();
+    block_on(queued).unwrap();
+    assert_eq!(block_on(handed_off).unwrap(), 1);
+    assert_eq!(block_on(block_on(beyond).unwrap()).unwrap(), 2);
+    block_on(pool.drain());
+    assert_eq!(pool.shared.state.lock().unwrap().outstanding, 0);
+}
+
+#[test]
 fn withdrawn_io_returns_its_input_with_the_admission_error() {
     for closed in [false, true] {
         let pool = BlockingPool::new(1, 1);
