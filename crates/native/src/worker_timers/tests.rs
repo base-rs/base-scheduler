@@ -380,6 +380,8 @@ fn local_capacity_and_delayed_updates_obey_registration_ownership() {
             NativeScheduler::with_options(NativeOptions {
                 worker_count: 1,
                 timer_capacity: 1,
+                // The test expires a due timer through its owner; stall rescue would expire it first if the worker were descheduled for a millisecond.
+                stall_rescue: false,
                 ..Default::default()
             })
             .unwrap(),
