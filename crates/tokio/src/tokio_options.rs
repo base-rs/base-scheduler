@@ -2,6 +2,8 @@
 // Copyright, 2026, by Samuel Williams.
 
 /// Limits for the Tokio adapter's blocking operations. Cleanup has its own worker and bounded queue.
+///
+/// When blocking operations are very short and CPU-bound, keep the runtime's worker count plus `blocking_operation_thread_count` within the available cores, or raise `blocking_operation_queue_length_limit` so that callers seldom wait: a caller woken from a blocking thread can otherwise wait milliseconds for a worker on an oversubscribed host.
 #[derive(Clone, Copy, Debug)]
 pub struct TokioOptions {
     /// Number of threads that run blocking operations, started together on first blocking use. Must be nonzero.
