@@ -10,10 +10,12 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 
+/// Counts drops of the capture it is part of, adding a thousand for a drop during unwinding, as when a closure holding it ran and panicked, so that a count of one shows the closure was dropped without running.
 struct CountDrop(Arc<AtomicUsize>);
 impl Drop for CountDrop {
     fn drop(&mut self) {
-        self.0.fetch_add(1, Ordering::SeqCst);
+        let unwinding = usize::from(std::thread::panicking());
+        self.0.fetch_add(1 + 1000 * unwinding, Ordering::SeqCst);
     }
 }
 
@@ -94,7 +96,7 @@ pub async fn panic_payload<S: Blocking>(scheduler: &S) {
     assert_eq!(*payload.downcast::<String>().unwrap(), "conformance panic");
 }
 
-/// Check that admission waits at the bound, can be cancelled while it waits, admits a waiting operation once a held one finishes, admits waiting operations in order, admits none that was cancelled or dropped, never interrupts an operation once it has started, and returns the handle of a waiting operation as it starts.
+/// Check that admission waits at the bound, can be cancelled while it waits, admits a waiting operation once a held one finishes, admits waiting operations in order, admits none that was cancelled or dropped, never interrupts an operation once it has started, and returns the handle of a waiting operation when it is admitted, before it starts.
 pub async fn admission<F: BlockingFixture>(fixture: &F) {
     waiting_admission_is_cancellable(fixture).await;
     waiting_admission_starts_after_an_operation_finishes(fixture).await;
@@ -110,11 +112,14 @@ pub async fn waiting_admission_is_cancellable<F: BlockingFixture>(fixture: &F) {
     let scheduler = fixture.scheduler();
     let guard = fixture.hold_workers().await;
     let token = Cancellation::new();
-    let mut waiting =
-        std::pin::pin!(scheduler.spawn_blocking(|| panic!("unadmitted operation ran"), &token));
+    let drops = Arc::new(AtomicUsize::new(0));
+    let capture = CountDrop(Arc::clone(&drops));
+    let operation = move || unreachable!("an unadmitted operation ran: {:p}", &capture);
+    let mut waiting = std::pin::pin!(scheduler.spawn_blocking(operation, &token));
     assert!(poll_once(waiting.as_mut()).await.is_none());
     token.cancel();
     assert!(matches!(waiting.await, Err(BlockingError::Cancelled)));
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
     drop(guard);
 }
 
@@ -238,7 +243,7 @@ pub async fn dropping_the_admission_after_the_start_never_interrupts<F: Blocking
     finish.await.unwrap();
 }
 
-/// A call that waited in line returns its handle as its operation starts, so an operation that waits for its caller, here on a channel the caller sends to once it has the handle, completes.
+/// A call that waited in line is admitted, and its handle returned, before its operation starts, so an operation that waits for its caller, here on a channel the caller sends to once it has the handle, completes.
 pub async fn a_waiting_operation_can_wait_for_its_caller<F: BlockingFixture>(fixture: &F) {
     let scheduler = fixture.scheduler();
     let guard = fixture.hold_workers().await;

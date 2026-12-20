@@ -72,7 +72,7 @@ impl<S: Selector> NativeScheduler<S> {
 
     /// Compose one independently owned I/O driver per native task worker. Drivers are entered and driven by those workers; no separate I/O thread is started. Root and external operations use the selector's documented routing policy.
     ///
-    /// The number of drivers must equal `options.workers`. Failed construction closes the selector and drops unstarted drivers. Worker shutdown continues driving accepted I/O until it retires, even after task abandonment.
+    /// The number of drivers must equal `options.worker_count`. Failed construction closes the selector and drops unstarted drivers. Worker shutdown continues driving accepted I/O until it retires, even after task abandonment.
     pub fn with_drivers<D: base_scheduler_selector::SelectorDriver>(
         selector: S,
         drivers: Vec<D>,

@@ -185,12 +185,14 @@ impl CountWakes {
     }
 }
 
-/// Counts drops of the capture it is part of.
+/// Counts drops of the capture it is part of, adding a thousand for a drop during unwinding, as when a closure holding it ran and panicked, so that a count of one shows the closure was dropped without running.
 struct CountDrop(Arc<std::sync::atomic::AtomicUsize>);
 
 impl Drop for CountDrop {
     fn drop(&mut self) {
-        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let unwinding = usize::from(std::thread::panicking());
+        self.0
+            .fetch_add(1 + 1000 * unwinding, std::sync::atomic::Ordering::SeqCst);
     }
 }
 

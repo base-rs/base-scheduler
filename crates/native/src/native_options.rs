@@ -8,7 +8,7 @@ pub struct NativeOptions {
     pub worker_count: usize,
     /// Number of threads that run blocking operations, started together on first blocking use. Must be nonzero.
     pub blocking_operation_thread_count: usize,
-    /// At most this many admitted blocking operations wait in a first-in-first-out queue for a thread; further `spawn_blocking` calls wait in admission, in first-in-first-out order, until there is room. Running operations do not count. Zero means no queue: a call is admitted only when a thread is free.
+    /// Admission keeps at most the thread count plus this many blocking operations running or waiting in a first-in-first-out queue for a thread; further `spawn_blocking` calls wait in admission, in first-in-first-out order, until there is room. Zero means no queue: a call is admitted only when a thread is free.
     pub blocking_operation_queue_length_limit: usize,
     /// Reserve at least this many simultaneous timer registrations per worker. Must be nonzero. A full owning queue returns `WouldBlock`; spare capacity on other workers is not borrowed.
     pub timer_capacity: usize,
