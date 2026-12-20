@@ -5,7 +5,8 @@
 
 use crate::{IoUringOptions, IoUringSelector, RecvMsgMultishotOptions};
 use base_scheduler::{
-    Cancellation, Ecn, ReceiveEcn, SendEcn, SocketRecvFlags, SocketRecvMessage, SocketSetOption,
+    Cancellation, Ecn, ReceiveEcn, SendEcn, SocketReceiveFlags, SocketReceiveMessage,
+    SocketSetOption,
 };
 use base_scheduler_conformance::{
     EcnFamily, EcnOptionFixture, EcnRole, LoopbackEcnFixture, PacketEcnFixture,
@@ -65,10 +66,10 @@ fn multishot_reports_the_marking_with_unchanged_capacity() {
                 .socket_recvmsg_multishot(
                     receiver,
                     RecvMsgMultishotOptions {
-                        buffers: 4,
+                        buffer_count: 4,
                         buffer_size: 8,
                     },
-                    SocketRecvFlags::default(),
+                    SocketReceiveFlags::default(),
                     &never,
                 )
                 .await
@@ -93,12 +94,12 @@ fn multishot_reports_the_marking_with_unchanged_capacity() {
                     .await
                     .unwrap();
                 send(b"12345678").await;
-                let message = receiving.recv(&never).await.unwrap().unwrap();
+                let message = receiving.receive(&never).await.unwrap().unwrap();
                 assert_eq!(message.payload(), b"12345678");
                 assert!(!message.truncated());
                 assert_eq!(message.ecn(), expected);
                 send(b"123456789").await;
-                let message = receiving.recv(&never).await.unwrap().unwrap();
+                let message = receiving.receive(&never).await.unwrap().unwrap();
                 assert_eq!(message.payload(), b"12345678");
                 assert!(message.truncated());
                 assert_eq!(message.ecn(), expected);

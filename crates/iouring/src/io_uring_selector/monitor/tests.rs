@@ -30,7 +30,7 @@ impl IoUringSelector {
         &self,
         monitor: &mut Storage,
         buffer: &mut [u8],
-        flags: SocketRecvFlags,
+        flags: SocketReceiveFlags,
         cancellation: &Cancellation,
     ) -> OperationResult<usize> {
         self.monitor_io(monitor, Interest::Readable, cancellation, |socket| {
@@ -53,7 +53,7 @@ impl IoUringSelector {
             probe,
             capacity,
             cancellation,
-            |socket| crate::retained_socket::recv(socket, buffer, SocketRecvFlags::default()),
+            |socket| crate::retained_socket::recv(socket, buffer, SocketReceiveFlags::default()),
         )
         .await
     }
@@ -62,7 +62,7 @@ impl IoUringSelector {
 fn options() -> IoUringOptions {
     IoUringOptions {
         entries: 8,
-        capacity: 8,
+        request_count_limit: 8,
         ..Default::default()
     }
 }
@@ -174,7 +174,7 @@ fn repeated_notifications_retain_one_registration_without_allocations() {
             let mut read = pin!(selector.socket_monitor_recv_poll(
                 &mut reader,
                 &mut byte,
-                SocketRecvFlags::default(),
+                SocketReceiveFlags::default(),
                 &never,
             ));
             assert!(read.as_mut().poll(&mut context).is_pending());
@@ -222,7 +222,7 @@ fn short_stream_reads_clear_readiness_only_on_would_block_and_preserve_eof() {
         block_on(selector.socket_monitor_recv_poll(
             &mut reader,
             &mut bytes,
-            SocketRecvFlags::default(),
+            SocketReceiveFlags::default(),
             &never
         ))
         .unwrap(),
@@ -246,7 +246,7 @@ fn short_stream_reads_clear_readiness_only_on_would_block_and_preserve_eof() {
         let mut receive = pin!(selector.socket_monitor_recv_poll(
             &mut reader,
             &mut bytes,
-            SocketRecvFlags::default(),
+            SocketReceiveFlags::default(),
             &never
         ));
         assert!(receive.as_mut().poll(&mut context).is_pending());
@@ -268,7 +268,7 @@ fn short_stream_reads_clear_readiness_only_on_would_block_and_preserve_eof() {
         let mut receive = pin!(selector.socket_monitor_recv_poll(
             &mut reader,
             &mut bytes,
-            SocketRecvFlags::default(),
+            SocketReceiveFlags::default(),
             &never
         ));
         assert_eq!(
@@ -282,7 +282,7 @@ fn short_stream_reads_clear_readiness_only_on_would_block_and_preserve_eof() {
         block_on(selector.socket_monitor_recv_poll(
             &mut reader,
             &mut bytes,
-            SocketRecvFlags::default(),
+            SocketReceiveFlags::default(),
             &never
         ))
         .unwrap(),
@@ -305,7 +305,7 @@ fn full_reads_keep_progress_and_short_reads_preserve_racing_notifications() {
         block_on(selector.socket_monitor_recv_poll(
             &mut reader,
             &mut full,
-            SocketRecvFlags::default(),
+            SocketReceiveFlags::default(),
             &never
         ))
         .unwrap(),
@@ -326,7 +326,7 @@ fn full_reads_keep_progress_and_short_reads_preserve_racing_notifications() {
         block_on(selector.socket_monitor_recv_poll(
             &mut reader,
             &mut short,
-            SocketRecvFlags::default(),
+            SocketReceiveFlags::default(),
             &never
         ))
         .unwrap(),
@@ -341,7 +341,7 @@ fn full_reads_keep_progress_and_short_reads_preserve_racing_notifications() {
         block_on(selector.socket_monitor_recv_poll(
             &mut reader,
             &mut full,
-            SocketRecvFlags::default(),
+            SocketReceiveFlags::default(),
             &never
         ))
         .unwrap(),
@@ -374,7 +374,7 @@ fn shutdown_readiness_survives_the_last_short_receive() {
         block_on(selector.socket_monitor_recv_poll(
             &mut reader,
             &mut bytes,
-            SocketRecvFlags::default(),
+            SocketReceiveFlags::default(),
             &never
         ))
         .unwrap(),
@@ -386,7 +386,7 @@ fn shutdown_readiness_survives_the_last_short_receive() {
         block_on(selector.socket_monitor_recv_poll(
             &mut reader,
             &mut bytes,
-            SocketRecvFlags::default(),
+            SocketReceiveFlags::default(),
             &never
         ))
         .unwrap(),
@@ -411,7 +411,7 @@ fn pending_receive_cancellation_leaves_the_stream_usable() {
         block_on(selector.socket_monitor_recv_poll(
             &mut reader,
             &mut bytes,
-            SocketRecvFlags::default(),
+            SocketReceiveFlags::default(),
             &never
         ))
         .unwrap(),
@@ -422,7 +422,7 @@ fn pending_receive_cancellation_leaves_the_stream_usable() {
         let mut receive = pin!(selector.socket_monitor_recv_poll(
             &mut reader,
             &mut bytes,
-            SocketRecvFlags::default(),
+            SocketReceiveFlags::default(),
             &cancellation
         ));
         assert!(receive.as_mut().poll(&mut context).is_pending());
@@ -437,7 +437,7 @@ fn pending_receive_cancellation_leaves_the_stream_usable() {
     let mut receive = pin!(selector.socket_monitor_recv_poll(
         &mut reader,
         &mut bytes,
-        SocketRecvFlags::default(),
+        SocketReceiveFlags::default(),
         &never
     ));
     assert_eq!(
@@ -462,7 +462,7 @@ fn peeking_and_empty_receives_keep_syscall_semantics() {
         block_on(selector.socket_monitor_recv_poll(
             &mut reader,
             &mut bytes,
-            SocketRecvFlags::default(),
+            SocketReceiveFlags::default(),
             &never
         ))
         .unwrap(),
@@ -476,7 +476,7 @@ fn peeking_and_empty_receives_keep_syscall_semantics() {
         block_on(selector.socket_monitor_recv_poll(
             &mut reader,
             &mut [],
-            SocketRecvFlags::default(),
+            SocketReceiveFlags::default(),
             &never
         ))
         .unwrap(),
@@ -486,7 +486,7 @@ fn peeking_and_empty_receives_keep_syscall_semantics() {
         block_on(selector.socket_monitor_recv_poll(
             &mut reader,
             &mut bytes,
-            SocketRecvFlags { peek: true },
+            SocketReceiveFlags { peek: true },
             &never
         ))
         .unwrap(),
@@ -502,7 +502,7 @@ fn peeking_and_empty_receives_keep_syscall_semantics() {
         block_on(selector.socket_monitor_recv_poll(
             &mut reader,
             &mut bytes,
-            SocketRecvFlags { peek: true },
+            SocketReceiveFlags { peek: true },
             &never
         ))
         .unwrap(),
@@ -513,7 +513,7 @@ fn peeking_and_empty_receives_keep_syscall_semantics() {
         block_on(selector.socket_monitor_recv_poll(
             &mut reader,
             &mut bytes,
-            SocketRecvFlags::default(),
+            SocketReceiveFlags::default(),
             &never
         ))
         .unwrap(),
@@ -545,7 +545,7 @@ fn datagram_scalar_receives_do_not_treat_short_messages_as_stream_exhaustion() {
             block_on(selector.socket_monitor_recv_poll(
                 &mut reader,
                 &mut bytes,
-                SocketRecvFlags::default(),
+                SocketReceiveFlags::default(),
                 &never
             ))
             .unwrap(),
@@ -567,7 +567,7 @@ fn unconnected_stream_receives_return_the_os_error_without_waiting() {
     let result = block_on(poll_once(selector.socket_monitor_recv_poll(
         &mut reader,
         &mut bytes,
-        SocketRecvFlags::default(),
+        SocketReceiveFlags::default(),
         &never,
     )))
     .expect("unconnected receive must not wait for readiness");
@@ -612,7 +612,7 @@ fn cancelled_and_dropped_waiters_leave_the_registration_active() {
     let mut read = pin!(selector.socket_monitor_recv_poll(
         &mut reader,
         &mut byte,
-        SocketRecvFlags::default(),
+        SocketReceiveFlags::default(),
         &never
     ));
     drive(&mut worker, &mut context, read.as_mut()).unwrap();
@@ -682,7 +682,7 @@ fn driver_abandonment_notifies_active_queued_and_submission_space_waiters() {
     for turns in [0, 1, 2] {
         let (selector, mut driver) = IoUringSelector::new(IoUringOptions {
             entries: 1,
-            capacity: 1,
+            request_count_limit: 1,
             ..Default::default()
         })
         .unwrap();
@@ -714,7 +714,7 @@ fn driver_abandonment_notifies_active_queued_and_submission_space_waiters() {
 #[test]
 fn registrations_do_not_consume_transient_operation_capacity() {
     let (selector, driver) = IoUringSelector::new(IoUringOptions {
-        capacity: 1,
+        request_count_limit: 1,
         ..options()
     })
     .unwrap();
@@ -877,7 +877,7 @@ fn incompatible_closed_selectors_and_exhausted_ids_reject_waits() {
         block_on(other.socket_monitor_recv_poll(
             &mut reader,
             &mut byte,
-            SocketRecvFlags::default(),
+            SocketReceiveFlags::default(),
             &Cancellation::never()
         ))
         .unwrap_err()
@@ -897,7 +897,7 @@ fn incompatible_closed_selectors_and_exhausted_ids_reject_waits() {
         block_on(selector.socket_monitor_recv_poll(
             &mut reader,
             &mut byte,
-            SocketRecvFlags::default(),
+            SocketReceiveFlags::default(),
             &Cancellation::never()
         ))
         .unwrap_err()
@@ -1075,7 +1075,7 @@ fn one_shot_compatibility_waits_rearm_after_each_terminal_completion() {
         let mut read = pin!(selector.socket_monitor_recv_poll(
             &mut reader,
             &mut byte,
-            SocketRecvFlags::default(),
+            SocketReceiveFlags::default(),
             &never
         ));
         assert!(read.as_mut().poll(&mut context).is_pending());
@@ -1253,7 +1253,7 @@ fn move_active_monitor_future(receive_payload: bool) {
             Box::pin(selector.socket_monitor_recv_poll(
                 &mut reader,
                 &mut byte,
-                SocketRecvFlags::default(),
+                SocketReceiveFlags::default(),
                 &never,
             ))
         } else {
@@ -1402,7 +1402,7 @@ fn a_forgotten_wait_does_not_prevent_reuse_or_retirement() {
         let mut reading = pin!(selector.socket_monitor_recv_poll(
             &mut reader,
             &mut byte,
-            SocketRecvFlags::default(),
+            SocketReceiveFlags::default(),
             &never,
         ));
         assert_eq!(
@@ -1433,7 +1433,7 @@ fn dropping_a_task_retires_its_cached_waker_without_socket_activity() {
             selector,
             vec![driver],
             NativeExecutorOptions {
-                workers: 1,
+                worker_count: 1,
                 ..Default::default()
             },
         )
@@ -1452,7 +1452,7 @@ fn dropping_a_task_retires_its_cached_waker_without_socket_activity() {
             let mut reading = pin!(shared.selector().socket_monitor_recv_poll(
                 &mut reader,
                 &mut byte,
-                SocketRecvFlags::default(),
+                SocketReceiveFlags::default(),
                 &never,
             ));
             let mut ready = Some((ready, inspect));
@@ -1508,7 +1508,7 @@ fn abandoning_a_child_wait_does_not_retain_its_parent_task() {
                 let mut reading = pin!(shared.socket_monitor_recv_poll(
                     &mut reader,
                     &mut byte,
-                    SocketRecvFlags::default(),
+                    SocketReceiveFlags::default(),
                     &never,
                 ));
                 poll_fn(|context| {
@@ -1577,7 +1577,7 @@ fn datagram_boundaries_including_empty_messages_reuse_one_registration() {
             let mut receive = pin!(selector.socket_monitor_recvmsg_poll(
                 &mut reader,
                 &mut buffers,
-                SocketRecvFlags::default(),
+                SocketReceiveFlags::default(),
                 crate::retained_socket::Receive::Packet,
                 &never,
             ));
@@ -1624,7 +1624,7 @@ fn a_general_tcp_monitor_keeps_syscall_first_behavior_after_short_reads() {
         block_on(selector.socket_monitor_recv_poll(
             &mut reader,
             &mut buffer,
-            SocketRecvFlags::default(),
+            SocketReceiveFlags::default(),
             &never,
         ))
         .unwrap(),
@@ -1638,7 +1638,7 @@ fn a_general_tcp_monitor_keeps_syscall_first_behavior_after_short_reads() {
         block_on(selector.socket_monitor_recv_poll(
             &mut reader,
             &mut buffer,
-            SocketRecvFlags::default(),
+            SocketReceiveFlags::default(),
             &never,
         ))
         .unwrap(),
@@ -1670,7 +1670,7 @@ fn a_stream_monitor_on_a_datagram_socket_keeps_message_semantics() {
             block_on(selector.socket_monitor_recv_poll(
                 &mut reader,
                 &mut buffer,
-                SocketRecvFlags::default(),
+                SocketReceiveFlags::default(),
                 &never,
             ))
             .unwrap(),
@@ -1730,7 +1730,7 @@ fn urgent_tcp_boundary(monitor: impl Fn(&IoUringSelector, &NativeSocket) -> Stor
         let count = block_on(selector.socket_monitor_recv_poll(
             &mut reader,
             &mut buffer,
-            SocketRecvFlags::default(),
+            SocketReceiveFlags::default(),
             &never,
         ))
         .unwrap();
@@ -1739,7 +1739,7 @@ fn urgent_tcp_boundary(monitor: impl Fn(&IoUringSelector, &NativeSocket) -> Stor
             let mut receive = pin!(selector.socket_monitor_recv_poll(
                 &mut reader,
                 &mut buffer,
-                SocketRecvFlags::default(),
+                SocketReceiveFlags::default(),
                 &never,
             ));
             let deadline = std::time::Instant::now() + Duration::from_millis(100);
@@ -1767,7 +1767,7 @@ fn urgent_tcp_boundary(monitor: impl Fn(&IoUringSelector, &NativeSocket) -> Stor
             let mut receive = pin!(selector.socket_monitor_recv_poll(
                 &mut reader,
                 &mut buffer,
-                SocketRecvFlags::default(),
+                SocketReceiveFlags::default(),
                 &never,
             ));
             assert!(receive.as_mut().poll(&mut context).is_pending());
@@ -1888,7 +1888,7 @@ fn repolling_a_pending_receive_can_read_before_the_driver_reports_readiness() {
         let mut receive = pin!(selector.socket_monitor_recv_poll(
             &mut reader,
             &mut bytes,
-            SocketRecvFlags::default(),
+            SocketReceiveFlags::default(),
             &never,
         ));
         assert!(receive.as_mut().poll(&mut context).is_pending());
@@ -1905,7 +1905,7 @@ fn repolling_a_pending_receive_can_read_before_the_driver_reports_readiness() {
         let mut receive = pin!(selector.socket_monitor_recv_poll(
             &mut reader,
             &mut bytes,
-            SocketRecvFlags::default(),
+            SocketReceiveFlags::default(),
             &never,
         ));
         assert!(receive.as_mut().poll(&mut context).is_pending());
@@ -1934,7 +1934,7 @@ fn cancelling_a_pending_receive_preserves_bytes_that_are_already_available() {
         let mut receive = pin!(selector.socket_monitor_recv_poll(
             &mut reader,
             &mut bytes,
-            SocketRecvFlags::default(),
+            SocketReceiveFlags::default(),
             &cancellation,
         ));
         assert!(receive.as_mut().poll(&mut context).is_pending());
@@ -1949,7 +1949,7 @@ fn cancelling_a_pending_receive_preserves_bytes_that_are_already_available() {
         block_on(selector.socket_monitor_recv_poll(
             &mut reader,
             &mut bytes,
-            SocketRecvFlags::default(),
+            SocketReceiveFlags::default(),
             &Cancellation::never(),
         ))
         .unwrap(),
@@ -1979,7 +1979,7 @@ fn cancellation_racing_would_block_does_not_wait_for_readiness() {
     let result = block_on(poll_once(selector.socket_monitor_recv_poll(
         &mut reader,
         &mut byte,
-        SocketRecvFlags::default(),
+        SocketReceiveFlags::default(),
         &cancellation,
     )));
     assert!(matches!(result, Some(Err(OperationError::Cancelled(_)))));

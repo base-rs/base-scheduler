@@ -39,7 +39,7 @@ where
         let mut peek = [0];
         assert_eq!(
             reader
-                .read_into_with_flags(&mut peek, SocketRecvFlags { peek: true }, &never)
+                .read_into_with_flags(&mut peek, SocketReceiveFlags { peek: true }, &never)
                 .await
                 .unwrap()
                 .bytes,
@@ -100,7 +100,7 @@ pub async fn scalar_pre_cancelled<S: SocketTestScheduler>(
         scheduler,
         receiver,
         &mut target,
-        SocketRecvFlags::default(),
+        SocketReceiveFlags::default(),
         &never,
     ));
     cancelled(
@@ -108,7 +108,7 @@ pub async fn scalar_pre_cancelled<S: SocketTestScheduler>(
             scheduler,
             receiver,
             &mut target,
-            SocketRecvFlags::default(),
+            SocketReceiveFlags::default(),
             &token,
         )
         .await,
@@ -119,7 +119,7 @@ pub async fn scalar_pre_cancelled<S: SocketTestScheduler>(
             scheduler,
             receiver,
             &mut target,
-            SocketRecvFlags::default(),
+            SocketReceiveFlags::default(),
             &never
         )
         .await
@@ -157,7 +157,7 @@ pub async fn scalar_transfer<S: SocketTestScheduler>(
             scheduler,
             receiver,
             &mut peek,
-            SocketRecvFlags { peek: true },
+            SocketReceiveFlags { peek: true },
             &never
         )
         .await
@@ -173,7 +173,7 @@ pub async fn scalar_transfer<S: SocketTestScheduler>(
             scheduler,
             receiver,
             &mut chunk[..(6 - received).min(2)],
-            SocketRecvFlags::default(),
+            SocketReceiveFlags::default(),
             &never,
         )
         .await
@@ -194,7 +194,7 @@ pub async fn scalar_cancellation<S: SocketTestScheduler>(scheduler: &S, receiver
             scheduler,
             receiver,
             &mut target,
-            SocketRecvFlags::default(),
+            SocketReceiveFlags::default(),
             &token
         ));
         let probe = Arc::new(WakeProbe::default());
@@ -263,7 +263,7 @@ pub async fn scalar_readiness_and_eof<S: SocketTestScheduler + SocketShutdown>(
             scheduler,
             receiver,
             &mut target,
-            SocketRecvFlags::default(),
+            SocketReceiveFlags::default(),
             &never
         ));
         assert!(poll_once(&mut receiving).await.is_none());
@@ -291,7 +291,7 @@ pub async fn scalar_readiness_and_eof<S: SocketTestScheduler + SocketShutdown>(
             scheduler,
             receiver,
             &mut target,
-            SocketRecvFlags::default(),
+            SocketReceiveFlags::default(),
             &never
         )
         .await
@@ -350,7 +350,7 @@ pub async fn message_pre_cancelled<S: SocketTestScheduler>(
             scheduler,
             receiver,
             &mut vectors,
-            SocketRecvFlags::default(),
+            SocketReceiveFlags::default(),
             &never,
         ));
         cancelled(
@@ -358,7 +358,7 @@ pub async fn message_pre_cancelled<S: SocketTestScheduler>(
                 scheduler,
                 receiver,
                 &mut vectors,
-                SocketRecvFlags::default(),
+                SocketReceiveFlags::default(),
                 &token,
             )
             .await,
@@ -370,7 +370,7 @@ pub async fn message_pre_cancelled<S: SocketTestScheduler>(
             scheduler,
             receiver,
             &mut [IoSliceMut::new(&mut target)],
-            SocketRecvFlags::default(),
+            SocketReceiveFlags::default(),
             &never
         )
         .await
@@ -423,7 +423,7 @@ pub async fn message_transfer<S: SocketTestScheduler>(
                 scheduler,
                 receiver,
                 pending,
-                SocketRecvFlags::default(),
+                SocketReceiveFlags::default(),
                 &never,
             )
             .await
@@ -454,7 +454,7 @@ pub async fn message_cancellation<S: SocketTestScheduler>(scheduler: &S, receive
                 scheduler,
                 receiver,
                 &mut vectors,
-                SocketRecvFlags::default(),
+                SocketReceiveFlags::default(),
                 &token
             ));
             let probe = Arc::new(WakeProbe::default());
@@ -526,7 +526,7 @@ pub async fn message_readiness<S: SocketTestScheduler>(
             scheduler,
             receiver,
             &mut vectors,
-            SocketRecvFlags::default(),
+            SocketReceiveFlags::default(),
             &never
         ));
         assert!(poll_once(&mut receiving).await.is_none());
@@ -579,7 +579,7 @@ pub async fn datagram_truncation<S: SocketTestScheduler + SocketLocalAddress>(
         scheduler,
         receiver,
         &mut [IoSliceMut::new(&mut first), IoSliceMut::new(&mut second)],
-        SocketRecvFlags { peek: true },
+        SocketReceiveFlags { peek: true },
         &never,
     )
     .await
@@ -594,7 +594,7 @@ pub async fn datagram_truncation<S: SocketTestScheduler + SocketLocalAddress>(
         scheduler,
         receiver,
         &mut [IoSliceMut::new(&mut target)],
-        SocketRecvFlags::default(),
+        SocketReceiveFlags::default(),
         &never,
     )
     .await
@@ -620,7 +620,7 @@ pub async fn datagram_truncation<S: SocketTestScheduler + SocketLocalAddress>(
         scheduler,
         receiver,
         &mut [IoSliceMut::new(&mut target)],
-        SocketRecvFlags::default(),
+        SocketReceiveFlags::default(),
         &never,
     )
     .await
@@ -658,7 +658,7 @@ pub async fn datagram_empty<S: SocketTestScheduler + SocketLocalAddress>(
         scheduler,
         receiver,
         &mut [],
-        SocketRecvFlags::default(),
+        SocketReceiveFlags::default(),
         &never,
     )
     .await
@@ -683,7 +683,7 @@ pub async fn datagram_empty<S: SocketTestScheduler + SocketLocalAddress>(
         scheduler,
         receiver,
         &mut [IoSliceMut::new(&mut target)],
-        SocketRecvFlags::default(),
+        SocketReceiveFlags::default(),
         &never,
     )
     .await

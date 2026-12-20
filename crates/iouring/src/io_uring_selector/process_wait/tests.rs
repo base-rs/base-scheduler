@@ -99,7 +99,7 @@ fn optional_waitid_uses_the_shared_fallback_when_unavailable() {
 fn capacity_cancellation_closure_and_identifier_exhaustion_prevent_submission() {
     for cancel in [true, false] {
         let (selector, driver) = IoUringSelector::new(IoUringOptions {
-            capacity: 1,
+            request_count_limit: 1,
             ..Default::default()
         })
         .unwrap();

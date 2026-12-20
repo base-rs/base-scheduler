@@ -33,7 +33,7 @@ type Sleep = Pin<Box<dyn Future<Output = base_scheduler::OperationResult<()>> + 
 fn scheduler(workers: usize) -> Arc<NativeScheduler> {
     Arc::new(
         NativeScheduler::with_options(NativeOptions {
-            workers,
+            worker_count: workers,
             ..Default::default()
         })
         .unwrap(),

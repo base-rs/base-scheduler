@@ -1,19 +1,19 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-/// Limits for synchronous work. Cleanup uses a separate worker with the same admission capacity.
+/// Limits for blocking operations. Cleanup has its own worker and bounded queue.
 #[derive(Clone, Copy, Debug)]
 pub struct SelectorOptions {
-    /// Maximum simultaneous synchronous operations. Must be nonzero.
-    pub threads: usize,
-    /// Maximum admitted blocking jobs, including queued and running work. Must be nonzero.
-    pub capacity: usize,
+    /// Number of threads that run blocking operations, started together on first blocking use. Must be nonzero.
+    pub blocking_operation_thread_count: usize,
+    /// Admission keeps at most the thread count plus this many blocking operations running or waiting in a first-in-first-out queue for a thread; further `spawn_blocking` calls wait in admission, in first-in-first-out order, until there is room. Zero means no queue: a call is admitted only when a thread is free.
+    pub blocking_operation_queue_length_limit: usize,
 }
 impl Default for SelectorOptions {
     fn default() -> Self {
         Self {
-            threads: 4,
-            capacity: 64,
+            blocking_operation_thread_count: 4,
+            blocking_operation_queue_length_limit: 64,
         }
     }
 }

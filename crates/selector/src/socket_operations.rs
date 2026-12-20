@@ -299,7 +299,7 @@ impl ReadinessSelector {
         &self,
         socket: &NativeSocket,
         buffer: &mut [u8],
-        flags: SocketRecvFlags,
+        flags: SocketReceiveFlags,
         cancellation: &Cancellation,
     ) -> OperationResult<usize> {
         self.socket_operation(
@@ -319,9 +319,9 @@ impl ReadinessSelector {
         &self,
         socket: &NativeSocket,
         buffer: &mut [std::io::IoSliceMut<'_>],
-        flags: SocketRecvFlags,
+        flags: SocketReceiveFlags,
         cancellation: &Cancellation,
-    ) -> OperationResult<SocketRecvResult> {
+    ) -> OperationResult<SocketReceiveResult> {
         self.socket_operation(
             socket,
             buffer,
@@ -405,9 +405,9 @@ impl ReadinessSelector {
         &self,
         socket: &NativeSocket,
         buffers: B,
-        flags: SocketRecvFlags,
+        flags: SocketReceiveFlags,
         cancellation: &Cancellation,
-    ) -> (OperationResult<SocketRecvResult>, B) {
+    ) -> (OperationResult<SocketReceiveResult>, B) {
         let mut vectors = IoVectors::new();
         self.socket_operation(
             socket,

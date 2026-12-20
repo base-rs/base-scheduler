@@ -70,7 +70,7 @@ fn a_partial_selector_keeps_its_own_resource_type_and_needs_no_executor() {
     let scheduler = NativeScheduler::with_selector(
         selector,
         NativeExecutorOptions {
-            workers: 1,
+            worker_count: 1,
             ..Default::default()
         },
     )
@@ -104,7 +104,7 @@ fn failed_composition_closes_the_supplied_selector() {
         NativeScheduler::with_selector(
             selector,
             NativeExecutorOptions {
-                workers: 0,
+                worker_count: 0,
                 ..Default::default()
             }
         )
@@ -180,7 +180,7 @@ fn optional_file_capabilities_preserve_custom_resources_arguments_and_errors() {
             retired: Arc::default(),
         },
         NativeExecutorOptions {
-            workers: 1,
+            worker_count: 1,
             ..Default::default()
         },
     )
@@ -296,7 +296,7 @@ fn custom_signal_capability_preserves_the_selectors_signal_and_subscription_type
             retired: Arc::default(),
         },
         NativeExecutorOptions {
-            workers: 1,
+            worker_count: 1,
             ..Default::default()
         },
     )
@@ -318,7 +318,7 @@ fn portable_pool_capacity_is_independent_of_worker_count() {
     use base_scheduler::{BufferPoolOptions, BufferPooling};
     for workers in [1, 3] {
         let scheduler = NativeScheduler::with_options(base_scheduler_native::NativeOptions {
-            workers,
+            worker_count: workers,
             ..Default::default()
         })
         .unwrap();

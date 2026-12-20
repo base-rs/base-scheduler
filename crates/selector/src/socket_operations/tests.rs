@@ -10,10 +10,10 @@ use std::{
 };
 
 const TIMEOUT: Duration = Duration::from_secs(10);
-fn scheduler(capacity: usize) -> ReadinessSelector {
+fn scheduler(blocking_operation_thread_count: usize) -> ReadinessSelector {
     ReadinessSelector::with_options(crate::SelectorOptions {
-        threads: 1,
-        capacity,
+        blocking_operation_thread_count,
+        ..Default::default()
     })
     .unwrap()
 }
@@ -244,10 +244,7 @@ fn native_cleanup_failure_is_reported_by_each_cleanup_operation() {
             &scheduler,
             SocketDomain::Ipv4,
         ));
-        scheduler.cleanup = crate::blocking_pool::BlockingPool::new(crate::SelectorOptions {
-            threads: 1,
-            capacity: 1,
-        });
+        scheduler.cleanup = crate::blocking_pool::BlockingPool::new(1, 1);
         scheduler.cleanup.fail_start_at = Some(0);
         let error = match operation {
             0 => block_on(scheduler.socket_close(client)),
@@ -371,7 +368,7 @@ fn prepared_message_io_reuses_vectors_and_payload_without_fresh_allocations() {
             let received = wait(scheduler.socket_recvmsg(
                 &server,
                 buffers.take().unwrap(),
-                SocketRecvFlags::default(),
+                SocketReceiveFlags::default(),
                 &token,
             ));
             assert_eq!(received.0.unwrap().bytes, 8);
@@ -421,7 +418,7 @@ fn borrowed_operations_reject_closed_schedulers_and_preserve_storage_on_errors()
     let mut pending = Box::pin(scheduler.socket_recv_poll(
         &socket,
         &mut target,
-        SocketRecvFlags::default(),
+        SocketReceiveFlags::default(),
         &never,
     ));
     assert!(block_on(poll_once(&mut pending)).is_none());
@@ -434,7 +431,7 @@ fn borrowed_operations_reject_closed_schedulers_and_preserve_storage_on_errors()
         block_on(scheduler.socket_recv_poll(
             &socket,
             &mut target,
-            SocketRecvFlags::default(),
+            SocketReceiveFlags::default(),
             &never
         ))
         .unwrap_err()
@@ -445,7 +442,7 @@ fn borrowed_operations_reject_closed_schedulers_and_preserve_storage_on_errors()
         block_on(scheduler.socket_recvmsg_poll(
             &socket,
             &mut [IoSliceMut::new(&mut target)],
-            SocketRecvFlags::default(),
+            SocketReceiveFlags::default(),
             &never
         ))
         .unwrap_err()

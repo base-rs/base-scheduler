@@ -25,11 +25,11 @@ scheduler.block_on(async {
 
 ## Ownership and shutdown
 
-Operation futures receive the scheduler and cancellation explicitly. Task handles own execution: dropping a handle requests destruction after any active poll returns. Close stops admission and wakes socket and timer waits, while preserving live task owners. Coordinate cancellation and await tasks before `shutdown().await`, which drains accepted work. Dropping the scheduler closes it without blocking the dropping thread. A spawned task or blocking job must not await shutdown of its own scheduler. A task, syscall, or closure that never returns can prevent graceful shutdown.
+Operation futures receive the scheduler and cancellation explicitly. Task handles own execution: dropping a handle requests destruction after any active poll returns. Close stops admission and wakes socket and timer waits, while preserving live task owners. Coordinate cancellation and await tasks before `shutdown().await`, which drains accepted work. Dropping the scheduler closes it without blocking the dropping thread. A spawned task or blocking operation must not await shutdown of its own scheduler. A task, syscall, or closure that never returns can prevent graceful shutdown.
 
 Sockets have no scheduler-instance affinity. Finish outstanding operations before exclusive close. TCP resources imported from the standard library must remain nonblocking through any external aliases.
 
-`NativeOptions` configures executor workers, blocking workers, admitted blocking jobs, and timer slots per worker. A full owning timer queue returns `WouldBlock`, even if another worker has capacity; a closed scheduler returns `BrokenPipe` for pending clock and socket operations.
+`NativeOptions` configures executor workers, the threads that run blocking operations and how many admitted operations wait for them, and timer slots per worker. A full owning timer queue returns `WouldBlock`, even if another worker has capacity; a closed scheduler returns `BrokenPipe` for pending clock and socket operations.
 
 ## Worker timers
 
@@ -52,11 +52,11 @@ use base_scheduler_native::{NativeExecutorOptions, NativeScheduler};
 use base_scheduler_selector::{ReadinessSelector, SelectorOptions};
 
 let selector = ReadinessSelector::with_options(SelectorOptions {
-    threads: 2,
-    capacity: 128,
+    blocking_operation_thread_count: 2,
+    blocking_operation_queue_length_limit: 16,
 })?;
 let scheduler = NativeScheduler::with_selector(selector, NativeExecutorOptions {
-    workers: 2,
+    worker_count: 2,
     timer_capacity: 128,
     ..Default::default()
 })?;

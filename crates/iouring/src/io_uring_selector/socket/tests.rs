@@ -292,7 +292,7 @@ fn ready_owned_writes_preserve_the_owner_without_consuming_ring_capacity() {
     let mut received = [0; 5];
     assert_eq!(
         receiver
-            .try_recv(&mut received, SocketRecvFlags::default())
+            .try_recv(&mut received, SocketReceiveFlags::default())
             .unwrap(),
         5
     );
@@ -334,7 +334,7 @@ fn owned_write_fast_path_errors_and_ring_fallbacks_preserve_the_owner() {
             let mut received = [0; 4];
             assert_eq!(
                 receiver
-                    .try_recv(&mut received, SocketRecvFlags::default())
+                    .try_recv(&mut received, SocketReceiveFlags::default())
                     .unwrap(),
                 4
             );
@@ -371,7 +371,7 @@ fn owned_write_checks_precancellation_and_closure_before_sending() {
     let mut bytes = [0; 16];
     assert_eq!(
         receiver
-            .try_recv(&mut bytes, SocketRecvFlags::default())
+            .try_recv(&mut bytes, SocketReceiveFlags::default())
             .unwrap_err()
             .kind(),
         io::ErrorKind::WouldBlock
@@ -402,13 +402,13 @@ fn empty_owned_write_sends_one_udp_datagram_and_returns_the_owner() {
     let mut bytes = [0; 1];
     assert_eq!(
         receiver
-            .try_recv(&mut bytes, SocketRecvFlags::default())
+            .try_recv(&mut bytes, SocketReceiveFlags::default())
             .unwrap(),
         0
     );
     assert_eq!(
         receiver
-            .try_recv(&mut bytes, SocketRecvFlags::default())
+            .try_recv(&mut bytes, SocketReceiveFlags::default())
             .unwrap_err()
             .kind(),
         io::ErrorKind::WouldBlock

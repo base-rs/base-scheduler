@@ -185,12 +185,12 @@ pub(crate) async fn run(
     println!(
         "{}",
         serde_json::json!({
-            "connections": connections, "bytes": bytes, "offered_requests_per_second": rate, "paced_send_delay_p50_us": delay(0.5), "paced_send_delay_p99_us": delay(0.99), "paced_send_delay_max_us": delay(1.0), "warmup_seconds": warmup.as_secs_f64(), "seconds": duration.as_secs_f64(),
+            "connections": connections, "bytes": bytes, "offered_requests_per_second": rate, "paced_send_delay_p50_us": delay(0.5), "paced_send_delay_p99_us": delay(0.99), "paced_send_delay_maximum_us": delay(1.0), "warmup_seconds": warmup.as_secs_f64(), "seconds": duration.as_secs_f64(),
             "requests": latency.len(), "requests_per_second": latency.len() as f64 / duration.as_secs_f64(),
             "payload_mib_per_second": latency.len() as f64 * bytes as f64 / duration.as_secs_f64() / 1048576.0,
             "rtt_mean_us": latency.mean() / 1000.0, "rtt_p50_us": latency.value_at_quantile(0.50) as f64 / 1000.0,
             "rtt_p95_us": latency.value_at_quantile(0.95) as f64 / 1000.0, "rtt_p99_us": latency.value_at_quantile(0.99) as f64 / 1000.0,
-            "rtt_max_us": latency.max() as f64 / 1000.0,
+            "rtt_maximum_us": latency.max() as f64 / 1000.0,
         })
     );
     Ok(())

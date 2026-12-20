@@ -222,8 +222,12 @@ impl Shared {
     }
 }
 impl TaskService {
-    pub(crate) fn new(threads: usize, timer_capacity: usize, rescue: bool) -> io::Result<Self> {
-        let queues: Vec<_> = (0..threads)
+    pub(crate) fn new(
+        worker_count: usize,
+        timer_capacity: usize,
+        rescue: bool,
+    ) -> io::Result<Self> {
+        let queues: Vec<_> = (0..worker_count)
             .map(|_| std::array::from_fn(|_| Worker::new_fifo()))
             .collect();
         let service = Self {

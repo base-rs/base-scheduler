@@ -33,16 +33,16 @@ fn driven<F: Future>(worker: &mut crate::IoUringWorker, future: F) -> F::Output 
 fn receiver(
     selector: &IoUringSelector,
     socket: &NativeSocket,
-    buffers: u16,
+    buffer_count: u16,
     buffer_size: usize,
 ) -> RecvMsgMultishot {
     block_on(selector.socket_recvmsg_multishot(
         socket,
         RecvMsgMultishotOptions {
-            buffers,
+            buffer_count,
             buffer_size,
         },
-        SocketRecvFlags::default(),
+        SocketReceiveFlags::default(),
         &Cancellation::never(),
     ))
     .unwrap()
@@ -61,7 +61,9 @@ fn persistent_stream_reuses_one_submission_and_keeps_leases_alive_after_shutdown
     for index in 0..20 {
         let bytes = [index; 4];
         sender.try_send(&bytes, SocketSendFlags::default()).unwrap();
-        let message = drive(&mut driver, receiving.recv(&never)).unwrap().unwrap();
+        let message = drive(&mut driver, receiving.receive(&never))
+            .unwrap()
+            .unwrap();
         assert_eq!(message.payload(), &bytes);
         if index == 0 {
             saved = Some(message);
@@ -109,7 +111,7 @@ fn empty_datagrams_truncation_and_exhaustion_preserve_message_boundaries() {
     sender
         .send_to(b"abcdef", socket.local_addr().unwrap())
         .unwrap();
-    let first = drive(&mut driver, receiving.recv(&Cancellation::never()))
+    let first = drive(&mut driver, receiving.receive(&Cancellation::never()))
         .unwrap()
         .unwrap();
     assert_eq!(first.payload(), b"abcd");
@@ -126,7 +128,7 @@ fn empty_datagrams_truncation_and_exhaustion_preserve_message_boundaries() {
     }
     assert!(!driver.reactor.as_ref().unwrap().dormant.is_empty());
     drop(first);
-    let second = drive(&mut driver, receiving.recv(&Cancellation::never()))
+    let second = drive(&mut driver, receiving.receive(&Cancellation::never()))
         .unwrap()
         .unwrap();
     assert!(second.payload().is_empty());
@@ -191,7 +193,7 @@ fn cancellation_and_abandonment_retire_before_exclusive_socket_close() {
             drop(receiving);
         } else {
             let token = Cancellation::new();
-            let mut next = Box::pin(receiving.recv(&token));
+            let mut next = Box::pin(receiving.receive(&token));
             assert!(block_on(poll_once(&mut next)).is_none());
             token.cancel();
             assert!(matches!(
@@ -223,14 +225,19 @@ fn construction_is_lazy_and_rejects_invalid_options_peeking_cancellation_and_clo
     ));
     let never = Cancellation::never();
     let options = RecvMsgMultishotOptions::default();
-    drop(selector.socket_recvmsg_multishot(&socket, options, SocketRecvFlags::default(), &never));
+    drop(selector.socket_recvmsg_multishot(
+        &socket,
+        options,
+        SocketReceiveFlags::default(),
+        &never,
+    ));
     assert_eq!(
         selector.controllers[0]
             .next_identifier
             .load(Ordering::Relaxed),
         0
     );
-    for (buffers, buffer_size) in [
+    for (buffer_count, buffer_size) in [
         (0, 1),
         (65535, 1),
         (1, 0),
@@ -238,14 +245,14 @@ fn construction_is_lazy_and_rejects_invalid_options_peeking_cancellation_and_clo
         (1, i32::MAX as usize),
     ] {
         assert!(
-            matches!(block_on(selector.socket_recvmsg_multishot(&socket, RecvMsgMultishotOptions { buffers, buffer_size }, SocketRecvFlags::default(), &never)), Err(OperationError::Io(error)) if error.kind() == io::ErrorKind::InvalidInput)
+            matches!(block_on(selector.socket_recvmsg_multishot(&socket, RecvMsgMultishotOptions { buffer_count, buffer_size }, SocketReceiveFlags::default(), &never)), Err(OperationError::Io(error)) if error.kind() == io::ErrorKind::InvalidInput)
         );
     }
     assert!(
         block_on(selector.socket_recvmsg_multishot(
             &socket,
             options,
-            SocketRecvFlags { peek: true },
+            SocketReceiveFlags { peek: true },
             &never
         ))
         .is_err()
@@ -256,7 +263,7 @@ fn construction_is_lazy_and_rejects_invalid_options_peeking_cancellation_and_clo
         block_on(selector.socket_recvmsg_multishot(
             &socket,
             options,
-            SocketRecvFlags::default(),
+            SocketReceiveFlags::default(),
             &token
         )),
         Err(OperationError::Cancelled(_))
@@ -266,7 +273,7 @@ fn construction_is_lazy_and_rejects_invalid_options_peeking_cancellation_and_clo
         block_on(selector.socket_recvmsg_multishot(
             &socket,
             options,
-            SocketRecvFlags::default(),
+            SocketReceiveFlags::default(),
             &never
         ))
         .is_err()
@@ -284,7 +291,7 @@ fn eof_follows_data_and_leases_support_owned_writes() {
     sender
         .try_send(b"echo", SocketSendFlags::default())
         .unwrap();
-    let message = drive(&mut driver, receiving.recv(&Cancellation::never()))
+    let message = drive(&mut driver, receiving.receive(&Cancellation::never()))
         .unwrap()
         .unwrap();
     let pointer = message.payload().as_ptr();
@@ -301,7 +308,7 @@ fn eof_follows_data_and_leases_support_owned_writes() {
             selector.socket_recv_poll(
                 &sender,
                 &mut bytes,
-                SocketRecvFlags::default(),
+                SocketReceiveFlags::default(),
                 &Cancellation::never()
             )
         )
@@ -312,7 +319,7 @@ fn eof_follows_data_and_leases_support_owned_writes() {
     drop(returned);
     drop(sender);
     assert!(
-        drive(&mut driver, receiving.recv(&Cancellation::never()))
+        drive(&mut driver, receiving.receive(&Cancellation::never()))
             .unwrap()
             .is_none()
     );
@@ -332,12 +339,12 @@ fn remote_return_rearms_the_original_pool_and_forgotten_receivers_drain_on_shutd
     sender
         .try_send(b"first", SocketSendFlags::default())
         .unwrap();
-    let first = drive(&mut driver, receiving.recv(&Cancellation::never()))
+    let first = drive(&mut driver, receiving.receive(&Cancellation::never()))
         .unwrap()
         .unwrap();
     assert_eq!(first.payload(), b"firs");
     std::thread::spawn(move || drop(first)).join().unwrap();
-    let second = drive(&mut driver, receiving.recv(&Cancellation::never()))
+    let second = drive(&mut driver, receiving.receive(&Cancellation::never()))
         .unwrap()
         .unwrap();
     assert_eq!(second.payload(), b"t");
@@ -364,7 +371,7 @@ fn unpublished_receivers_are_notified_when_the_driver_is_dropped() {
         };
         let mut receiving = receiver(&selector, &socket, 1, 8);
         drop(owner);
-        assert!(block_on(receiving.recv(&Cancellation::never())).is_err());
+        assert!(block_on(receiving.receive(&Cancellation::never())).is_err());
         assert!(block_on(receiving.close()).is_ok());
     }
 }
@@ -385,7 +392,7 @@ fn pool_errors_and_driver_failure_notify_the_receiver() {
         let _failures = Failures::new([(failure, io::Error::from_raw_os_error(libc::EIO))]);
         match failure {
             "register-buffer-ring" => {
-                assert!(drive(&mut driver, receiving.recv(&Cancellation::never())).is_err());
+                assert!(drive(&mut driver, receiving.receive(&Cancellation::never())).is_err());
                 assert!(drive(&mut driver, receiving.close()).is_ok());
             }
             "unregister-buffer-ring" => {
@@ -399,7 +406,7 @@ fn pool_errors_and_driver_failure_notify_the_receiver() {
             _ => {
                 // Consume the initial remote-submission notification before reaching the injected idle wait.
                 while driver.turn(Some(Duration::from_millis(1))).is_ok() {}
-                assert!(block_on(receiving.recv(&Cancellation::never())).is_err());
+                assert!(block_on(receiving.receive(&Cancellation::never())).is_err());
                 assert!(block_on(receiving.close()).is_ok());
             }
         }
@@ -420,7 +427,7 @@ fn dormant_close_and_shutdown_leave_held_leases_valid() {
         sender
             .try_send(b"abcdefgh", SocketSendFlags::default())
             .unwrap();
-        let message = drive(&mut driver, receiving.recv(&Cancellation::never()))
+        let message = drive(&mut driver, receiving.receive(&Cancellation::never()))
             .unwrap()
             .unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(3);
@@ -431,13 +438,13 @@ fn dormant_close_and_shutdown_leave_held_leases_valid() {
         if shutdown {
             drain(&selector, &mut driver);
             assert!(matches!(
-                block_on(receiving.recv(&Cancellation::never())),
+                block_on(receiving.receive(&Cancellation::never())),
                 Err(OperationError::Io(_))
             ));
         } else {
             drive(&mut driver, receiving.close()).unwrap();
             assert!(
-                block_on(receiving.recv(&Cancellation::never()))
+                block_on(receiving.receive(&Cancellation::never()))
                     .unwrap()
                     .is_none()
             );
@@ -474,10 +481,10 @@ fn selected_error_and_eof_buffers_are_returned_without_reading_a_header() {
             Ok(0)
         });
         if result < 0 {
-            assert!(block_on(receiving.recv(&Cancellation::never())).is_err());
+            assert!(block_on(receiving.receive(&Cancellation::never())).is_err());
         } else {
             assert!(
-                block_on(receiving.recv(&Cancellation::never()))
+                block_on(receiving.receive(&Cancellation::never()))
                     .unwrap()
                     .is_none()
             );
@@ -503,7 +510,7 @@ fn local_returns_publish_directly_and_only_exhaustion_queues_a_rearm() {
                 SocketSendFlags::default(),
             )
             .unwrap();
-        let first = driven(&mut worker, receiving.recv(&Cancellation::never()))
+        let first = driven(&mut worker, receiving.receive(&Cancellation::never()))
             .unwrap()
             .unwrap();
         if exhaust {
@@ -518,7 +525,7 @@ fn local_returns_publish_directly_and_only_exhaustion_queues_a_rearm() {
         let held = if exhaust {
             assert!(matches!(command, Some(Command::Rearm(_))));
             selector.controllers[0].send(command.unwrap()).unwrap();
-            let second = driven(&mut worker, receiving.recv(&Cancellation::never()))
+            let second = driven(&mut worker, receiving.receive(&Cancellation::never()))
                 .unwrap()
                 .unwrap();
             assert_eq!(second.payload(), b"efgh");
@@ -530,7 +537,7 @@ fn local_returns_publish_directly_and_only_exhaustion_queues_a_rearm() {
                 sender
                     .try_send(b"next", SocketSendFlags::default())
                     .unwrap();
-                let message = driven(&mut worker, receiving.recv(&Cancellation::never()))
+                let message = driven(&mut worker, receiving.receive(&Cancellation::never()))
                     .unwrap()
                     .unwrap();
                 assert_eq!(message.payload(), b"next");
@@ -560,14 +567,14 @@ fn precancelled_receive_preserves_a_live_stream_and_admission_cancels_without_su
     let token = Cancellation::new();
     token.cancel();
     assert!(matches!(
-        block_on(receiving.recv(&token)),
+        block_on(receiving.receive(&token)),
         Err(OperationError::Cancelled(_))
     ));
     let admission = Cancellation::new();
     let mut waiting = Box::pin(selector.socket_recvmsg_multishot(
         &socket,
         RecvMsgMultishotOptions::default(),
-        SocketRecvFlags::default(),
+        SocketReceiveFlags::default(),
         &admission,
     ));
     assert!(block_on(poll_once(&mut waiting)).is_none());
@@ -579,7 +586,7 @@ fn precancelled_receive_preserves_a_live_stream_and_admission_cancels_without_su
     sender
         .try_send(b"live", SocketSendFlags::default())
         .unwrap();
-    let message = drive(&mut driver, receiving.recv(&Cancellation::never()))
+    let message = drive(&mut driver, receiving.receive(&Cancellation::never()))
         .unwrap()
         .unwrap();
     assert_eq!(message.payload(), b"live");
@@ -612,13 +619,13 @@ fn construction_failures_release_admission_and_close_races_notify_the_receiver()
         let result = block_on(selector.socket_recvmsg_multishot(
             &socket,
             RecvMsgMultishotOptions::default(),
-            SocketRecvFlags::default(),
+            SocketReceiveFlags::default(),
             &Cancellation::never(),
         ));
         if failure == "close" {
             let mut receiving = result.unwrap();
             assert!(
-                matches!(block_on(receiving.recv(&Cancellation::never())), Err(OperationError::Io(error)) if error.kind() == io::ErrorKind::BrokenPipe)
+                matches!(block_on(receiving.receive(&Cancellation::never())), Err(OperationError::Io(error)) if error.kind() == io::ErrorKind::BrokenPipe)
             );
             assert!(block_on(receiving.close()).is_ok());
         } else {
@@ -647,7 +654,7 @@ fn cancellation_reports_retirement_failure() {
     let mut receiving = receiver(&selector, &socket, 2, 8);
     driver.turn(Some(Duration::ZERO)).unwrap();
     let token = Cancellation::new();
-    let mut next = Box::pin(receiving.recv(&token));
+    let mut next = Box::pin(receiving.receive(&token));
     assert!(block_on(poll_once(&mut next)).is_none());
     let _failures = super::super::tests::Failures::new([(
         "unregister-buffer-ring",
@@ -672,7 +679,7 @@ fn terminal_decoding_preserves_payload_before_rearm_and_accepts_eof_without_a_bu
     let pool = Pool::new(
         controller,
         RecvMsgMultishotOptions {
-            buffers: 1,
+            buffer_count: 1,
             buffer_size: 8,
         },
         0,
@@ -729,7 +736,7 @@ fn dropping_pending_dormant_and_prepared_requests_notifies_receivers() {
             sender
                 .try_send(b"abcdefgh", SocketSendFlags::default())
                 .unwrap();
-            let message = drive(&mut driver, receiving.recv(&Cancellation::never()))
+            let message = drive(&mut driver, receiving.receive(&Cancellation::never()))
                 .unwrap()
                 .unwrap();
             let deadline = std::time::Instant::now() + Duration::from_secs(3);
@@ -754,7 +761,7 @@ fn dropping_pending_dormant_and_prepared_requests_notifies_receivers() {
         };
         drop(driver);
         assert!(matches!(
-            block_on(receiving.recv(&Cancellation::never())),
+            block_on(receiving.receive(&Cancellation::never())),
             Err(OperationError::Io(_))
         ));
         if let Some(message) = held {
@@ -774,7 +781,7 @@ fn a_returned_buffer_before_terminal_collection_allows_immediate_resubmission() 
     sender
         .try_send(b"abcd", SocketSendFlags::default())
         .unwrap();
-    let first = drive(&mut driver, receiving.recv(&Cancellation::never()))
+    let first = drive(&mut driver, receiving.receive(&Cancellation::never()))
         .unwrap()
         .unwrap();
     assert_eq!(first.payload(), b"abcd");
@@ -795,7 +802,7 @@ fn a_returned_buffer_before_terminal_collection_allows_immediate_resubmission() 
         assert!(std::time::Instant::now() < deadline);
     }
     drop(first);
-    let second = drive(&mut driver, receiving.recv(&Cancellation::never()))
+    let second = drive(&mut driver, receiving.receive(&Cancellation::never()))
         .unwrap()
         .unwrap();
     assert_eq!(second.payload(), b"efgh");
@@ -823,7 +830,7 @@ fn retained_leases_can_be_released_after_worker_thread_locals_are_destroyed() {
             sender
                 .try_send(b"retained", SocketSendFlags::default())
                 .unwrap();
-            let message = driven(&mut worker, receiving.recv(&Cancellation::never()))
+            let message = driven(&mut worker, receiving.receive(&Cancellation::never()))
                 .unwrap()
                 .unwrap();
             assert_eq!(message.payload(), b"retained");
@@ -875,7 +882,7 @@ fn completion_between_queue_probe_and_listener_registration_is_not_lost() {
             }
         }));
     });
-    let message = block_on(poll_once(receiving.recv(&Cancellation::never())))
+    let message = block_on(poll_once(receiving.receive(&Cancellation::never())))
         .expect("a CQE published before listener registration is ready on this poll")
         .unwrap()
         .unwrap();
@@ -905,7 +912,7 @@ fn concurrent_completion_publication_preserves_receive_wakeups() {
         if index % 2 == 0 {
             std::thread::yield_now();
         }
-        let message = block_on(receiving.recv(&never)).unwrap().unwrap();
+        let message = block_on(receiving.receive(&never)).unwrap().unwrap();
         assert_eq!(message.payload(), bytes);
     }
     block_on(receiving.close()).unwrap();
@@ -932,7 +939,7 @@ fn a_completion_batch_preserves_every_queued_datagram() {
         assert!(std::time::Instant::now() < deadline);
     }
     for payload in [b"first".as_slice(), b"second", b"third"] {
-        let message = block_on(receiving.recv(&never)).unwrap().unwrap();
+        let message = block_on(receiving.receive(&never)).unwrap().unwrap();
         assert_eq!(message.payload(), payload);
     }
     assert_eq!(receiving.statistics().submissions, 1);

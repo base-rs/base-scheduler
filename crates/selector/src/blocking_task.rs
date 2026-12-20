@@ -7,10 +7,10 @@ use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
-/// Owns a submitted blocking job. Await for completion; move to transfer ownership.
+/// Owns a submitted blocking operation. Await for completion; move to transfer ownership.
 ///
-/// Dropping this handle prevents execution if observed before the worker's final cancellation check. Already-started work retains its inputs and capacity slot until it finishes. Unobserved results are discarded.
-#[must_use = "await or retain the job; dropping its handle abandons its result"]
+/// Dropping this handle prevents execution if observed before the worker's final cancellation check. An operation that has started retains its inputs and capacity slot until it finishes. Unobserved results are discarded.
+#[must_use = "await or retain the operation; dropping its handle abandons its result"]
 pub struct BlockingTask<Output> {
     pub(crate) result: oneshot::Receiver<Result<Output, TaskError>>,
 }

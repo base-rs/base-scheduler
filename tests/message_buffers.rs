@@ -3,7 +3,7 @@
 
 use base_scheduler::{
     Cancellation, IoBufSequence, IoBufSequenceMut, IoBuffers, IoBuffersMut, OperationError,
-    OperationResult, SocketOperation, SocketRecvFlags, SocketRecvResult, SocketSendFlags,
+    OperationResult, SocketOperation, SocketReceiveFlags, SocketReceiveResult, SocketSendFlags,
 };
 use futures_channel::oneshot;
 use std::future::Future;
@@ -56,9 +56,9 @@ impl Messages {
         &self,
         fail: &bool,
         mut buffers: Buffers,
-        _: SocketRecvFlags,
+        _: SocketReceiveFlags,
         cancellation: &Cancellation,
-    ) -> (OperationResult<SocketRecvResult>, Buffers) {
+    ) -> (OperationResult<SocketReceiveResult>, Buffers) {
         let result = cancellation
             .check()
             .map_err(OperationError::from)
@@ -73,7 +73,7 @@ impl Messages {
                         bytes += 1;
                     }
                 }
-                Ok(SocketRecvResult {
+                Ok(SocketReceiveResult {
                     bytes,
                     address: None,
                     truncated: false,
@@ -151,7 +151,7 @@ fn exercise<Buffers: IoBufSequenceMut>(buffers: Buffers) {
                 let (received, owner) = ready(Messages.socket_recvmsg(
                     &false,
                     message.buffers,
-                    SocketRecvFlags::default(),
+                    SocketReceiveFlags::default(),
                     token,
                 ));
                 if token.is_cancelled() {
@@ -184,8 +184,12 @@ fn exercise<Buffers: IoBufSequenceMut>(buffers: Buffers) {
         &live,
     ));
     assert_eq!(result.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
-    let (result, owner) =
-        ready(Messages.socket_recvmsg(&true, message.buffers, SocketRecvFlags::default(), &live));
+    let (result, owner) = ready(Messages.socket_recvmsg(
+        &true,
+        message.buffers,
+        SocketReceiveFlags::default(),
+        &live,
+    ));
     assert_eq!(result.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
     for (index, pointer) in pointers.iter().enumerate() {
         assert_eq!(owner.buffer(index).as_ptr(), *pointer);
@@ -227,7 +231,7 @@ fn empty_arrays_and_default_messages_remain_supported() {
     let (result, buffers) = ready(Messages.socket_recvmsg(
         &false,
         message.buffers,
-        SocketRecvFlags::default(),
+        SocketReceiveFlags::default(),
         &Cancellation::never(),
     ));
     assert_eq!(result.unwrap().bytes, 0);

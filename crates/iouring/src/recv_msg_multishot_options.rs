@@ -9,7 +9,7 @@ use std::io;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RecvMsgMultishotOptions {
     /// Number of reusable payload buffers, in 1..=32768.
-    pub buffers: u16,
+    pub buffer_count: u16,
     /// Nonzero payload capacity per message. Receive metadata is additional.
     pub buffer_size: usize,
 }
@@ -17,7 +17,7 @@ pub struct RecvMsgMultishotOptions {
 impl Default for RecvMsgMultishotOptions {
     fn default() -> Self {
         Self {
-            buffers: 8,
+            buffer_count: 8,
             buffer_size: 65536,
         }
     }
@@ -26,10 +26,10 @@ impl Default for RecvMsgMultishotOptions {
 impl RecvMsgMultishotOptions {
     /// Validate provided-buffer count and payload size limits.
     pub fn validate(self) -> io::Result<()> {
-        if self.buffers == 0
-            || self.buffers > 32768
+        if self.buffer_count == 0
+            || self.buffer_count > 32768
             || self.buffer_size == 0
-            || self.buffer_size.saturating_mul(self.buffers as usize) > isize::MAX as usize
+            || self.buffer_size.saturating_mul(self.buffer_count as usize) > isize::MAX as usize
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,

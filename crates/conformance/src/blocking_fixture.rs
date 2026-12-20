@@ -3,13 +3,13 @@
 
 use base_scheduler::Blocking;
 
-/// Backend fixture for deterministic queue tests. Exclusive fixture ownership is required while these assertions run.
+/// Backend fixture for deterministic admission tests. Exclusive fixture ownership is required while these assertions run.
 pub trait BlockingFixture {
     /// Service being tested.
     type Scheduler: Blocking;
-    /// Holding every worker prevents queued jobs from starting. Dropping the guard releases them even during unwinding.
+    /// Holding every worker keeps as many blocking operations outstanding, running or queued, as the backend admits. Dropping the guard releases them even during unwinding.
     type Guard;
     fn scheduler(&self) -> &Self::Scheduler;
-    /// Hold every worker at an execution boundary, leaving exactly one admission slot available.
+    /// Hold every worker at an execution boundary and fill any queue behind them, so that a further submission waits in admission. The fixture's backend runs one blocking operation at a time, so the order in which waiting operations run is the order in which they were admitted.
     fn hold_workers(&self) -> impl std::future::Future<Output = Self::Guard>;
 }

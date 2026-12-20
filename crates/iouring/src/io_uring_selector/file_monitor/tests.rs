@@ -668,7 +668,7 @@ fn unavailable_fixed_files_fall_back_without_changing_io_results() {
         "full",
     ] {
         let (selector, driver) = IoUringSelector::new(IoUringOptions {
-            fixed_files: if failure == "disabled" { 0 } else { 1 },
+            fixed_file_count_limit: if failure == "disabled" { 0 } else { 1 },
             ..Default::default()
         })
         .unwrap();

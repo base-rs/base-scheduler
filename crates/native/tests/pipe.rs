@@ -12,7 +12,7 @@ fn run(test: impl AsyncFnOnce(&NativeScheduler) + Send + 'static) {
             || {
                 let scheduler =
                     NativeScheduler::with_options(base_scheduler_native::NativeOptions {
-                        workers: 1,
+                        worker_count: 1,
                         ..Default::default()
                     })
                     .unwrap();

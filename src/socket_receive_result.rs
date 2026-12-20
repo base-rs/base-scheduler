@@ -5,7 +5,7 @@ use crate::{Ecn, SocketAddress};
 
 /// Metadata from one receive. Only `bytes` bytes, spread across the buffers in order, were written; their initialized lengths remain unchanged. The default is an empty receive: no bytes, no address and no truncation.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct SocketRecvResult {
+pub struct SocketReceiveResult {
     /// The number of bytes written into the supplied buffers.
     pub bytes: usize,
     /// The sender when supplied by the OS, usually for datagrams. Stream receives may return `None`; use `socket_peer_address` for the connected peer.

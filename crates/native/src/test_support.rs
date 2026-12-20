@@ -62,9 +62,8 @@ pub(crate) fn scheduler() -> crate::NativeScheduler {
 // Without stall rescue, a test that blocks the only worker controls when its timers are collected.
 pub(crate) fn scheduler_with_rescue(stall_rescue: bool) -> crate::NativeScheduler {
     crate::NativeScheduler::with_options(crate::NativeOptions {
-        workers: 1,
-        threads: 1,
-        capacity: 4,
+        worker_count: 1,
+        blocking_operation_thread_count: 4,
         stall_rescue,
         ..Default::default()
     })

@@ -269,7 +269,7 @@ fn serve(backend: &str, workers: usize, workload: Workload, sockets: Vec<TcpStre
             use base_scheduler_native::{NativeOptions, NativeScheduler};
             let scheduler = Arc::new(crate::setup("native runtime", || {
                 NativeScheduler::with_options(NativeOptions {
-                    workers,
+                    worker_count: workers,
                     ..Default::default()
                 })
             })?);
@@ -298,7 +298,7 @@ fn serve(backend: &str, workers: usize, workload: Workload, sockets: Vec<TcpStre
             let (selector, drivers) = crate::setup("io_uring selector", || {
                 IoUringSelector::with_workers(
                     IoUringOptions {
-                        capacity: (sockets.len() * 2).max(256),
+                        request_count_limit: (sockets.len() * 2).max(256),
                         ..Default::default()
                     },
                     workers,
@@ -309,7 +309,7 @@ fn serve(backend: &str, workers: usize, workload: Workload, sockets: Vec<TcpStre
                     selector,
                     drivers,
                     NativeExecutorOptions {
-                        workers,
+                        worker_count: workers,
                         ..Default::default()
                     },
                 )

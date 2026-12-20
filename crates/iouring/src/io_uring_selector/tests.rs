@@ -76,11 +76,11 @@ impl Drop for Failures {
     }
 }
 
-pub(super) fn pair(capacity: usize) -> (IoUringSelector, IoUringDriver) {
+pub(super) fn pair(request_count_limit: usize) -> (IoUringSelector, IoUringDriver) {
     // Driver wake tests avoid optional persistent file registrations; their lifecycle is covered by file-resource tests.
     IoUringSelector::new(IoUringOptions {
-        capacity,
-        fixed_files: 0,
+        request_count_limit,
+        fixed_file_count_limit: 0,
         ..Default::default()
     })
     .unwrap()
@@ -175,17 +175,17 @@ fn setup_probes_and_errors_are_explicit() {
             ..Default::default()
         },
         IoUringOptions {
-            capacity: 0,
+            request_count_limit: 0,
             ..Default::default()
         },
         IoUringOptions {
-            capacity: CAPACITY_CLOSED,
+            request_count_limit: CAPACITY_CLOSED,
             ..Default::default()
         },
         IoUringOptions {
             fallback: base_scheduler_selector::SelectorOptions {
-                threads: 0,
-                capacity: 1,
+                blocking_operation_thread_count: 0,
+                ..Default::default()
             },
             ..Default::default()
         },
@@ -808,7 +808,7 @@ fn close_returns_pending_owners_and_cancellation_tolerates_retired_requests() {
 fn full_submission_queue_defers_cancellations_and_shutdown_tolerates_duplicate_requests() {
     let (selector, mut driver) = IoUringSelector::new(IoUringOptions {
         entries: 1,
-        capacity: 4,
+        request_count_limit: 4,
         ..Default::default()
     })
     .unwrap();
@@ -917,7 +917,7 @@ fn workers_route_locally_and_external_operations_share_ring_capacity_fairly() {
     use base_scheduler_selector::{SelectorDriver, SelectorWorker};
     let (selector, drivers) = IoUringSelector::with_workers(
         IoUringOptions {
-            capacity: 1,
+            request_count_limit: 1,
             ..Default::default()
         },
         2,
@@ -1229,7 +1229,7 @@ fn native_workers_use_distinct_rings_without_external_submission_routing() {
             selector,
             drivers,
             NativeExecutorOptions {
-                workers: 2,
+                worker_count: 2,
                 timer_capacity: 8,
                 ..Default::default()
             },
@@ -1463,7 +1463,7 @@ fn capacity_wait_observes_retirement_and_closure_before_registration() {
 fn pending_submissions_are_flushed_before_preparing_to_sleep() {
     let (selector, mut driver) = IoUringSelector::new(IoUringOptions {
         entries: 1,
-        capacity: 4,
+        request_count_limit: 4,
         ..Default::default()
     })
     .unwrap();
@@ -1577,7 +1577,7 @@ fn a_full_local_readiness_batch_returns_before_waiting() {
     use base_scheduler_selector::{SelectorDriver, SelectorWorker};
     let (selector, driver) = IoUringSelector::new(IoUringOptions {
         entries: 512,
-        capacity: 300,
+        request_count_limit: 300,
         ..Default::default()
     })
     .unwrap();
@@ -2166,7 +2166,7 @@ fn eventfd_creation_reports_descriptor_exhaustion() {
 fn one_entry_ring_submits_payload_and_cancellation_before_notification() {
     let (selector, mut driver) = IoUringSelector::new(IoUringOptions {
         entries: 1,
-        capacity: 1,
+        request_count_limit: 1,
         ..Default::default()
     })
     .unwrap();
@@ -2206,7 +2206,7 @@ fn one_entry_ring_submits_payload_and_cancellation_before_notification() {
 fn repeated_external_notifications_cannot_starve_a_one_entry_ring_payload() {
     let (selector, mut driver) = IoUringSelector::new(IoUringOptions {
         entries: 1,
-        capacity: 1,
+        request_count_limit: 1,
         ..Default::default()
     })
     .unwrap();
@@ -2667,7 +2667,7 @@ impl IoUringSelector {
         &self,
         socket: &NativeSocket,
         buffer: &mut [u8],
-        flags: SocketRecvFlags,
+        flags: SocketReceiveFlags,
         cancellation: &Cancellation,
     ) -> OperationResult<usize> {
         let mut reader = self.socket_stream_reader(socket)?;

@@ -171,7 +171,7 @@ fn stalled_write_finishes_and_releases_its_owner_without_polling_a_writer_future
     while received < length || drops.load(Ordering::Acquire) == 0 {
         assert!(Instant::now() < deadline);
         driver.turn(Some(Duration::ZERO)).unwrap();
-        match receiver.try_recv(&mut bytes, SocketRecvFlags::default()) {
+        match receiver.try_recv(&mut bytes, SocketReceiveFlags::default()) {
             Ok(count) => {
                 assert!(count > 0);
                 assert!(bytes[..count].iter().all(|byte| *byte == 0x5a));
@@ -459,7 +459,7 @@ fn delayed_cancellation_wakes_cannot_cancel_a_reused_request() {
             selector.socket_recv_poll(
                 &receiver,
                 &mut bytes,
-                SocketRecvFlags::default(),
+                SocketReceiveFlags::default(),
                 &Cancellation::never(),
             ),
         )
@@ -656,7 +656,7 @@ fn completion_callbacks_can_cancel_or_close_a_waiting_admission_before_its_first
         while !finished.load(Ordering::Acquire) {
             assert!(Instant::now() < deadline);
             driver.turn(Some(Duration::ZERO)).unwrap();
-            match receiver.try_recv(&mut incoming, SocketRecvFlags::default()) {
+            match receiver.try_recv(&mut incoming, SocketReceiveFlags::default()) {
                 Ok(count) => assert!(incoming[..count].iter().all(|byte| *byte == 1)),
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
                 Err(error) => panic!("receive failed: {error}"),
@@ -720,7 +720,7 @@ fn completed_writes_can_migrate_rings_while_reusing_the_request_allocation() {
         let mut received = 0;
         while received < incoming.len() {
             assert!(Instant::now() < deadline);
-            match receiver.try_recv(&mut incoming[received..], SocketRecvFlags::default()) {
+            match receiver.try_recv(&mut incoming[received..], SocketReceiveFlags::default()) {
                 Ok(count) => {
                     assert!(count > 0);
                     received += count;

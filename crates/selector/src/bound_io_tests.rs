@@ -9,8 +9,8 @@ use std::io::{self, IoSlice, IoSliceMut};
 
 fn scheduler() -> ReadinessSelector {
     ReadinessSelector::with_options(crate::SelectorOptions {
-        threads: 2,
-        capacity: 8,
+        blocking_operation_thread_count: 8,
+        ..Default::default()
     })
     .unwrap()
 }
@@ -94,13 +94,13 @@ fn stream_input_preserves_peek_and_owned_ranges_and_rejects_closed_calls() {
         assert!(reader.read_vectored(&mut [], &cancelled).await.is_err());
         assert!(
             reader
-                .read_vectored_with_flags(&mut [], SocketRecvFlags::default(), &cancelled)
+                .read_vectored_with_flags(&mut [], SocketReceiveFlags::default(), &cancelled)
                 .await
                 .is_err()
         );
         assert_eq!(
             reader
-                .read_vectored_with_flags(&mut [], SocketRecvFlags::default(), &never)
+                .read_vectored_with_flags(&mut [], SocketReceiveFlags::default(), &never)
                 .await
                 .unwrap()
                 .bytes,
@@ -111,7 +111,7 @@ fn stream_input_preserves_peek_and_owned_ranges_and_rejects_closed_calls() {
         writer.write(b"peek", &never).await.unwrap();
         assert_eq!(
             reader
-                .read_into_with_flags(&mut bytes, SocketRecvFlags { peek: true }, &never)
+                .read_into_with_flags(&mut bytes, SocketReceiveFlags { peek: true }, &never)
                 .await
                 .unwrap(),
             4
@@ -120,7 +120,7 @@ fn stream_input_preserves_peek_and_owned_ranges_and_rejects_closed_calls() {
         let (result, buffers) = reader
             .read_owned_vectored(
                 [vec![0; 2], vec![0; 2]],
-                SocketRecvFlags { peek: true },
+                SocketReceiveFlags { peek: true },
                 &never,
             )
             .await;
@@ -151,14 +151,14 @@ fn stream_input_preserves_peek_and_owned_ranges_and_rejects_closed_calls() {
         assert!(reader.read_vectored(&mut [], &never).await.is_err());
         assert!(
             reader
-                .read_vectored_with_flags(&mut [], SocketRecvFlags::default(), &never)
+                .read_vectored_with_flags(&mut [], SocketReceiveFlags::default(), &never)
                 .await
                 .is_err()
         );
         assert!(reader.read_owned(vec![0; 1], &never).await.0.is_err());
         assert!(
             reader
-                .read_owned_vectored(vec![vec![0; 1]], SocketRecvFlags::default(), &never)
+                .read_owned_vectored(vec![vec![0; 1]], SocketReceiveFlags::default(), &never)
                 .await
                 .0
                 .is_err()
@@ -208,7 +208,7 @@ fn packet_resources_keep_addresses_and_peeking_and_close_each_transfer_form() {
         let mut bytes = [0; 4];
         assert!(
             reader
-                .read_vectored_with_flags(&mut [], SocketRecvFlags::default(), &cancelled)
+                .read_vectored_with_flags(&mut [], SocketReceiveFlags::default(), &cancelled)
                 .await
                 .is_err()
         );
@@ -236,7 +236,7 @@ fn packet_resources_keep_addresses_and_peeking_and_close_each_transfer_form() {
         writer.write(b"peek", Some(address), &never).await.unwrap();
         assert_eq!(
             reader
-                .read_into_with_flags(&mut bytes, SocketRecvFlags { peek: true }, &never)
+                .read_into_with_flags(&mut bytes, SocketReceiveFlags { peek: true }, &never)
                 .await
                 .unwrap()
                 .bytes,
@@ -255,13 +255,13 @@ fn packet_resources_keep_addresses_and_peeking_and_close_each_transfer_form() {
         assert!(reader.read_into(&mut bytes, &never).await.is_err());
         assert!(
             reader
-                .read_vectored_with_flags(&mut [], SocketRecvFlags::default(), &never)
+                .read_vectored_with_flags(&mut [], SocketReceiveFlags::default(), &never)
                 .await
                 .is_err()
         );
         assert!(
             reader
-                .read_owned_vectored(vec![vec![0; 1]], SocketRecvFlags::default(), &never)
+                .read_owned_vectored(vec![vec![0; 1]], SocketReceiveFlags::default(), &never)
                 .await
                 .0
                 .is_err()
@@ -409,14 +409,14 @@ fn owned_vectors_support_empty_reads_and_packet_addresses() {
         let mut writer = scheduler.socket_stream_writer(sender).unwrap();
         assert!(
             reader
-                .read_owned_vectored(vec![vec![0]], SocketRecvFlags::default(), &cancelled)
+                .read_owned_vectored(vec![vec![0]], SocketReceiveFlags::default(), &cancelled)
                 .await
                 .0
                 .is_err()
         );
         assert_eq!(
             reader
-                .read_owned_vectored(vec![vec![], vec![]], SocketRecvFlags::default(), &never)
+                .read_owned_vectored(vec![vec![], vec![]], SocketReceiveFlags::default(), &never)
                 .await
                 .0
                 .unwrap()
@@ -435,7 +435,7 @@ fn owned_vectors_support_empty_reads_and_packet_addresses() {
         let (result, parts) = reader
             .read_owned_vectored(
                 vec![vec![0; 2], vec![0; 2]],
-                SocketRecvFlags::default(),
+                SocketReceiveFlags::default(),
                 &never,
             )
             .await;
@@ -458,7 +458,7 @@ fn owned_vectors_support_empty_reads_and_packet_addresses() {
             reader
                 .read_vectored_with_flags(
                     &mut [IoSliceMut::new(&mut bytes)],
-                    SocketRecvFlags::default(),
+                    SocketReceiveFlags::default(),
                     &never
                 )
                 .await
@@ -493,7 +493,7 @@ fn owned_vectors_support_empty_reads_and_packet_addresses() {
         let (result, parts) = reader
             .read_owned_vectored(
                 vec![vec![0; 2], vec![0; 2]],
-                SocketRecvFlags::default(),
+                SocketReceiveFlags::default(),
                 &never,
             )
             .await;

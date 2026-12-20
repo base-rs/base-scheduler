@@ -50,7 +50,7 @@ mod tests {
         assert!(
             ReadinessSelector::with_workers(
                 SelectorOptions {
-                    threads: 0,
+                    blocking_operation_thread_count: 0,
                     ..SelectorOptions::default()
                 },
                 1

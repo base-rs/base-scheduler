@@ -165,7 +165,7 @@ fn registration_is_deferred_until_waiting_and_reused_after_cancellation() {
             let mut receiving = Box::pin(scheduler.socket_recv_poll(
                 &socket,
                 &mut target,
-                SocketRecvFlags::default(),
+                SocketReceiveFlags::default(),
                 &token,
             ));
             assert!(poll_once(&mut receiving).await.is_none());
@@ -178,7 +178,7 @@ fn registration_is_deferred_until_waiting_and_reused_after_cancellation() {
             peer.write_all(b"x").unwrap();
             assert_eq!(
                 scheduler
-                    .socket_recv_poll(&socket, &mut target, SocketRecvFlags::default(), &never)
+                    .socket_recv_poll(&socket, &mut target, SocketReceiveFlags::default(), &never)
                     .await
                     .unwrap(),
                 1
@@ -394,7 +394,7 @@ fn established_stream_reads_only_retry_stale_readiness_once() {
                                 .socket_recv_poll(
                                     &socket,
                                     &mut buffer,
-                                    SocketRecvFlags::default(),
+                                    SocketReceiveFlags::default(),
                                     &never,
                                 )
                                 .await
@@ -432,7 +432,7 @@ fn established_stream_reads_only_retry_stale_readiness_once() {
                             .socket_recv_poll(
                                 &socket,
                                 &mut buffer,
-                                SocketRecvFlags::default(),
+                                SocketReceiveFlags::default(),
                                 &never
                             )
                             .await
@@ -467,7 +467,7 @@ fn full_peeking_and_datagram_reads_retain_readability() {
                 let mut receiving = Box::pin(scheduler.socket_recv_poll(
                     &socket,
                     &mut buffer,
-                    SocketRecvFlags { peek },
+                    SocketReceiveFlags { peek },
                     &never,
                 ));
                 assert!(poll_once(&mut receiving).await.is_none());
@@ -481,7 +481,7 @@ fn full_peeking_and_datagram_reads_retain_readability() {
                 let mut rest = [0; 8];
                 assert_eq!(
                     scheduler
-                        .socket_recv_poll(&socket, &mut rest, SocketRecvFlags::default(), &never)
+                        .socket_recv_poll(&socket, &mut rest, SocketReceiveFlags::default(), &never)
                         .await
                         .unwrap(),
                     if peek { 2 } else { 1 }
@@ -497,7 +497,7 @@ fn full_peeking_and_datagram_reads_retain_readability() {
             let mut receiving = Box::pin(scheduler.socket_recv_poll(
                 &socket,
                 &mut buffer,
-                SocketRecvFlags::default(),
+                SocketReceiveFlags::default(),
                 &never,
             ));
             assert!(poll_once(&mut receiving).await.is_none());
@@ -511,7 +511,7 @@ fn full_peeking_and_datagram_reads_retain_readability() {
             );
             assert_eq!(
                 scheduler
-                    .socket_recv_poll(&socket, &mut buffer, SocketRecvFlags::default(), &never)
+                    .socket_recv_poll(&socket, &mut buffer, SocketReceiveFlags::default(), &never)
                     .await
                     .unwrap(),
                 1
@@ -545,7 +545,7 @@ fn registered_listeners_still_report_invalid_read_errors_immediately() {
                 let result = poll_once(scheduler.socket_recv_poll(
                     &socket,
                     &mut buffer,
-                    SocketRecvFlags::default(),
+                    SocketReceiveFlags::default(),
                     &never,
                 ))
                 .await;
@@ -572,8 +572,8 @@ fn established_stream_empty_reads_do_not_require_reactor_progress() {
     let scheduler = crate::TokioScheduler::with_options(
         runtime.handle().clone(),
         crate::TokioOptions {
-            threads: 1,
-            capacity: 4,
+            blocking_operation_thread_count: 4,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -589,7 +589,7 @@ fn established_stream_empty_reads_do_not_require_reactor_progress() {
         block_on(scheduler.socket_recv_poll(
             &socket,
             &mut byte,
-            SocketRecvFlags::default(),
+            SocketReceiveFlags::default(),
             &never
         ))
         .unwrap(),
@@ -603,7 +603,7 @@ fn established_stream_empty_reads_do_not_require_reactor_progress() {
         block_on(poll_once(scheduler.socket_recv_poll(
             &socket,
             &mut [],
-            SocketRecvFlags::default(),
+            SocketReceiveFlags::default(),
             &never
         ))),
         Some(Ok(0))
@@ -620,7 +620,7 @@ fn established_stream_empty_reads_do_not_require_reactor_progress() {
     let mut reading = Box::pin(scheduler.socket_recv_poll(
         &socket,
         &mut byte,
-        SocketRecvFlags::default(),
+        SocketReceiveFlags::default(),
         &never,
     ));
     assert!(block_on(poll_once(&mut reading)).is_none());
@@ -661,8 +661,8 @@ fn datagrams_preserve_direct_syscall_behavior() {
     let scheduler = crate::TokioScheduler::with_options(
         runtime.handle().clone(),
         crate::TokioOptions {
-            threads: 1,
-            capacity: 4,
+            blocking_operation_thread_count: 4,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -681,7 +681,7 @@ fn datagrams_preserve_direct_syscall_behavior() {
             block_on(scheduler.socket_recv_poll(
                 &socket,
                 &mut buffer,
-                SocketRecvFlags::default(),
+                SocketReceiveFlags::default(),
                 &never
             ))
             .unwrap(),
@@ -704,8 +704,8 @@ fn urgent_tcp_boundary_keeps_trailing_bytes_readable() {
     let scheduler = crate::TokioScheduler::with_options(
         runtime.handle().clone(),
         crate::TokioOptions {
-            threads: 1,
-            capacity: 4,
+            blocking_operation_thread_count: 4,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -719,7 +719,7 @@ fn urgent_tcp_boundary_keeps_trailing_bytes_readable() {
         block_on(scheduler.socket_recv_poll(
             &socket,
             &mut buffer,
-            SocketRecvFlags::default(),
+            SocketReceiveFlags::default(),
             &never
         ))
         .unwrap(),
@@ -739,7 +739,7 @@ fn urgent_tcp_boundary_keeps_trailing_bytes_readable() {
         .block_on(scheduler.socket_recv_poll(
             &socket,
             &mut buffer,
-            SocketRecvFlags::default(),
+            SocketReceiveFlags::default(),
             &never,
         ))
         .unwrap();
@@ -747,7 +747,7 @@ fn urgent_tcp_boundary_keeps_trailing_bytes_readable() {
     let result = runtime.block_on(async {
         tokio::time::timeout(
             Duration::from_millis(100),
-            scheduler.socket_recv_poll(&socket, &mut buffer, SocketRecvFlags::default(), &never),
+            scheduler.socket_recv_poll(&socket, &mut buffer, SocketReceiveFlags::default(), &never),
         )
         .await
     });
@@ -830,14 +830,18 @@ async fn short_read_keeps_readiness(
         ),
         Shape::Flagged => (
             reader
-                .read_into_with_flags(&mut buffer, SocketRecvFlags::default(), &never)
+                .read_into_with_flags(&mut buffer, SocketReceiveFlags::default(), &never)
                 .await
                 .unwrap(),
             buffer[0],
         ),
         Shape::OwnedVectored => {
             let (result, buffers) = reader
-                .read_owned_vectored([vec![0; 4], vec![0; 4]], SocketRecvFlags::default(), &never)
+                .read_owned_vectored(
+                    [vec![0; 4], vec![0; 4]],
+                    SocketReceiveFlags::default(),
+                    &never,
+                )
                 .await;
             (result.unwrap().bytes, buffers[0][0])
         }
@@ -847,7 +851,7 @@ async fn short_read_keeps_readiness(
         }
         Shape::Peek => (
             reader
-                .read_into_with_flags(&mut buffer, SocketRecvFlags { peek: true }, &never)
+                .read_into_with_flags(&mut buffer, SocketReceiveFlags { peek: true }, &never)
                 .await
                 .unwrap(),
             buffer[0],
@@ -997,7 +1001,7 @@ fn a_readability_event_during_a_short_read_is_not_erased() {
             let next = scheduler.socket_recv_poll_with(
                 &socket,
                 &mut buffer,
-                SocketRecvFlags::default(),
+                SocketReceiveFlags::default(),
                 &never,
                 true,
             );
@@ -1028,8 +1032,8 @@ fn urgent_tcp_boundary_keeps_trailing_bytes_readable_without_oob_support() {
     let scheduler = crate::TokioScheduler::with_options(
         runtime.handle().clone(),
         crate::TokioOptions {
-            threads: 1,
-            capacity: 4,
+            blocking_operation_thread_count: 4,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -1156,7 +1160,7 @@ fn uncancellable_bound_operations_recheck_scheduler_admission() {
                 closed,
             );
             let (result, buffers) = reader
-                .read_owned_vectored([vec![0; 8]], SocketRecvFlags::default(), &never)
+                .read_owned_vectored([vec![0; 8]], SocketReceiveFlags::default(), &never)
                 .await;
             assert_io_error(result, closed);
             assert_eq!(buffers, [vec![0; 8]]);
@@ -1210,7 +1214,11 @@ fn uncancellable_established_reads_report_eof_and_errors() {
                                 .await
                         }
                         3 => reader
-                            .read_owned_vectored([vec![0; 8]], SocketRecvFlags::default(), &never)
+                            .read_owned_vectored(
+                                [vec![0; 8]],
+                                SocketReceiveFlags::default(),
+                                &never,
+                            )
                             .await
                             .0
                             .map(|result| result.bytes),

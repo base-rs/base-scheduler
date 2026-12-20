@@ -88,8 +88,8 @@ fn files_move_between_threads_and_compatible_scheduler_instances() {
         block_on(async {
             let first = with_options(TokioOptions::default()).unwrap();
             let second = with_options(TokioOptions {
-                threads: 1,
-                capacity: 1,
+                blocking_operation_thread_count: 1,
+                ..Default::default()
             })
             .unwrap();
             let directory = tempfile::tempdir().unwrap();
@@ -158,41 +158,57 @@ fn unix_positioned_operations_preserve_the_shared_cursor() {
     });
 }
 
-struct QueueFixture(TokioScheduler);
+struct AdmissionFixture(TokioScheduler);
 struct Hold {
     release: Option<mpsc::Sender<()>>,
     _handle: base_scheduler_tokio::BlockingTask<()>,
+    _queued: Vec<base_scheduler_tokio::BlockingTask<()>>,
+}
+
+/// Hold the backend's one thread with a running operation, then fill its queue with operations that do nothing, so that a further submission waits in admission.
+async fn hold(scheduler: &TokioScheduler) -> Hold {
+    let (started, start) = futures_channel::oneshot::channel();
+    let (release, released) = mpsc::channel();
+    let handle = scheduler
+        .spawn_blocking(
+            move || {
+                started.send(()).unwrap();
+                released.recv_timeout(Duration::from_secs(10)).unwrap();
+            },
+            &Cancellation::never(),
+        )
+        .await
+        .unwrap();
+    start.await.unwrap();
+    let never = Cancellation::never();
+    let mut queued = Vec::new();
+    loop {
+        let mut filler = Box::pin(scheduler.spawn_blocking(|| (), &never));
+        // A filler that waits has reached the line; dropping it leaves the line.
+        match futures_lite::future::poll_once(filler.as_mut()).await {
+            Some(handle) => queued.push(handle.unwrap()),
+            None => break,
+        }
+    }
+    Hold {
+        release: Some(release),
+        _handle: handle,
+        _queued: queued,
+    }
 }
 impl Drop for Hold {
     fn drop(&mut self) {
         let _ = self.release.take().unwrap().send(());
     }
 }
-impl blocking::BlockingFixture for QueueFixture {
+impl blocking::BlockingFixture for AdmissionFixture {
     type Scheduler = TokioScheduler;
     type Guard = Hold;
     fn scheduler(&self) -> &Self::Scheduler {
         &self.0
     }
     async fn hold_workers(&self) -> Hold {
-        let (started, start) = futures_channel::oneshot::channel();
-        let (release, released) = mpsc::channel();
-        let handle = self
-            .0
-            .spawn_blocking(
-                move || {
-                    started.send(()).unwrap();
-                    released.recv_timeout(Duration::from_secs(10)).unwrap();
-                },
-                &Cancellation::never(),
-            )
-            .await
-            .unwrap();
-        start.await.unwrap();
-        Hold {
-            release: Some(release),
-            _handle: handle,
-        }
+        hold(&self.0).await
     }
 }
 
@@ -207,12 +223,12 @@ fn run_blocking(test: impl AsyncFnOnce(&TokioScheduler) + Send + 'static) {
         }
     });
 }
-fn run_queue(test: impl AsyncFnOnce(&QueueFixture) + Send + 'static) {
+fn run_admission(test: impl AsyncFnOnce(&AdmissionFixture) + Send + 'static) {
     run(move || {
-        let fixture = QueueFixture(
+        let fixture = AdmissionFixture(
             with_options(TokioOptions {
-                threads: 1,
-                capacity: 2,
+                blocking_operation_thread_count: 1,
+                ..Default::default()
             })
             .unwrap(),
         );
@@ -228,7 +244,7 @@ mod blocking_work {
     use super::*;
     base_scheduler_conformance::blocking_tests!(run: run_blocking);
 }
-mod blocking_queue {
+mod blocking_admission {
     use super::*;
-    base_scheduler_conformance::blocking_queue_tests!(run: run_queue);
+    base_scheduler_conformance::blocking_admission_tests!(run: run_admission);
 }

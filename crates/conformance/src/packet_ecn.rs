@@ -113,7 +113,7 @@ where
             }
             Form::Peek => {
                 let peeked = reader
-                    .read_into_with_flags(&mut buffer, SocketRecvFlags { peek: true }, &never)
+                    .read_into_with_flags(&mut buffer, SocketReceiveFlags { peek: true }, &never)
                     .await
                     .unwrap();
                 let consumed = reader.read_into(&mut buffer, &never).await.unwrap();
@@ -124,7 +124,7 @@ where
                 reader
                     .read_vectored_with_flags(
                         &mut [IoSliceMut::new(&mut buffer)],
-                        SocketRecvFlags::default(),
+                        SocketReceiveFlags::default(),
                         &never,
                     )
                     .await
@@ -134,7 +134,7 @@ where
                 reader
                     .read_owned_vectored(
                         IoBuffersMut::new(vec![vec![0; 2], vec![0; 6]]),
-                        SocketRecvFlags::default(),
+                        SocketReceiveFlags::default(),
                         &never,
                     )
                     .await

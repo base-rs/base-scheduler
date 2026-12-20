@@ -25,8 +25,8 @@ mod io_uring_buffer_pool;
 pub use io_uring_buffer::IoUringBuffer;
 pub use io_uring_buffer_pool::IoUringBufferPool;
 
-mod io_uring_recv_message;
-pub use io_uring_recv_message::IoUringRecvMessage;
+mod io_uring_receive_message;
+pub use io_uring_receive_message::IoUringReceiveMessage;
 
 mod recv_msg_multishot_options;
 pub use recv_msg_multishot_options::RecvMsgMultishotOptions;

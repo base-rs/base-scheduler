@@ -410,10 +410,10 @@ impl IoUringSelector {
         &self,
         monitor: &mut Storage,
         buffers: &mut [std::io::IoSliceMut<'_>],
-        flags: SocketRecvFlags,
+        flags: SocketReceiveFlags,
         receive: crate::retained_socket::Receive,
         cancellation: &Cancellation,
-    ) -> OperationResult<SocketRecvResult> {
+    ) -> OperationResult<SocketReceiveResult> {
         self.monitor_io(monitor, Interest::Readable, cancellation, |socket| {
             crate::retained_socket::recvmsg(socket, buffers, flags, receive)
         })

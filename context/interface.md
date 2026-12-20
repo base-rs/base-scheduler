@@ -62,13 +62,13 @@ The submission token continues to govern accepted output until its send result. 
 
 ### Packet input and output
 
-[`SocketPacketReader`](https://github.com/base-rs/base-scheduler/blob/main/src/socket_packet_reader.rs) associates an owned `Message: SocketRecvMessageMut`. Each successful read represents one packet.
+[`SocketPacketReader`](https://github.com/base-rs/base-scheduler/blob/main/src/socket_packet_reader.rs) associates an owned `Message: SocketReceiveMessageMut`. Each successful read represents one packet.
 
 | Method | Arguments → awaited result | Semantics |
 | --- | --- | --- |
 | `read` | `(C) → OperationResult<Option<Message>>` | One independently owned message with payload, source metadata, and truncation status. An empty datagram is `Some`; `None` means closed input. |
-| `read_into` | `(&mut [u8], C) → OperationResult<SocketRecvResult>` | Receive one packet into borrowed storage, preserving source and truncation metadata. |
-| `read_vectored` | `(&mut [IoSliceMut], C) → OperationResult<SocketRecvResult>` | Receive one packet across borrowed ranges; preserve the same message metadata. A packet cannot be split, so more ranges than the system's vector limit fail with its error (`EMSGSIZE` on Linux and macOS). |
+| `read_into` | `(&mut [u8], C) → OperationResult<SocketReceiveResult>` | Receive one packet into borrowed storage, preserving source and truncation metadata. |
+| `read_vectored` | `(&mut [IoSliceMut], C) → OperationResult<SocketReceiveResult>` | Receive one packet across borrowed ranges; preserve the same message metadata. A packet cannot be split, so more ranges than the system's vector limit fail with its error (`EMSGSIZE` on Linux and macOS). |
 | `close` | `() → io::Result<()>` | Stop input and await registration retirement, preserving already returned messages. |
 
 [`SocketPacketWriter`](https://github.com/base-rs/base-scheduler/blob/main/src/socket_packet_writer.rs) sends one packet per operation. `address: Option<SocketAddress>` selects a destination; `None` uses the connected peer.
@@ -80,7 +80,7 @@ The submission token continues to govern accepted output until its send result. 
 | `write_owned` | `(B: IoBuf, address, C) → BufferResult<B>` | Retain a stable owner through one send and return it alongside the result. |
 | `close` | `() → io::Result<()>` | Await registration retirement without closing or shutting down the socket. |
 
-`SocketRecvResult` contains the copied byte count, optional source address, payload truncation, ancillary-data truncation, and a packet's ECN marking. Packet receives pass room for one marking message and report it as `ecn: Option<Ecn>` when the system supplied it, which it does while reporting is enabled; otherwise, after truncated control data, and for streams, `ecn` is `None`, never `Ecn::NotEct`. Other ancillary bytes are not exposed. Ordinary packet reads consume packets; explicit receive flags can request peeking. Buffer registration remains an implementation strategy.
+`SocketReceiveResult` contains the copied byte count, optional source address, payload truncation, ancillary-data truncation, and a packet's ECN marking. Packet receives pass room for one marking message and report it as `ecn: Option<Ecn>` when the system supplied it, which it does while reporting is enabled; otherwise, after truncated control data, and for streams, `ecn` is `None`, never `Ecn::NotEct`. Other ancillary bytes are not exposed. Ordinary packet reads consume packets; explicit receive flags can request peeking. Buffer registration remains an implementation strategy.
 
 ## Bound file I/O
 
@@ -115,10 +115,10 @@ The ordinary methods remain the fast path. Use these variants when protocol sema
 
 | Method | Arguments → awaited result | Semantics |
 | --- | --- | --- |
-| Reader `read_into_with_flags` | `(&mut [u8], SocketRecvFlags, C) → usize` for streams, `SocketRecvResult` for packets | One borrowed receive; `peek` observes bytes without consuming them. |
-| Reader `read_vectored_with_flags` | `(&mut [IoSliceMut], SocketRecvFlags, C) → SocketRecvResult` | Borrowed scatter receive retaining metadata and truncation flags. |
+| Reader `read_into_with_flags` | `(&mut [u8], SocketReceiveFlags, C) → usize` for streams, `SocketReceiveResult` for packets | One borrowed receive; `peek` observes bytes without consuming them. |
+| Reader `read_vectored_with_flags` | `(&mut [IoSliceMut], SocketReceiveFlags, C) → SocketReceiveResult` | Borrowed scatter receive retaining metadata and truncation flags. |
 | Reader `read_owned` | `(B: IoBufMut, C) → (OperationResult<count>, B)` | Stable owner returned on every result; packet count includes receive metadata. |
-| Reader `read_owned_vectored` | `(Buffers: IoBufSequenceMut, SocketRecvFlags, C) → (OperationResult<SocketRecvResult>, Buffers)` | One owned scatter receive. The owner and its ranges are returned unchanged. |
+| Reader `read_owned_vectored` | `(Buffers: IoBufSequenceMut, SocketReceiveFlags, C) → (OperationResult<SocketReceiveResult>, Buffers)` | One owned scatter receive. The owner and its ranges are returned unchanged. |
 | Writer `write_with_flags` / `write_vectored_with_flags` | `(borrowed bytes/vectors, [destination], SocketSendFlags, C) → usize` | One borrowed transfer; `dont_route` requests local routing. Packets accept an optional destination. |
 | Writer `write_owned` | `(B: IoBuf, [destination], C) → BufferResult<B>` | One owned transfer returning the owner on every result. |
 | Writer `write_owned_vectored` | `(Buffers: IoBufSequence, [destination], SocketSendFlags, C) → (OperationResult<usize>, Buffers)` | One owned gather send; packets preserve one message boundary. |
@@ -191,7 +191,7 @@ Files are opened only through `FileOpen`. Importing native file descriptors or h
 | [`Parent::place`](https://github.com/base-rs/base-scheduler/blob/main/src/parent.rs) | `(work) → Result<impl Future<Output = Result<T, TaskError>>, SpawnError>` synchronously | Implemented by `&scheduler`, which returns the work's own future to be polled in place, and by a scope, which spawns it; `scheduler()` returns the scheduler in both. A library that starts independent work, such as a server's connections, writes its supervision once and lets its caller choose. |
 | [`Scope::scheduler`](https://github.com/base-rs/base-scheduler/blob/main/src/spawn_scoped.rs) | `() → &'env S` | The scheduler the scope's tasks run on, borrowed for as long as they may borrow it, so code given only a scope can use its other capabilities. |
 | [`Scope::spawn`](https://github.com/base-rs/base-scheduler/blob/main/src/spawn_scoped.rs) | `(future) → Result<ScopedTask<T>, SpawnError>` synchronously | As `Spawn::spawn`, but the future and output need only be `Send` and outlive the scope, so they may borrow the scheduler and caller data. Tasks may spawn further tasks through `&Scope`. Forgetting a handle leaves its task alive and the scope waiting. |
-| [`Blocking::spawn_blocking`](https://github.com/base-rs/base-scheduler/blob/main/src/blocking.rs) | `(FnOnce() → T, C) → Result<Handle<T>, BlockingError>` asynchronously | Await bounded admission, then return an owning completion handle. Queued plus running jobs count against capacity. Dropping a handle cannot interrupt a running closure. A worker checks cancellation before starting; running code can capture a token to cooperate. |
+| [`Blocking::spawn_blocking`](https://github.com/base-rs/base-scheduler/blob/main/src/blocking.rs) | `(FnOnce() → T, C) → Result<Handle<T>, BlockingError>` asynchronously | Await admission, which completes at once while the backend has room for another outstanding operation, running or queued, and otherwise waits in first-in-first-out order with other waiting calls; then be ready with an owning completion handle; admission happens before the operation starts, so the operation may wait for its caller. Operations start in the order they were admitted. Cancelling or dropping a waiting call removes it from the line and drops the closure. Operations running or queued count against the bound until they finish. Dropping a handle cannot interrupt a running operation. A worker checks cancellation before starting; running code can capture a token to cooperate. |
 | [`Signals::signal_subscribe`](https://github.com/base-rs/base-scheduler/blob/main/src/signals.rs) | `(&[Signal], target: Notify<Signal>) → io::Result<Subscription>` synchronously | Associated signal identifiers and owning subscription. Dropping the subscription stops new notifications; in-progress dispatch can finish. Notifications can coalesce. |
 | [`Notify::notify`](https://github.com/base-rs/base-scheduler/blob/main/src/notify.rs) | `(value) → ()` synchronously | Shared notification hook (`Notify<Value>: Send + Sync`); `Arc` targets, standard-library channel senders, and cancellation signals have implementations. Signal callbacks run outside raw signal handlers and scheduler locks. |
 
@@ -215,18 +215,18 @@ Dropping an ordinary clock wait releases its registration. Reusable timer waits 
 
 ## Buffer pools and received storage
 
-[`BufferPooling::buffer_pool`](https://github.com/base-rs/base-scheduler/blob/main/src/buffer_pooling.rs) takes `BufferPoolOptions { buffers, buffer_size, alignment }` and synchronously returns `io::Result<Pool>`. `buffers` is an exact shared budget independent of worker count. Alignment is a nonzero power of two; native metadata and padding can require additional memory. Configure readers with this pool to share a bounded retention budget across connections.
+[`BufferPooling::buffer_pool`](https://github.com/base-rs/base-scheduler/blob/main/src/buffer_pooling.rs) takes `BufferPoolOptions { buffer_count, buffer_size, alignment }` and synchronously returns `io::Result<Pool>`. `buffer_count` is an exact shared budget independent of worker count. Alignment is a nonzero power of two; native metadata and padding can require additional memory. Configure readers with this pool to share a bounded retention budget across connections.
 
 [`BufferPool`](https://github.com/base-rs/base-scheduler/blob/main/src/buffer_pool.rs) is `Clone + Send + Sync + 'static` with `Buffer: ReceiveBuffer`. Its synchronous `capacity`, `buffer_size`, and `alignment` describe the whole pool, not free capacity. `try_acquire() → Option<Buffer>` never waits. `acquire(C) → Result<Buffer, Cancelled>` waits at exhaustion without silently growing. Clones share capacity; live application leases, frozen views, and published I/O all count against it.
 
 | Buffer/message method | Arguments → result | Semantics |
 | --- | --- | --- |
-| `SocketRecvMessage::address` | `(&message) → Option<impl SocketAddressView>` | Borrow source metadata in its backend representation. |
+| `SocketReceiveMessage::address` | `(&message) → Option<impl SocketAddressView>` | Borrow source metadata in its backend representation. |
 | `payload` | `(&message) → &[u8]` | Exactly completed bytes, excluding metadata and unused capacity. |
 | `truncated`, `control_truncated` | `(&message) → bool` | Describe the receive independently of later payload edits. |
 | `ecn` | `(&message) → Option<Ecn>` | The datagram's ECN marking when the system supplied it. Provided as `None` for message types that cannot carry it. |
 | `into_payload` | `(message by value) → Payload: IoBuf` | Transfer ownership of exactly the visible payload range. Borrowed address views cannot survive extraction. |
-| `SocketRecvMessageMut::payload_mut` | `(&mut message) → &mut [u8]` | Exclusive parsing or decryption access. |
+| `SocketReceiveMessageMut::payload_mut` | `(&mut message) → &mut [u8]` | Exclusive parsing or decryption access. |
 | `SocketAddressView::to_socket_address` | `(&view) → SocketAddress` | Explicit portable endpoint conversion preserving IPv6 scope and flow information. |
 | `ReceiveBuffer::truncate` | `(&mut buffer, length: usize) → ()` | Narrow the initialized visible prefix without moving storage; oversized lengths panic. |
 | `ReceiveBuffer::freeze` | `(buffer by value) → Frozen: IoBuf + Clone` | End mutable access and create independently retained immutable storage. Final ownership release permits reuse. |

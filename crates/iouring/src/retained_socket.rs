@@ -2,7 +2,7 @@
 // Copyright, 2026, by Samuel Williams.
 
 use base_scheduler::vectors;
-use base_scheduler::{SocketRecvFlags, SocketRecvResult, SocketSendFlags};
+use base_scheduler::{SocketReceiveFlags, SocketReceiveResult, SocketSendFlags};
 use base_scheduler_selector::{NativeSocket, ecn};
 use socket2::SockAddr;
 use std::{
@@ -33,7 +33,7 @@ impl SocketSource for RegisteredSocket {
 pub(crate) fn recv(
     socket: &RegisteredSocket,
     bytes: &mut [u8],
-    flags: SocketRecvFlags,
+    flags: SocketReceiveFlags,
 ) -> io::Result<usize> {
     // SAFETY: The mutable initialized range remains valid through this synchronous call. MSG_DONTWAIT never extends payload access beyond return.
     result_count(unsafe {
@@ -79,9 +79,9 @@ pub(crate) enum Transfer {
 pub(crate) fn recvmsg(
     socket: &RegisteredSocket,
     buffers: &mut [IoSliceMut<'_>],
-    flags: SocketRecvFlags,
+    flags: SocketReceiveFlags,
     receive: Receive,
-) -> io::Result<SocketRecvResult> {
+) -> io::Result<SocketReceiveResult> {
     // A stream receive may be short, so it passes only its window of the caller's ranges. Unlike `sendmsg`, which passes whatever it is given and so expects a stream writer to slice its gather first, this applies the window itself.
     let buffers = match receive {
         Receive::Stream => vectors::stream_slices_mut(buffers),
@@ -126,7 +126,7 @@ pub(crate) fn recvmsg(
             ))
         })
     }?;
-    Ok(SocketRecvResult {
+    Ok(SocketReceiveResult {
         bytes,
         address: address.as_socket(),
         truncated,
@@ -191,7 +191,7 @@ fn send_flags(flags: SocketSendFlags) -> i32 {
             0
         }
 }
-fn recv_flags(flags: SocketRecvFlags) -> i32 {
+fn recv_flags(flags: SocketReceiveFlags) -> i32 {
     if flags.peek { libc::MSG_PEEK } else { 0 }
 }
 #[inline]

@@ -7,9 +7,9 @@ use base_scheduler::*;
 
 #[cfg(target_os = "linux")]
 pub trait Receiver: Send {
-    type Message: SocketRecvMessage;
+    type Message: SocketReceiveMessage;
     #[cfg(target_os = "linux")]
-    fn recv(
+    fn receive(
         &mut self,
         cancellation: &Cancellation,
     ) -> impl std::future::Future<Output = OperationResult<Option<Self::Message>>> + Send;
@@ -27,7 +27,7 @@ pub trait Multishot: SocketOperation + BufferPooling + Sync {
     fn multishot(
         &self,
         _socket: &Self::Socket,
-        _buffers: usize,
+        _buffer_count: usize,
         _size: usize,
         _cancellation: &Cancellation,
     ) -> impl std::future::Future<Output = OperationResult<Self::Receiver>> + Send {
@@ -64,7 +64,7 @@ mod tests {
         crate::test_support::run(|| {
             let scheduler = base_scheduler_native::NativeScheduler::with_options(
                 base_scheduler_native::NativeOptions {
-                    workers: 1,
+                    worker_count: 1,
                     ..Default::default()
                 },
             )
@@ -98,13 +98,13 @@ mod iouring {
 
     impl Receiver for RingReceiver {
         type Message =
-            base_scheduler_iouring::IoUringRecvMessage<base_scheduler_iouring::RecvMsgBuffer>;
+            base_scheduler_iouring::IoUringReceiveMessage<base_scheduler_iouring::RecvMsgBuffer>;
 
-        async fn recv(
+        async fn receive(
             &mut self,
             cancellation: &Cancellation,
         ) -> OperationResult<Option<Self::Message>> {
-            self.0.recv(cancellation).await
+            self.0.receive(cancellation).await
         }
 
         async fn close(&mut self) -> std::io::Result<()> {
@@ -118,7 +118,7 @@ mod iouring {
         async fn multishot(
             &self,
             socket: &Self::Socket,
-            buffers: usize,
+            buffer_count: usize,
             size: usize,
             cancellation: &Cancellation,
         ) -> OperationResult<Self::Receiver> {
@@ -126,10 +126,10 @@ mod iouring {
                 .socket_recvmsg_multishot(
                     socket,
                     RecvMsgMultishotOptions {
-                        buffers: buffers.try_into().unwrap(),
+                        buffer_count: buffer_count.try_into().unwrap(),
                         buffer_size: size,
                     },
-                    SocketRecvFlags::default(),
+                    SocketReceiveFlags::default(),
                     cancellation,
                 )
                 .await

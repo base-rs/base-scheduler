@@ -31,7 +31,7 @@
 //! | [`Clock`] | Monotonic observations, cancellable relative or absolute waits, and operation timeouts. |
 //! | [`Timers`] | Experimental reusable timer state for repeated deadline waits. |
 //! | [`Spawn`] | Task dispatch with implementation-associated, owning completion handles. |
-//! | [`Blocking`] | Bounded admission of owned synchronous work. |
+//! | [`Blocking`] | Bounded admission of owned blocking operations. |
 //! | [`ProcessWait`] | Individual child and Unix process-group status waits with cooperative cancellation. |
 //! | `PipeReading`, `PipeWriting` | Unix adoption of owned pipe descriptors, such as child process standard streams, as sequential readers and writers. |
 //! | [`Signals`] | Notification subscriptions with implementation-associated guards and signal identifiers. |
@@ -96,7 +96,7 @@ mod io_buffers;
 mod io_buffers_mut;
 mod notify;
 mod operation_error;
-mod owned_socket_recv_message;
+mod owned_socket_receive_message;
 mod parent;
 #[cfg(unix)]
 mod pipe_reader;
@@ -133,10 +133,10 @@ mod socket_packet_writer;
 mod socket_packet_writing;
 mod socket_peer_address;
 mod socket_protocol;
-mod socket_recv_flags;
-mod socket_recv_message;
-mod socket_recv_message_mut;
-mod socket_recv_result;
+mod socket_receive_flags;
+mod socket_receive_message;
+mod socket_receive_message_mut;
+mod socket_receive_result;
 mod socket_registration;
 mod socket_reuse_address;
 mod socket_send_flags;
@@ -207,10 +207,8 @@ pub use io_buffers::IoBuffers;
 pub use io_buffers_mut::IoBuffersMut;
 pub use notify::Notify;
 pub use operation_error::{OperationError, OperationResult};
-pub use owned_socket_recv_message::OwnedSocketRecvMessage;
+pub use owned_socket_receive_message::OwnedSocketReceiveMessage;
 pub use parent::Parent;
-/// The name of [`Parent`] in 0.6.2, kept as an alias until 0.7.
-pub use parent::Parent as Placement;
 #[cfg(unix)]
 pub use pipe_reader::PipeReader;
 #[cfg(unix)]
@@ -246,10 +244,10 @@ pub use socket_packet_writer::SocketPacketWriter;
 pub use socket_packet_writing::SocketPacketWriting;
 pub use socket_peer_address::SocketPeerAddress;
 pub use socket_protocol::SocketProtocol;
-pub use socket_recv_flags::SocketRecvFlags;
-pub use socket_recv_message::SocketRecvMessage;
-pub use socket_recv_message_mut::SocketRecvMessageMut;
-pub use socket_recv_result::SocketRecvResult;
+pub use socket_receive_flags::SocketReceiveFlags;
+pub use socket_receive_message::SocketReceiveMessage;
+pub use socket_receive_message_mut::SocketReceiveMessageMut;
+pub use socket_receive_result::SocketReceiveResult;
 pub use socket_registration::SocketRegistration;
 pub use socket_reuse_address::SocketReuseAddress;
 pub use socket_send_flags::SocketSendFlags;

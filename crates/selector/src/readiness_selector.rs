@@ -53,12 +53,12 @@ impl ReadinessSelector {
         }
     }
 
-    /// Configure lazy I/O and signal service startup. Worker count and capacity must be nonzero.
+    /// Configure lazy I/O and signal service startup. The blocking operation thread count must be nonzero; the queue length limit may be zero, for no queue.
     pub fn with_options(options: SelectorOptions) -> io::Result<Self> {
-        if options.threads == 0 || options.capacity == 0 {
+        if options.blocking_operation_thread_count == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "worker counts and capacities must be nonzero",
+                "the blocking operation thread count must be nonzero",
             ));
         }
         Ok(Self {
@@ -73,15 +73,17 @@ impl ReadinessSelector {
             closed: Cancellation::new(),
             #[cfg(unix)]
             readiness: None,
-            work: BlockingPool::new(options),
-            cleanup: BlockingPool::new(SelectorOptions {
-                threads: 1,
-                capacity: options.capacity,
-            }),
+            work: BlockingPool::new(
+                options.blocking_operation_thread_count,
+                options
+                    .blocking_operation_thread_count
+                    .saturating_add(options.blocking_operation_queue_length_limit),
+            ),
+            cleanup: BlockingPool::new(1, crate::blocking_pool::CLEANUP_OPERATION_COUNT_LIMIT),
         })
     }
 
-    /// Stop admission. Queued general blocking jobs are discarded; accepted I/O and cleanup retire normally. Running closures cannot be interrupted.
+    /// Stop admission. Admitted blocking operations that have not started are discarded; accepted I/O and cleanup retire normally. Running closures cannot be interrupted.
     ///
     /// Dropping the scheduler also closes admission without blocking the dropping thread. Workers retain outstanding resources until access ends.
     pub fn close(&self) {
@@ -98,7 +100,7 @@ impl ReadinessSelector {
 
     /// Close admission and await retirement of accepted I/O, blocking work, cleanup, and signal delivery, including abandoned results.
     ///
-    /// Coordinate application cancellation and cleanup first. A blocking job must not await shutdown of its own selector. A syscall or closure that never returns can prevent shutdown from completing.
+    /// Coordinate application cancellation and cleanup first. A blocking operation must not await shutdown of its own selector. A syscall or closure that never returns can prevent shutdown from completing.
     pub async fn shutdown(&self) {
         self.close();
         self.work.drain().await;

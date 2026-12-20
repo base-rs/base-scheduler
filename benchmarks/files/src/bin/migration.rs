@@ -99,7 +99,7 @@ mod linux {
             .collect();
         let (selector, drivers) = IoUringSelector::with_workers(
             IoUringOptions {
-                fixed_files: if registered { 256 } else { 0 },
+                fixed_file_count_limit: if registered { 256 } else { 0 },
                 ..Default::default()
             },
             workers,

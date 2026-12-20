@@ -98,9 +98,9 @@ impl SocketStreamReader for Reader<'_> {
     async fn read_vectored_with_flags(
         &mut self,
         buffers: &mut [IoSliceMut<'_>],
-        _: SocketRecvFlags,
+        _: SocketReceiveFlags,
         cancellation: &Cancellation,
-    ) -> OperationResult<SocketRecvResult> {
+    ) -> OperationResult<SocketReceiveResult> {
         SocketStreamReader::read_vectored(self, buffers, cancellation)
             .await
             .map(metadata)
@@ -108,9 +108,9 @@ impl SocketStreamReader for Reader<'_> {
     async fn read_owned_vectored<B: IoBufSequenceMut>(
         &mut self,
         mut buffers: B,
-        _: SocketRecvFlags,
+        _: SocketReceiveFlags,
         cancellation: &Cancellation,
-    ) -> (OperationResult<SocketRecvResult>, B) {
+    ) -> (OperationResult<SocketReceiveResult>, B) {
         let result = self.check(cancellation).map(|()| {
             let mut count = 0;
             for i in 0..buffers.buffer_count() {
@@ -147,8 +147,8 @@ impl FileReader for Reader<'_> {
         self.finish()
     }
 }
-fn metadata(bytes: usize) -> SocketRecvResult {
-    SocketRecvResult {
+fn metadata(bytes: usize) -> SocketReceiveResult {
+    SocketReceiveResult {
         bytes,
         address: None,
         truncated: false,
@@ -157,27 +157,27 @@ fn metadata(bytes: usize) -> SocketRecvResult {
     }
 }
 impl SocketPacketReader for Reader<'_> {
-    type Message = OwnedSocketRecvMessage<Buffer>;
+    type Message = OwnedSocketReceiveMessage<Buffer>;
     async fn read(
         &mut self,
         cancellation: &Cancellation,
     ) -> OperationResult<Option<Self::Message>> {
         Ok(SocketStreamReader::read(self, cancellation)
             .await?
-            .map(|buffer| OwnedSocketRecvMessage::new(metadata(buffer.as_ref().len()), buffer)))
+            .map(|buffer| OwnedSocketReceiveMessage::new(metadata(buffer.as_ref().len()), buffer)))
     }
     async fn read_into(
         &mut self,
         bytes: &mut [u8],
         cancellation: &Cancellation,
-    ) -> OperationResult<SocketRecvResult> {
+    ) -> OperationResult<SocketReceiveResult> {
         self.fill(bytes, cancellation).map(metadata)
     }
     async fn read_vectored(
         &mut self,
         buffers: &mut [IoSliceMut<'_>],
         cancellation: &Cancellation,
-    ) -> OperationResult<SocketRecvResult> {
+    ) -> OperationResult<SocketReceiveResult> {
         SocketStreamReader::read_vectored(self, buffers, cancellation)
             .await
             .map(metadata)
@@ -185,9 +185,9 @@ impl SocketPacketReader for Reader<'_> {
     async fn read_vectored_with_flags(
         &mut self,
         buffers: &mut [IoSliceMut<'_>],
-        _: SocketRecvFlags,
+        _: SocketReceiveFlags,
         cancellation: &Cancellation,
-    ) -> OperationResult<SocketRecvResult> {
+    ) -> OperationResult<SocketReceiveResult> {
         SocketStreamReader::read_vectored(self, buffers, cancellation)
             .await
             .map(metadata)
@@ -195,9 +195,9 @@ impl SocketPacketReader for Reader<'_> {
     async fn read_owned_vectored<B: IoBufSequenceMut>(
         &mut self,
         mut buffers: B,
-        _: SocketRecvFlags,
+        _: SocketReceiveFlags,
         cancellation: &Cancellation,
-    ) -> (OperationResult<SocketRecvResult>, B) {
+    ) -> (OperationResult<SocketReceiveResult>, B) {
         let result = self.check(cancellation).map(|()| {
             let mut count = 0;
             for i in 0..buffers.buffer_count() {
@@ -412,7 +412,7 @@ impl<'selector> SocketPacketReading for Capabilities<'selector> {
         &'a self,
         socket: &u8,
     ) -> io::Result<
-        impl SocketPacketReader<Message: SocketRecvMessageMut<Payload = Buffer>>
+        impl SocketPacketReader<Message: SocketReceiveMessageMut<Payload = Buffer>>
         + 'a
         + use<'a, 'selector>,
     > {
@@ -423,7 +423,7 @@ impl<'selector> SocketPacketReading for Capabilities<'selector> {
         socket: &u8,
         pool: HeapBufferPool,
     ) -> io::Result<
-        impl SocketPacketReader<Message: SocketRecvMessageMut<Payload = Buffer>>
+        impl SocketPacketReader<Message: SocketReceiveMessageMut<Payload = Buffer>>
         + 'a
         + use<'a, 'selector>,
     > {

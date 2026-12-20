@@ -6,11 +6,10 @@ use base_scheduler::TaskError;
 use futures_lite::future::block_on;
 use std::{sync::Arc, task::Poll};
 
-fn scheduler(capacity: usize) -> NativeScheduler {
+fn scheduler(blocking_operation_thread_count: usize) -> NativeScheduler {
     NativeScheduler::with_options(NativeOptions {
-        workers: 1,
-        threads: 1,
-        capacity,
+        worker_count: 1,
+        blocking_operation_thread_count,
         ..Default::default()
     })
     .unwrap()
@@ -51,14 +50,48 @@ fn default_scheduler_and_borrowed_non_send_root_future_work() {
 }
 
 #[test]
+fn blocking_options_reach_the_selector() {
+    use base_scheduler::{Blocking, Cancellation};
+    use futures_lite::future::poll_once;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    // One thread and no queue: while the thread is busy, a further call waits in admission.
+    let scheduler = NativeScheduler::with_options(NativeOptions {
+        blocking_operation_thread_count: 1,
+        blocking_operation_queue_length_limit: 0,
+        ..Default::default()
+    })
+    .unwrap();
+    let never = Cancellation::never();
+    let (started, start) = mpsc::channel();
+    let (release, released) = mpsc::channel::<()>();
+    let running = block_on(scheduler.spawn_blocking(
+        move || {
+            started.send(()).unwrap();
+            released.recv_timeout(Duration::from_secs(10)).unwrap();
+        },
+        &never,
+    ))
+    .unwrap();
+    start.recv_timeout(Duration::from_secs(10)).unwrap();
+    let mut waiting = Box::pin(scheduler.spawn_blocking(|| 7, &never));
+    assert!(block_on(poll_once(&mut waiting)).is_none());
+    release.send(()).unwrap();
+    block_on(running).unwrap();
+    assert_eq!(block_on(block_on(waiting).unwrap()).unwrap(), 7);
+    block_on(scheduler.shutdown());
+}
+
+#[test]
 fn zero_executor_workers_and_timer_slots_are_rejected() {
     for options in [
         NativeOptions {
-            threads: 0,
+            blocking_operation_thread_count: 0,
             ..Default::default()
         },
         NativeOptions {
-            workers: 0,
+            worker_count: 0,
             ..Default::default()
         },
         NativeOptions {

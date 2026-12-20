@@ -87,7 +87,7 @@ fn measure_timers<R: ResourceSource>(options: &TimerOptions, source: R) -> io::R
             let scheduler = Arc::new(
                 base_scheduler_native::NativeScheduler::with_options(
                     base_scheduler_native::NativeOptions {
-                        workers: options.workers,
+                        worker_count: options.workers,
                         timer_capacity: options.tasks.max(1024),
                         ..Default::default()
                     },
@@ -112,7 +112,7 @@ fn measure_timers<R: ResourceSource>(options: &TimerOptions, source: R) -> io::R
                     selector,
                     drivers,
                     base_scheduler_native::NativeExecutorOptions {
-                        workers: options.workers,
+                        worker_count: options.workers,
                         timer_capacity: options.tasks.max(1024),
                         ..Default::default()
                     },
@@ -283,7 +283,7 @@ pub fn with_overshoot(sample: Sample, mut overshoot: Vec<u64>) -> Sample {
     [
         ("overshoot_p50", 0.5),
         ("overshoot_p99", 0.99),
-        ("overshoot_max", 1.0),
+        ("overshoot_maximum", 1.0),
     ]
     .into_iter()
     .filter_map(|(name, quantile)| {

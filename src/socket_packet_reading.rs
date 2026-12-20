@@ -1,7 +1,9 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-use crate::{BufferPool, BufferPooling, SocketOperation, SocketPacketReader, SocketRecvMessageMut};
+use crate::{
+    BufferPool, BufferPooling, SocketOperation, SocketPacketReader, SocketReceiveMessageMut,
+};
 use std::io;
 
 /// Construct sequential packet input bound to this scheduler. Backends choose the static reader and completed message representation without exposing their receive mechanism.
@@ -16,7 +18,7 @@ pub trait SocketPacketReading: SocketOperation + BufferPooling {
         socket: &Self::Socket,
     ) -> io::Result<
         impl SocketPacketReader<
-            Message: SocketRecvMessageMut<Payload = <Self::Pool as BufferPool>::Buffer>,
+            Message: SocketReceiveMessageMut<Payload = <Self::Pool as BufferPool>::Buffer>,
         >
         + 'scheduler
         + use<'scheduler, Self>,
@@ -32,7 +34,7 @@ pub trait SocketPacketReading: SocketOperation + BufferPooling {
         pool: Self::Pool,
     ) -> io::Result<
         impl SocketPacketReader<
-            Message: SocketRecvMessageMut<Payload = <Self::Pool as BufferPool>::Buffer>,
+            Message: SocketReceiveMessageMut<Payload = <Self::Pool as BufferPool>::Buffer>,
         >
         + 'scheduler
         + use<'scheduler, Self>,

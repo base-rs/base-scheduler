@@ -2,8 +2,8 @@
 // Copyright, 2026, by Samuel Williams.
 
 use base_scheduler::{
-    Ecn, IoBuf, IoBufMut, OwnedSocketRecvMessage, SocketAddress, SocketAddressView,
-    SocketRecvMessage, SocketRecvMessageMut,
+    Ecn, IoBuf, IoBufMut, OwnedSocketReceiveMessage, SocketAddress, SocketAddressView,
+    SocketReceiveMessage, SocketReceiveMessageMut,
 };
 use std::{
     net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6},
@@ -11,7 +11,7 @@ use std::{
 };
 
 /// A completed receive with payload ownership and backend-native or portable metadata. Native source addresses remain in the retained receive allocation until requested.
-pub struct IoUringRecvMessage<B: IoBuf = crate::IoUringBuffer> {
+pub struct IoUringReceiveMessage<B: IoBuf = crate::IoUringBuffer> {
     payload: B,
     address: Address,
     truncated: bool,
@@ -29,7 +29,7 @@ pub(crate) trait MessageStorage: IoBuf {
     fn storage(&self) -> &[u8];
 }
 
-impl<B: IoBuf> IoUringRecvMessage<B> {
+impl<B: IoBuf> IoUringReceiveMessage<B> {
     pub(crate) fn native(
         payload: B,
         name: Range<usize>,
@@ -46,7 +46,7 @@ impl<B: IoBuf> IoUringRecvMessage<B> {
         }
     }
 
-    pub(crate) fn portable(message: OwnedSocketRecvMessage<B>) -> Self {
+    pub(crate) fn portable(message: OwnedSocketReceiveMessage<B>) -> Self {
         Self {
             address: Address::Portable(
                 message.address().map(|address| address.to_socket_address()),
@@ -59,7 +59,7 @@ impl<B: IoBuf> IoUringRecvMessage<B> {
     }
 }
 
-impl<B: MessageStorage> SocketRecvMessage for IoUringRecvMessage<B> {
+impl<B: MessageStorage> SocketReceiveMessage for IoUringReceiveMessage<B> {
     type Payload = B;
 
     fn address(&self) -> Option<impl SocketAddressView + '_> {
@@ -86,7 +86,7 @@ impl<B: MessageStorage> SocketRecvMessage for IoUringRecvMessage<B> {
     }
 }
 
-impl<B: MessageStorage + IoBufMut> SocketRecvMessageMut for IoUringRecvMessage<B> {
+impl<B: MessageStorage + IoBufMut> SocketReceiveMessageMut for IoUringReceiveMessage<B> {
     fn payload_mut(&mut self) -> &mut [u8] {
         self.payload.as_mut()
     }

@@ -57,9 +57,8 @@ mod readiness {
     ) {
         deadline(move || {
             let scheduler = NativeScheduler::with_options(NativeOptions {
-                workers: 1,
-                threads: 1,
-                capacity: 1,
+                worker_count: 1,
+                blocking_operation_thread_count: 1,
                 ..Default::default()
             })
             .unwrap();

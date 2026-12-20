@@ -104,7 +104,7 @@ pub fn measure<R: ResourceSource>(options: &PeriodicOptions, source: R) -> io::R
     match options.backend {
         NativeBackend::Native => run(
             NativeScheduler::with_options(base_scheduler_native::NativeOptions {
-                workers: options.workers,
+                worker_count: options.workers,
                 timer_capacity: capacity,
                 ..Default::default()
             })
@@ -125,7 +125,7 @@ pub fn measure<R: ResourceSource>(options: &PeriodicOptions, source: R) -> io::R
                     selector,
                     drivers,
                     base_scheduler_native::NativeExecutorOptions {
-                        workers: options.workers,
+                        worker_count: options.workers,
                         timer_capacity: capacity,
                         ..Default::default()
                     },

@@ -8,7 +8,7 @@ Packet sockets can report the Explicit Congestion Notification (ECN) marking of 
 
 Types and options:
 
-- The interface crate defines `Ecn` with the four codepoints of [RFC 3168 §5](https://www.rfc-editor.org/rfc/rfc3168.html#section-5): `NotEct` (`00`), `Ect1` (`01`), `Ect0` (`10`) and `Ce` (`11`), with conversions from and to the two ECN bits of the IP TOS or traffic class byte. `SocketRecvResult` keeps its existing derives (`Clone`, `Copy`, `Debug`, `Default`, `Eq`, `PartialEq`), so `Ecn` derives at least `Clone`, `Copy`, `Debug`, `Eq` and `PartialEq`.
+- The interface crate defines `Ecn` with the four codepoints of [RFC 3168 §5](https://www.rfc-editor.org/rfc/rfc3168.html#section-5): `NotEct` (`00`), `Ect1` (`01`), `Ect0` (`10`) and `Ce` (`11`), with conversions from and to the two ECN bits of the IP TOS or traffic class byte. `SocketReceiveResult` keeps its existing derives (`Clone`, `Copy`, `Debug`, `Default`, `Eq`, `PartialEq`), so `Ecn` derives at least `Clone`, `Copy`, `Debug`, `Eq` and `PartialEq`.
 - `ReceiveEcn`, a boolean `SocketOption`, enables reporting: `IP_RECVTOS` on an IPv4 socket and `IPV6_RECVTCLASS` on an IPv6 socket.
 - `SendEcn`, a `SocketOption` whose value is `Ecn`, sets the ECN bits of `IP_TOS` on an IPv4 socket or `IPV6_TCLASS` on an IPv6 socket for every datagram the socket sends, reading the current byte first so the DSCP bits are preserved.
 - Getting either option reads the kernel option. On a dual-stack socket it returns the IPv6 option's value (`IPV6_RECVTCLASS` or the ECN bits of `IPV6_TCLASS`).
@@ -20,8 +20,8 @@ Types and options:
 
 Receive metadata:
 
-- `SocketRecvResult` gains a public field `ecn: Option<Ecn>`. It stays an exhaustive struct with public fields, constructed with struct literals as now; its `Default` remains an empty receive, with `ecn` `None`.
-- `SocketRecvMessage` gains a provided method `fn ecn(&self) -> Option<Ecn>` returning `None`. `OwnedSocketRecvMessage` returns its result's value, and every backend message type that can carry the marking overrides it. This includes `IoUringRecvMessage`, both for multishot messages and for messages it builds from a portable result, which keep that result's marking.
+- `SocketReceiveResult` gains a public field `ecn: Option<Ecn>`. It stays an exhaustive struct with public fields, constructed with struct literals as now; its `Default` remains an empty receive, with `ecn` `None`.
+- `SocketReceiveMessage` gains a provided method `fn ecn(&self) -> Option<Ecn>` returning `None`. `OwnedSocketReceiveMessage` returns its result's value, and every backend message type that can carry the marking overrides it. This includes `IoUringReceiveMessage`, both for multishot messages and for messages it builds from a portable result, which keep that result's marking.
 - `Some` is reported only when the system supplied the marking for that datagram, which it does while the kernel's reporting option is enabled, whether through `ReceiveEcn` or otherwise. Everything else is `None`: reporting disabled, a datagram for which the system supplied no marking, or a stream socket. Absence is never reported as `NotEct`. Enabling or disabling `ReceiveEcn` takes effect for every reader and receiver of the socket, whenever it was constructed.
 - Every packet receive form reports it: `read`, `read_into`, `read_vectored`, their flagged forms including peeks, owned and pooled receives, and the io_uring multishot `recvmsg` experiment. The multishot experiment rejects peeks.
 - Every packet receive passes control-message storage to the system with room for one marking message of either form: a one-byte IPv4 TOS or an `int` IPv6 traffic class, that is `CMSG_SPACE(sizeof(int))`. With reporting disabled the system attaches nothing to it. This replaces passing no control storage (`msg_controllen` zero). A larger control message the system attaches for an option set outside the backend, such as `IP_PKTINFO`, whose `in_pktinfo` needs more space than one `int`, still sets `control_truncated`.
@@ -30,7 +30,7 @@ Receive metadata:
 Flags:
 
 - `SocketSendFlags` is unchanged. Per-datagram ECN on send is not part of this requirement; when it, or another field, is added later, that is a breaking change handled then.
-- `SocketRecvFlags` is unchanged. Reporting is enabled by socket options, and no planned receive metadata needs a new receive flag.
+- `SocketReceiveFlags` is unchanged. Reporting is enabled by socket options, and no planned receive metadata needs a new receive flag.
 
 Backends:
 
@@ -45,8 +45,8 @@ Backends:
 
 Release:
 
-- These changes ship together in the next breaking release, planned as `0.6.0`. Adding the field breaks code that constructs `SocketRecvResult` with a struct literal, or destructures it without `..`. In this workspace that includes the backend and conformance crates, examples, benchmarks, integration tests and doctests. Every dependent must move from `0.5`.
-- The `releases.md` entry is marked **Breaking:** and gives the migration: struct literals of `SocketRecvResult` add `ecn: None`, or the reported marking, and patterns add the field or `..`.
+- These changes ship together in the next breaking release, planned as `0.6.0`. Adding the field breaks code that constructs `SocketReceiveResult` with a struct literal, or destructures it without `..`. In this workspace that includes the backend and conformance crates, examples, benchmarks, integration tests and doctests. Every dependent must move from `0.5`.
+- The `releases.md` entry is marked **Breaking:** and gives the migration: struct literals of `SocketReceiveResult` add `ecn: None`, or the reported marking, and patterns add the field or `..`.
 
 ## Rationale
 
@@ -63,8 +63,8 @@ Passing the control buffer on every receive, rather than only while reporting is
 The user decided on 2026-11-20:
 
 - the `Ecn`, `ReceiveEcn` and `SendEcn` types;
-- `ecn: Option<Ecn>` in `SocketRecvResult`, and the provided `ecn()` on `SocketRecvMessage`;
-- `SocketRecvResult` and `SocketSendFlags` stay exhaustive, revising the earlier agreement to make them `#[non_exhaustive]`;
+- `ecn: Option<Ecn>` in `SocketReceiveResult`, and the provided `ecn()` on `SocketReceiveMessage`;
+- `SocketReceiveResult` and `SocketSendFlags` stay exhaustive, revising the earlier agreement to make them `#[non_exhaustive]`;
 - release in the next breaking version, planned as `0.6.0`;
 - per-datagram ECN on send later;
 - the canonical marking rule above;
@@ -79,22 +79,22 @@ The user decided on 2026-11-20:
 In the interface crate:
 
 - the `Ecn`, `ReceiveEcn` and `SendEcn` types;
-- `SocketRecvResult`;
-- `SocketRecvMessage` and `OwnedSocketRecvMessage`.
+- `SocketReceiveResult`;
+- `SocketReceiveMessage` and `OwnedSocketReceiveMessage`.
 
 In the backends, the packet receive paths and the option implementations of:
 
 - the readiness selector;
 - Native;
-- io_uring, including its readiness-monitor `recvmsg`, single-shot `RecvMsg` requests, `IoUringRecvMessage` and the multishot experiment;
+- io_uring, including its readiness-monitor `recvmsg`, single-shot `RecvMsg` requests, `IoUringReceiveMessage` and the multishot experiment;
 - Tokio.
 
-In the conformance crate, the packet ECN suite and fixtures, and its test models' `SocketRecvResult` literals.
+In the conformance crate, the packet ECN suite and fixtures, and its test models' `SocketReceiveResult` literals.
 
 Documentation, which is updated in the same change:
 
-- `src/socket_recv_result.rs` and `src/socket_recv_message.rs`: the `control_truncated` documentation, which currently says the interface supplies no control buffer, and the `compile_fail` doctest's struct literal.
-- `context/interface.md`: the `SocketRecvResult` description ("Ancillary bytes themselves are not exposed"), the supplied-option list (`SendEcn` is the first non-boolean option), and the message-method table (`ecn`).
+- `src/socket_receive_result.rs` and `src/socket_receive_message.rs`: the `control_truncated` documentation, which currently says the interface supplies no control buffer, and the `compile_fail` doctest's struct literal.
+- `context/interface.md`: the `SocketReceiveResult` description ("Ancillary bytes themselves are not exposed"), the supplied-option list (`SendEcn` is the first non-boolean option), and the message-method table (`ecn`).
 - `releases.md`.
 
 Stream sockets are outside this requirement, except that they always report `None` and reject the options.
@@ -118,7 +118,7 @@ Backend unit tests:
 
 io_uring tests check that a multishot receiver reports the marking while reporting is enabled, including when it was enabled after the receiver was constructed, and `None` while it is disabled, with payloads and usable payload capacity unchanged.
 
-The updated `compile_fail` doctest in `src/socket_recv_message.rs` must fail only because of its borrow error. To check this, remove the final use of the address view and confirm that the example then compiles.
+The updated `compile_fail` doctest in `src/socket_receive_message.rs` must fail only because of its borrow error. To check this, remove the final use of the address view and confirm that the example then compiles.
 
 Inspect each receive path to confirm that it makes no additional system call, passes control storage of the fixed size above, and keeps no per-socket reporting state, and that multishot payload capacity is unchanged.
 

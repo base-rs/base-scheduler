@@ -64,37 +64,37 @@ pub(crate) struct Slab {
 unsafe impl Sync for Slab {}
 
 impl HeapBufferPool {
-    /// Reserve `buffers` slots of `buffer_size` bytes each, with an alignment of 1. This is [`with_options`](Self::with_options) applied to [`BufferPoolOptions::new`](crate::BufferPoolOptions::new).
-    pub fn new(buffers: usize, buffer_size: usize) -> io::Result<Self> {
-        Self::with_options(crate::BufferPoolOptions::new(buffers, buffer_size))
+    /// Reserve `buffer_count` slots of `buffer_size` bytes each, with an alignment of 1. This is [`with_options`](Self::with_options) applied to [`BufferPoolOptions::new`](crate::BufferPoolOptions::new).
+    pub fn new(buffer_count: usize, buffer_size: usize) -> io::Result<Self> {
+        Self::with_options(crate::BufferPoolOptions::new(buffer_count, buffer_size))
     }
 
     /// Reserve one contiguous initialized allocation. Slot starts satisfy the requested alignment; padding is outside the usable payload budget.
     ///
-    /// Returns [`io::ErrorKind::InvalidInput`] if `buffers` or `buffer_size` is zero, the alignment is not a power of two, or the total allocation is not representable.
+    /// Returns [`io::ErrorKind::InvalidInput`] if `buffer_count` or `buffer_size` is zero, the alignment is not a power of two, or the total allocation is not representable.
     pub fn with_options(options: crate::BufferPoolOptions) -> io::Result<Self> {
         options.validate()?;
         let crate::BufferPoolOptions {
-            buffers,
+            buffer_count,
             buffer_size,
             alignment,
         } = options;
         let stride = (buffer_size + alignment - 1) & !(alignment - 1);
-        let allocation_size = (buffers - 1) * stride + buffer_size + alignment - 1;
+        let allocation_size = (buffer_count - 1) * stride + buffer_size + alignment - 1;
         let bytes = vec![0u8; allocation_size].into_boxed_slice();
         let offset = (bytes.as_ptr() as usize).wrapping_neg() & (alignment - 1);
         // SAFETY: UnsafeCell<u8> has exactly u8's layout and drop behavior. The allocation remains owned, initialized, and fixed in size; references are created only for individually owned slots.
         let bytes = unsafe { Box::from_raw(Box::into_raw(bytes) as *mut [UnsafeCell<u8>]) };
         let returned = Event::new();
         returned.notify(0);
-        let free = (0..buffers.div_ceil(WIDTH))
+        let free = (0..buffer_count.div_ceil(WIDTH))
             .map(|word| {
-                let bits = (buffers - word * WIDTH).min(WIDTH);
+                let bits = (buffer_count - word * WIDTH).min(WIDTH);
                 AtomicUsize::new((1 << bits) - 1)
             })
             .collect();
         let slab = Arc::new(Slab {
-            slots: (0..buffers)
+            slots: (0..buffer_count)
                 .map(|_| Slot {
                     readers: AtomicUsize::new(0),
                 })
@@ -108,7 +108,7 @@ impl HeapBufferPool {
             alignment,
         });
         // Mint one ownership claim per physical slot. Checkout, freeze, and return transfer it without updating the slab reference count.
-        for _ in 0..buffers {
+        for _ in 0..buffer_count {
             let _ = Arc::into_raw(Arc::clone(&slab));
         }
         Ok(Self(Arc::new(Pool {

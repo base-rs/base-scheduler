@@ -58,17 +58,17 @@ impl SocketStreamReader for Reader<'_> {
     async fn read_vectored_with_flags(
         &mut self,
         _: &mut [io::IoSliceMut<'_>],
-        _: SocketRecvFlags,
+        _: SocketReceiveFlags,
         _: &Cancellation,
-    ) -> OperationResult<SocketRecvResult> {
+    ) -> OperationResult<SocketReceiveResult> {
         Err(io::Error::from(ErrorKind::Unsupported).into())
     }
     async fn read_owned_vectored<B: IoBufSequenceMut>(
         &mut self,
         buffers: B,
-        _: SocketRecvFlags,
+        _: SocketReceiveFlags,
         _: &Cancellation,
-    ) -> (OperationResult<SocketRecvResult>, B) {
+    ) -> (OperationResult<SocketReceiveResult>, B) {
         (Err(io::Error::from(ErrorKind::Unsupported).into()), buffers)
     }
     async fn close(&mut self) -> io::Result<()> {

@@ -91,16 +91,20 @@ fn urgent<const OOB: bool>(consume_urgent: bool) {
             io::ErrorKind::Unsupported
         );
         assert_eq!(
-            block_on(reader.read_into_with_flags(&mut buffer, SocketRecvFlags::default(), &never))
-                .unwrap_err()
-                .kind(),
+            block_on(reader.read_into_with_flags(
+                &mut buffer,
+                SocketReceiveFlags::default(),
+                &never
+            ))
+            .unwrap_err()
+            .kind(),
             io::ErrorKind::Unsupported
         );
         assert_eq!(
             block_on(reader.read(&never)).unwrap_err().kind(),
             io::ErrorKind::Unsupported
         );
-        let peek = SocketRecvFlags { peek: true };
+        let peek = SocketReceiveFlags { peek: true };
         assert!(
             block_on(poll_once(reader.read_into_with_flags(
                 &mut buffer,
@@ -220,8 +224,11 @@ fn every_consuming_receive_waits_on_readiness_and_clears_it_after_a_short_read()
     peer.write_all(b"defg").unwrap();
     {
         let mut vectors = [IoSliceMut::new(&mut bytes)];
-        let mut reading =
-            pin!(reader.read_vectored_with_flags(&mut vectors, SocketRecvFlags::default(), &never));
+        let mut reading = pin!(reader.read_vectored_with_flags(
+            &mut vectors,
+            SocketReceiveFlags::default(),
+            &never
+        ));
         assert!(block_on(poll_once(reading.as_mut())).is_none());
         assert_eq!(drive(reading, &mut worker).unwrap().bytes, 4);
     }
@@ -247,7 +254,7 @@ fn every_consuming_receive_waits_on_readiness_and_clears_it_after_a_short_read()
     assert!(drained(&reader));
     // A peek reaches the socket even while drained, and a short peek keeps
     // observed readiness.
-    let peek = SocketRecvFlags { peek: true };
+    let peek = SocketReceiveFlags { peek: true };
     peer.write_all(b"ab").unwrap();
     await_queued(&socket, 2);
     assert_eq!(
@@ -288,7 +295,7 @@ fn every_consuming_receive_waits_on_readiness_and_clears_it_after_a_short_read()
         drive(
             reader.read_vectored_with_flags(
                 &mut [IoSliceMut::new(&mut bytes)],
-                SocketRecvFlags::default(),
+                SocketReceiveFlags::default(),
                 &never
             ),
             &mut worker
@@ -308,7 +315,7 @@ fn owned_vectored_receives_record_eof() {
     let mut reader = IoUringSocketStreamReader::<false>::new(&selector, &socket).unwrap();
     peer.shutdown(std::net::Shutdown::Write).unwrap();
     let (result, _) = drive(
-        reader.read_owned_vectored([vec![0; 8]], SocketRecvFlags::default(), &never),
+        reader.read_owned_vectored([vec![0; 8]], SocketReceiveFlags::default(), &never),
         &mut worker,
     );
     assert_eq!(result.unwrap().bytes, 0);

@@ -39,23 +39,27 @@ fn default_stream_pool_and_eof_are_consistent_across_read_forms() {
             assert!(reader.read(&cancelled).await.is_err());
             assert_eq!(
                 reader
-                    .read_into_with_flags(&mut [], SocketRecvFlags::default(), &never)
+                    .read_into_with_flags(&mut [], SocketReceiveFlags::default(), &never)
                     .await
                     .unwrap(),
                 0
             );
             assert!(
                 reader
-                    .read_into_with_flags(&mut [], SocketRecvFlags::default(), &cancelled)
+                    .read_into_with_flags(&mut [], SocketReceiveFlags::default(), &cancelled)
                     .await
                     .is_err()
             );
             let (result, _) = reader
-                .read_owned_vectored([Vec::<u8>::new()], SocketRecvFlags::default(), &never)
+                .read_owned_vectored([Vec::<u8>::new()], SocketReceiveFlags::default(), &never)
                 .await;
             assert_eq!(result.unwrap().bytes, 0);
             let (result, _) = reader
-                .read_owned_vectored([Vec::<u8>::new()], SocketRecvFlags::default(), &cancelled)
+                .read_owned_vectored(
+                    [Vec::<u8>::new()],
+                    SocketReceiveFlags::default(),
+                    &cancelled,
+                )
                 .await;
             assert!(result.is_err());
             assert_eq!(reader.read_owned(Vec::new(), &never).await.0.unwrap(), 0);
@@ -73,7 +77,7 @@ fn default_stream_pool_and_eof_are_consistent_across_read_forms() {
                 2 => reader.read_owned(vec![0], &never).await.0.unwrap(),
                 _ => {
                     reader
-                        .read_owned_vectored([vec![0]], SocketRecvFlags::default(), &never)
+                        .read_owned_vectored([vec![0]], SocketReceiveFlags::default(), &never)
                         .await
                         .0
                         .unwrap()
@@ -92,14 +96,14 @@ fn default_stream_pool_and_eof_are_consistent_across_read_forms() {
             );
             assert!(
                 reader
-                    .read_into_with_flags(&mut [0], SocketRecvFlags::default(), &never)
+                    .read_into_with_flags(&mut [0], SocketReceiveFlags::default(), &never)
                     .await
                     .is_err()
             );
             assert!(reader.read_owned(vec![0], &never).await.0.is_err());
             assert!(
                 reader
-                    .read_owned_vectored([vec![0]], SocketRecvFlags::default(), &never)
+                    .read_owned_vectored([vec![0]], SocketReceiveFlags::default(), &never)
                     .await
                     .0
                     .is_err()
@@ -115,7 +119,7 @@ fn stream_peeks_leave_input_for_consuming_receives_and_return_owners() {
         let never = Cancellation::never();
         let cancelled = Cancellation::new();
         cancelled.cancel();
-        let peek = SocketRecvFlags { peek: true };
+        let peek = SocketReceiveFlags { peek: true };
         let (sender, socket) =
             base_scheduler_conformance::socket::stream_pair(scheduler, SocketDomain::Ipv4).await;
         let mut reader = scheduler.socket_stream_reader(&socket).unwrap();
@@ -146,13 +150,17 @@ fn stream_peeks_leave_input_for_consuming_receives_and_return_owners() {
         assert_eq!(result.unwrap().bytes, 3);
         assert_eq!(buffers, [b"a".to_vec(), b"bc".to_vec()]);
         let (result, buffers) = reader
-            .read_owned_vectored([vec![0; 1], vec![0; 7]], SocketRecvFlags::default(), &never)
+            .read_owned_vectored(
+                [vec![0; 1], vec![0; 7]],
+                SocketReceiveFlags::default(),
+                &never,
+            )
             .await;
         assert_eq!(result.unwrap().bytes, 3);
         assert_eq!(&buffers[1][..2], b"bc");
         // A consuming owned receive returns its owner when cancelled.
         let (result, buffers) = reader
-            .read_owned_vectored([vec![0x5a; 8]], SocketRecvFlags::default(), &cancelled)
+            .read_owned_vectored([vec![0x5a; 8]], SocketReceiveFlags::default(), &cancelled)
             .await;
         assert!(result.is_err());
         assert_eq!(buffers, [vec![0x5a; 8]]);
@@ -192,13 +200,13 @@ fn default_packet_pool_and_closed_lanes_preserve_message_boundaries() {
         assert_eq!(reader.read(&never).await.unwrap().unwrap().payload(), b"x");
         assert!(
             reader
-                .read_into_with_flags(&mut [0], SocketRecvFlags::default(), &cancelled)
+                .read_into_with_flags(&mut [0], SocketReceiveFlags::default(), &cancelled)
                 .await
                 .is_err()
         );
         assert!(
             reader
-                .read_owned_vectored([vec![0]], SocketRecvFlags::default(), &cancelled)
+                .read_owned_vectored([vec![0]], SocketReceiveFlags::default(), &cancelled)
                 .await
                 .0
                 .is_err()
@@ -207,13 +215,13 @@ fn default_packet_pool_and_closed_lanes_preserve_message_boundaries() {
         assert!(reader.read_into(&mut [0], &never).await.is_err());
         assert!(
             reader
-                .read_into_with_flags(&mut [0], SocketRecvFlags::default(), &never)
+                .read_into_with_flags(&mut [0], SocketReceiveFlags::default(), &never)
                 .await
                 .is_err()
         );
         assert!(
             reader
-                .read_owned_vectored([vec![0]], SocketRecvFlags::default(), &never)
+                .read_owned_vectored([vec![0]], SocketReceiveFlags::default(), &never)
                 .await
                 .0
                 .is_err()

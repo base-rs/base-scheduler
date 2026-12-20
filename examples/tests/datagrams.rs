@@ -71,9 +71,9 @@ impl Receives {
         &self,
         _: &SocketType,
         buffers: &mut [io::IoSliceMut<'_>],
-        _: SocketRecvFlags,
+        _: SocketReceiveFlags,
         cancellation: &Cancellation,
-    ) -> OperationResult<SocketRecvResult> {
+    ) -> OperationResult<SocketReceiveResult> {
         cancellation.check()?;
         let packet = self
             .packets
@@ -97,7 +97,7 @@ impl Receives {
             buffer[..count].copy_from_slice(&bytes[copied..copied + count]);
             copied += count;
         }
-        Ok(SocketRecvResult {
+        Ok(SocketReceiveResult {
             bytes: copied,
             address: Some("127.0.0.1:1234".parse().unwrap()),
             truncated: truncated || copied < bytes.len(),
@@ -116,7 +116,7 @@ impl Reader<'_> {
     async fn receive(
         &mut self,
         cancellation: &Cancellation,
-    ) -> OperationResult<Option<OwnedSocketRecvMessage<BufferLease>>> {
+    ) -> OperationResult<Option<OwnedSocketReceiveMessage<BufferLease>>> {
         cancellation.check()?;
         if self.closed {
             return Ok(None);
@@ -127,7 +127,7 @@ impl Reader<'_> {
             .socket_recvmsg_poll(
                 &SocketType::Datagram,
                 &mut [io::IoSliceMut::new(buffer.as_mut())],
-                SocketRecvFlags::default(),
+                SocketReceiveFlags::default(),
                 cancellation,
             )
             .await?;
@@ -135,7 +135,7 @@ impl Reader<'_> {
             return Ok(None);
         }
         buffer.truncate(result.bytes);
-        Ok(Some(OwnedSocketRecvMessage::new(result, buffer)))
+        Ok(Some(OwnedSocketReceiveMessage::new(result, buffer)))
     }
     fn retire(&mut self) -> io::Result<()> {
         self.closed = true;
@@ -152,7 +152,7 @@ impl SocketStreamReader for Reader<'_> {
     async fn read(&mut self, cancellation: &Cancellation) -> OperationResult<Option<Self::Buffer>> {
         self.receive(cancellation)
             .await
-            .map(|message| message.map(OwnedSocketRecvMessage::into_payload))
+            .map(|message| message.map(OwnedSocketReceiveMessage::into_payload))
     }
     async fn read_into(
         &mut self,
@@ -177,7 +177,7 @@ impl SocketStreamReader for Reader<'_> {
         <Self as SocketStreamReader>::read_vectored_with_flags(
             self,
             buffers,
-            SocketRecvFlags::default(),
+            SocketReceiveFlags::default(),
             cancellation,
         )
         .await
@@ -186,9 +186,9 @@ impl SocketStreamReader for Reader<'_> {
     async fn read_vectored_with_flags(
         &mut self,
         buffers: &mut [io::IoSliceMut<'_>],
-        flags: SocketRecvFlags,
+        flags: SocketReceiveFlags,
         cancellation: &Cancellation,
-    ) -> OperationResult<SocketRecvResult> {
+    ) -> OperationResult<SocketReceiveResult> {
         self.source
             .socket_recvmsg_poll(&SocketType::Stream, buffers, flags, cancellation)
             .await
@@ -196,9 +196,9 @@ impl SocketStreamReader for Reader<'_> {
     async fn read_owned_vectored<B: IoBufSequenceMut>(
         &mut self,
         _: B,
-        _: SocketRecvFlags,
+        _: SocketReceiveFlags,
         _: &Cancellation,
-    ) -> (OperationResult<SocketRecvResult>, B) {
+    ) -> (OperationResult<SocketReceiveResult>, B) {
         unreachable!("The frame recipe receives pooled contiguous chunks")
     }
     async fn close(&mut self) -> io::Result<()> {
@@ -206,7 +206,7 @@ impl SocketStreamReader for Reader<'_> {
     }
 }
 impl SocketPacketReader for Reader<'_> {
-    type Message = OwnedSocketRecvMessage<BufferLease>;
+    type Message = OwnedSocketReceiveMessage<BufferLease>;
     async fn read(
         &mut self,
         cancellation: &Cancellation,
@@ -217,7 +217,7 @@ impl SocketPacketReader for Reader<'_> {
         &mut self,
         buffer: &mut [u8],
         cancellation: &Cancellation,
-    ) -> OperationResult<SocketRecvResult> {
+    ) -> OperationResult<SocketReceiveResult> {
         <Self as SocketPacketReader>::read_vectored(
             self,
             &mut [io::IoSliceMut::new(buffer)],
@@ -229,11 +229,11 @@ impl SocketPacketReader for Reader<'_> {
         &mut self,
         buffers: &mut [io::IoSliceMut<'_>],
         cancellation: &Cancellation,
-    ) -> OperationResult<SocketRecvResult> {
+    ) -> OperationResult<SocketReceiveResult> {
         <Self as SocketPacketReader>::read_vectored_with_flags(
             self,
             buffers,
-            SocketRecvFlags::default(),
+            SocketReceiveFlags::default(),
             cancellation,
         )
         .await
@@ -241,9 +241,9 @@ impl SocketPacketReader for Reader<'_> {
     async fn read_vectored_with_flags(
         &mut self,
         buffers: &mut [io::IoSliceMut<'_>],
-        flags: SocketRecvFlags,
+        flags: SocketReceiveFlags,
         cancellation: &Cancellation,
-    ) -> OperationResult<SocketRecvResult> {
+    ) -> OperationResult<SocketReceiveResult> {
         self.source
             .socket_recvmsg_poll(&SocketType::Datagram, buffers, flags, cancellation)
             .await
@@ -251,9 +251,9 @@ impl SocketPacketReader for Reader<'_> {
     async fn read_owned_vectored<B: IoBufSequenceMut>(
         &mut self,
         _: B,
-        _: SocketRecvFlags,
+        _: SocketReceiveFlags,
         _: &Cancellation,
-    ) -> (OperationResult<SocketRecvResult>, B) {
+    ) -> (OperationResult<SocketReceiveResult>, B) {
         unreachable!("The packet recipe receives pooled contiguous chunks")
     }
     async fn close(&mut self) -> io::Result<()> {
@@ -509,7 +509,7 @@ impl SocketPacketReading for Receives {
         &self,
         socket: &SocketType,
     ) -> io::Result<
-        impl SocketPacketReader<Message: SocketRecvMessageMut<Payload = BufferLease>> + '_ + use<'_>,
+        impl SocketPacketReader<Message: SocketReceiveMessageMut<Payload = BufferLease>> + '_ + use<'_>,
     > {
         self.socket_packet_reader_with_pool(socket, HeapBufferPool::new(2, 64 * 1024)?)
     }
@@ -518,7 +518,7 @@ impl SocketPacketReading for Receives {
         _: &SocketType,
         pool: HeapBufferPool,
     ) -> io::Result<
-        impl SocketPacketReader<Message: SocketRecvMessageMut<Payload = BufferLease>> + '_ + use<'_>,
+        impl SocketPacketReader<Message: SocketReceiveMessageMut<Payload = BufferLease>> + '_ + use<'_>,
     > {
         Ok(Reader {
             source: self,

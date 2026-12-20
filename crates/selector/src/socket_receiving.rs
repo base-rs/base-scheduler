@@ -36,7 +36,7 @@ impl SocketPacketReading for ReadinessSelector {
         socket: &Self::Socket,
     ) -> io::Result<
         impl SocketPacketReader<
-            Message: SocketRecvMessageMut<Payload = <Self::Pool as BufferPool>::Buffer>,
+            Message: SocketReceiveMessageMut<Payload = <Self::Pool as BufferPool>::Buffer>,
         >
         + 'scheduler
         + use<'scheduler>,
@@ -49,7 +49,7 @@ impl SocketPacketReading for ReadinessSelector {
         pool: Self::Pool,
     ) -> io::Result<
         impl SocketPacketReader<
-            Message: SocketRecvMessageMut<Payload = <Self::Pool as BufferPool>::Buffer>,
+            Message: SocketReceiveMessageMut<Payload = <Self::Pool as BufferPool>::Buffer>,
         >
         + 'scheduler
         + use<'scheduler>,

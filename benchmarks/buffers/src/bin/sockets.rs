@@ -246,7 +246,7 @@ where
                             .unwrap()
                             .read_vectored_with_flags(
                                 &mut [IoSliceMut::new(&mut raw)],
-                                SocketRecvFlags::default(),
+                                SocketReceiveFlags::default(),
                                 &never,
                             )
                             .await
@@ -291,7 +291,7 @@ where
                     let message = multishot
                         .as_mut()
                         .unwrap()
-                        .recv(&never)
+                        .receive(&never)
                         .await
                         .unwrap()
                         .unwrap();
@@ -469,7 +469,7 @@ fn execute(args: &[String]) -> serde_json::Value {
             let scheduler = Arc::new(
                 base_scheduler_native::NativeScheduler::with_options(
                     base_scheduler_native::NativeOptions {
-                        workers,
+                        worker_count: workers,
                         ..Default::default()
                     },
                 )
@@ -490,7 +490,7 @@ fn execute(args: &[String]) -> serde_json::Value {
                     selector,
                     drivers,
                     base_scheduler_native::NativeExecutorOptions {
-                        workers,
+                        worker_count: workers,
                         ..Default::default()
                     },
                 )

@@ -58,9 +58,8 @@ impl SpawnScopedFixture for NativeScheduler {
 // Two workers, so that scoped tasks can be observed running in parallel.
 fn scoped_scheduler() -> NativeScheduler {
     NativeScheduler::with_options(crate::NativeOptions {
-        workers: 2,
-        threads: 1,
-        capacity: 4,
+        worker_count: 2,
+        blocking_operation_thread_count: 4,
         ..Default::default()
     })
     .unwrap()
@@ -200,9 +199,8 @@ fn worker_startup_failures_are_reported() {
         thread::FAIL_AFTER.set(Some(fail_after));
         assert!(
             NativeScheduler::with_options(crate::NativeOptions {
-                workers: 2,
-                threads: 2,
-                capacity: 1,
+                worker_count: 2,
+                blocking_operation_thread_count: 1,
                 ..Default::default()
             })
             .is_err()
@@ -358,7 +356,7 @@ fn local_work_can_be_stolen_while_its_worker_is_busy() {
     test_support::run(|| {
         let scheduler = Arc::new(
             NativeScheduler::with_options(crate::NativeOptions {
-                workers: 2,
+                worker_count: 2,
                 ..Default::default()
             })
             .unwrap(),

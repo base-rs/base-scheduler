@@ -120,7 +120,7 @@ mod native {
             let scheduler = NativeScheduler::with_selector(
                 selector,
                 NativeExecutorOptions {
-                    workers: 1,
+                    worker_count: 1,
                     ..Default::default()
                 },
             )

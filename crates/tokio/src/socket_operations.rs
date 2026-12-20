@@ -244,10 +244,10 @@ impl TokioScheduler {
         &self,
         socket: &TokioSocket,
         buffer: &mut [std::io::IoSliceMut<'_>],
-        flags: SocketRecvFlags,
+        flags: SocketReceiveFlags,
         receive: socket_io::Receive,
         cancellation: &Cancellation,
-    ) -> OperationResult<SocketRecvResult> {
+    ) -> OperationResult<SocketReceiveResult> {
         self.socket_operation(
             socket,
             buffer,
@@ -321,10 +321,10 @@ impl TokioScheduler {
         &self,
         socket: &TokioSocket,
         buffers: B,
-        flags: SocketRecvFlags,
+        flags: SocketReceiveFlags,
         receive: socket_io::Receive,
         cancellation: &Cancellation,
-    ) -> (OperationResult<SocketRecvResult>, B) {
+    ) -> (OperationResult<SocketReceiveResult>, B) {
         let mut vectors = IoVectors::new();
         self.socket_operation(
             socket,

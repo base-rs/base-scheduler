@@ -21,9 +21,6 @@ use std::{
 /// - Given a scope, the work runs as a task of the scope, on the scheduler's
 ///   workers, as a barrier's tasks do; see [`SpawnScoped::scope`] for what it
 ///   may borrow.
-///
-/// This trait was named `Placement` in 0.6.2, which remains an alias for it
-/// until 0.7.
 pub trait Parent<'a>: Copy + Send + Sync {
     /// The scheduler the work uses.
     type Scheduler: ?Sized;

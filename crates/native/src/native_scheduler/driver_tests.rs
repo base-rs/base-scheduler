@@ -125,7 +125,7 @@ fn construct(states: &[Arc<State>]) -> NativeScheduler {
             .map(|state| Driver(Arc::clone(state)))
             .collect(),
         NativeExecutorOptions {
-            workers: states.len(),
+            worker_count: states.len(),
             timer_capacity: 8,
             ..Default::default()
         },
@@ -400,17 +400,17 @@ fn closed_workers_keep_driving_abandoned_operations_until_retirement() {
 fn invalid_configuration_and_partial_startup_drop_every_driver() {
     for options in [
         NativeExecutorOptions {
-            workers: 0,
+            worker_count: 0,
             timer_capacity: 8,
             ..Default::default()
         },
         NativeExecutorOptions {
-            workers: 2,
+            worker_count: 2,
             timer_capacity: 8,
             ..Default::default()
         },
         NativeExecutorOptions {
-            workers: 1,
+            worker_count: 1,
             timer_capacity: 0,
             ..Default::default()
         },
@@ -440,7 +440,7 @@ fn invalid_configuration_and_partial_startup_drop_every_driver() {
                 Driver(Arc::clone(&third)),
             ],
             NativeExecutorOptions {
-                workers: 3,
+                worker_count: 3,
                 timer_capacity: 8,
                 ..Default::default()
             },
@@ -460,7 +460,7 @@ fn invalid_configuration_and_partial_startup_drop_every_driver() {
             ReadinessSelector::new().unwrap(),
             vec![Driver(Arc::clone(&state))],
             NativeExecutorOptions {
-                workers: 1,
+                worker_count: 1,
                 timer_capacity: 8,
                 ..Default::default()
             },

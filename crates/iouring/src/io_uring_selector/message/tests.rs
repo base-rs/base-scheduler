@@ -46,7 +46,7 @@ async fn operation<B: IoBufSequenceMut>(
             .socket_recvmsg(
                 socket,
                 buffers,
-                SocketRecvFlags::default(),
+                SocketReceiveFlags::default(),
                 crate::retained_socket::Receive::Packet,
                 token,
             )
@@ -305,7 +305,7 @@ fn ordinary_sequences_preserve_datagram_addresses_flags_and_payloads() {
             selector.socket_recvmsg(
                 &receiver,
                 [vec![0; 2].into_boxed_slice(), vec![0; 2].into_boxed_slice()],
-                SocketRecvFlags { peek },
+                SocketReceiveFlags { peek },
                 crate::retained_socket::Receive::Packet,
                 &never,
             ),
@@ -354,7 +354,7 @@ fn ordinary_sequences_preserve_datagram_addresses_flags_and_payloads() {
         selector.socket_recvmsg(
             &receiver,
             [vec![0]],
-            SocketRecvFlags::default(),
+            SocketReceiveFlags::default(),
             crate::retained_socket::Receive::Packet,
             &never,
         ),
@@ -378,7 +378,7 @@ fn empty_receive_consumes_one_datagram_without_replacing_the_sequence() {
         selector.socket_recvmsg(
             &socket,
             Vec::<Vec<u8>>::new(),
-            SocketRecvFlags::default(),
+            SocketReceiveFlags::default(),
             crate::retained_socket::Receive::Packet,
             &never,
         ),
@@ -393,7 +393,7 @@ fn empty_receive_consumes_one_datagram_without_replacing_the_sequence() {
         selector.socket_recvmsg(
             &socket,
             [vec![0; 4]],
-            SocketRecvFlags::default(),
+            SocketReceiveFlags::default(),
             crate::retained_socket::Receive::Packet,
             &never,
         ),
@@ -474,7 +474,7 @@ fn inline_prepared_vectors_survive_submission_and_are_used_without_copying() {
         selector.socket_recvmsg(
             &receiver,
             InlineBuffers::new(vec![0; 6]),
-            SocketRecvFlags::default(),
+            SocketReceiveFlags::default(),
             crate::retained_socket::Receive::Packet,
             &never,
         ),
@@ -498,7 +498,7 @@ fn submitted_message_keeps_payload_alive_after_waiter_drop_until_driver_retireme
             bytes: vec![0],
             drops: Arc::clone(&drops),
         }]),
-        SocketRecvFlags::default(),
+        SocketReceiveFlags::default(),
         crate::retained_socket::Receive::Packet,
         &never,
     ));

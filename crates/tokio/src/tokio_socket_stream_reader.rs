@@ -4,8 +4,8 @@
 use crate::Interest;
 use crate::{TokioScheduler, TokioSocket};
 use base_scheduler::{
-    BufferPool, BufferPoolOptions, BufferPooling, Cancellation, OperationResult, SocketRecvFlags,
-    SocketRecvResult, SocketStreamReader,
+    BufferPool, BufferPoolOptions, BufferPooling, Cancellation, OperationResult,
+    SocketReceiveFlags, SocketReceiveResult, SocketStreamReader,
 };
 use std::{
     future::{Future, poll_fn},
@@ -199,7 +199,11 @@ impl<const SUPPORT_OOB: bool> SocketStreamReader for TokioSocketStreamReader<'_,
                         bytes.len(),
                         cancellation,
                         |socket: &socket2::Socket| {
-                            crate::socket_io::recv_poll(socket, bytes, SocketRecvFlags::default())
+                            crate::socket_io::recv_poll(
+                                socket,
+                                bytes,
+                                SocketReceiveFlags::default(),
+                            )
                         }
                     )
                 });
@@ -235,7 +239,7 @@ impl<const SUPPORT_OOB: bool> SocketStreamReader for TokioSocketStreamReader<'_,
             buffer.len(),
             cancellation,
             |socket: &socket2::Socket| {
-                crate::socket_io::recv_poll(socket, buffer, SocketRecvFlags::default())
+                crate::socket_io::recv_poll(socket, buffer, SocketReceiveFlags::default())
             }
         )
     }
@@ -243,7 +247,7 @@ impl<const SUPPORT_OOB: bool> SocketStreamReader for TokioSocketStreamReader<'_,
     fn try_read_into(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         let empty = buffer.is_empty();
         self.try_read_with(empty, |socket| {
-            crate::socket_io::recv_poll(socket, buffer, SocketRecvFlags::default())
+            crate::socket_io::recv_poll(socket, buffer, SocketReceiveFlags::default())
         })
     }
 
@@ -253,7 +257,7 @@ impl<const SUPPORT_OOB: bool> SocketStreamReader for TokioSocketStreamReader<'_,
             crate::socket_io::recvmsg_poll(
                 socket,
                 buffers,
-                SocketRecvFlags::default(),
+                SocketReceiveFlags::default(),
                 crate::socket_io::Receive::Stream,
             )
             .map(|result| result.bytes)
@@ -265,7 +269,7 @@ impl<const SUPPORT_OOB: bool> SocketStreamReader for TokioSocketStreamReader<'_,
         buffers: &mut [IoSliceMut<'_>],
         cancellation: &Cancellation,
     ) -> OperationResult<usize> {
-        self.read_vectored_with_flags(buffers, SocketRecvFlags::default(), cancellation)
+        self.read_vectored_with_flags(buffers, SocketReceiveFlags::default(), cancellation)
             .await
             .map(|result| result.bytes)
     }
@@ -273,13 +277,13 @@ impl<const SUPPORT_OOB: bool> SocketStreamReader for TokioSocketStreamReader<'_,
     async fn read_vectored_with_flags(
         &mut self,
         buffers: &mut [std::io::IoSliceMut<'_>],
-        flags: base_scheduler::SocketRecvFlags,
+        flags: base_scheduler::SocketReceiveFlags,
         cancellation: &Cancellation,
-    ) -> OperationResult<base_scheduler::SocketRecvResult> {
+    ) -> OperationResult<base_scheduler::SocketReceiveResult> {
         self.check_open()?;
         if self.eof || buffers.iter().all(|buffer| buffer.is_empty()) {
             cancellation.check()?;
-            return Ok(SocketRecvResult::default());
+            return Ok(SocketReceiveResult::default());
         }
         // A peek consumes nothing, so it reaches the socket first and keeps
         // readiness until `WouldBlock`.
@@ -295,7 +299,7 @@ impl<const SUPPORT_OOB: bool> SocketStreamReader for TokioSocketStreamReader<'_,
                 )
                 .await;
         }
-        let mut received = SocketRecvResult::default();
+        let mut received = SocketReceiveResult::default();
         // A stream receive passes only its window of the ranges, so a full window is not a short read.
         receive!(
             self,
@@ -317,9 +321,12 @@ impl<const SUPPORT_OOB: bool> SocketStreamReader for TokioSocketStreamReader<'_,
     async fn read_owned_vectored<Buffers: base_scheduler::IoBufSequenceMut>(
         &mut self,
         buffers: Buffers,
-        flags: base_scheduler::SocketRecvFlags,
+        flags: base_scheduler::SocketReceiveFlags,
         cancellation: &Cancellation,
-    ) -> (OperationResult<base_scheduler::SocketRecvResult>, Buffers) {
+    ) -> (
+        OperationResult<base_scheduler::SocketReceiveResult>,
+        Buffers,
+    ) {
         if let Err(error) = self.check_open() {
             return (Err(error.into()), buffers);
         }
@@ -327,7 +334,7 @@ impl<const SUPPORT_OOB: bool> SocketStreamReader for TokioSocketStreamReader<'_,
             return (
                 cancellation
                     .check()
-                    .map(|()| SocketRecvResult::default())
+                    .map(|()| SocketReceiveResult::default())
                     .map_err(Into::into),
                 buffers,
             );
@@ -348,7 +355,7 @@ impl<const SUPPORT_OOB: bool> SocketStreamReader for TokioSocketStreamReader<'_,
                 .await;
         }
         let mut buffers = buffers;
-        let mut received = SocketRecvResult::default();
+        let mut received = SocketReceiveResult::default();
         let mut vectors = crate::socket_io::IoVectors::new();
         // A stream receive passes only its window of the ranges, so a full window is not a short read.
         let result = receive!(

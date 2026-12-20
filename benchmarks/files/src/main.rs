@@ -42,7 +42,7 @@ fn execute(args: &[String]) -> serde_json::Value {
             let scheduler = Arc::new(
                 base_scheduler_native::NativeScheduler::with_options(
                     base_scheduler_native::NativeOptions {
-                        workers,
+                        worker_count: workers,
                         timer_capacity: tasks.max(1024),
                         ..Default::default()
                     },
@@ -81,7 +81,7 @@ fn execute(args: &[String]) -> serde_json::Value {
         "iouring" | "iouring-unregistered" => {
             let (selector, drivers) = base_scheduler_iouring::IoUringSelector::with_workers(
                 base_scheduler_iouring::IoUringOptions {
-                    fixed_files: if backend == "iouring-unregistered" {
+                    fixed_file_count_limit: if backend == "iouring-unregistered" {
                         0
                     } else {
                         256
@@ -96,7 +96,7 @@ fn execute(args: &[String]) -> serde_json::Value {
                     selector,
                     drivers,
                     base_scheduler_native::NativeExecutorOptions {
-                        workers,
+                        worker_count: workers,
                         timer_capacity: tasks.max(1024),
                         ..Default::default()
                     },

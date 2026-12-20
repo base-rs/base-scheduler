@@ -64,13 +64,13 @@ impl Pool {
         identifier: u64,
     ) -> io::Result<Arc<Self>> {
         options.validate()?;
-        let entries = options.buffers.next_power_of_two();
+        let entries = options.buffer_count.next_power_of_two();
         // The kernel's `io_uring_recvmsg_out` header, the name and the control data precede each payload, so `buffer_size` remains the payload capacity.
         let overhead = 16
             + std::mem::size_of::<libc::sockaddr_storage>()
             + base_scheduler_selector::ecn::CONTROL_SPACE;
         let buffer_size = options.buffer_size.saturating_add(overhead);
-        let length = buffer_size.saturating_mul(options.buffers as usize);
+        let length = buffer_size.saturating_mul(options.buffer_count as usize);
         if buffer_size > i32::MAX as usize || length > isize::MAX as usize {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -97,13 +97,13 @@ impl Pool {
             ring,
             layout,
             buffers: (0..length).map(|_| UnsafeCell::new(0)).collect(),
-            count: options.buffers,
+            count: options.buffer_count,
             entries,
             buffer_size,
             available: AtomicUsize::new(0),
             rearm: AtomicBool::new(false),
         });
-        for identifier in 0..options.buffers {
+        for identifier in 0..options.buffer_count {
             pool.recycle(identifier);
         }
         Ok(pool)
@@ -213,7 +213,7 @@ mod tests {
             matches!(Group::new(controller), Err(error) if error.kind() == io::ErrorKind::WouldBlock)
         );
         assert!(
-            matches!(Pool::new(controller, RecvMsgMultishotOptions { buffers: 1, buffer_size: 8 }, 0), Err(error) if error.kind() == io::ErrorKind::WouldBlock)
+            matches!(Pool::new(controller, RecvMsgMultishotOptions { buffer_count: 1, buffer_size: 8 }, 0), Err(error) if error.kind() == io::ErrorKind::WouldBlock)
         );
         let released = groups.swap_remove(7);
         drop(released);

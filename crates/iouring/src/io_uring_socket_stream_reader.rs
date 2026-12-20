@@ -5,7 +5,7 @@ use crate::Interest;
 use crate::{IoUringBufferPool, IoUringSelector, MonitorStorage};
 use base_scheduler::{
     BufferPool, BufferPoolOptions, BufferPooling, Cancellation, OperationResult, ReceiveBuffer,
-    SocketRecvFlags, SocketRecvResult, SocketStreamReader,
+    SocketReceiveFlags, SocketReceiveResult, SocketStreamReader,
 };
 use base_scheduler_selector::NativeSocket;
 use std::{
@@ -137,7 +137,7 @@ impl<const SUPPORT_OOB: bool> SocketStreamReader for IoUringSocketStreamReader<'
                     |socket| crate::retained_socket::recv(
                         socket,
                         bytes,
-                        SocketRecvFlags::default()
+                        SocketReceiveFlags::default()
                     ),
                 ));
                 poll_fn(|context| Poll::Ready(reading.as_mut().poll(context))).await
@@ -179,7 +179,9 @@ impl<const SUPPORT_OOB: bool> SocketStreamReader for IoUringSocketStreamReader<'
                 &mut self.probe,
                 capacity,
                 cancellation,
-                |socket| crate::retained_socket::recv(socket, buffer, SocketRecvFlags::default()),
+                |socket| {
+                    crate::retained_socket::recv(socket, buffer, SocketReceiveFlags::default())
+                },
             )
             .await?;
         if count == 0 {
@@ -191,7 +193,7 @@ impl<const SUPPORT_OOB: bool> SocketStreamReader for IoUringSocketStreamReader<'
     fn try_read_into(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         let empty = buffer.is_empty();
         self.try_read_with(empty, |socket| {
-            crate::retained_socket::recv(socket, buffer, SocketRecvFlags::default())
+            crate::retained_socket::recv(socket, buffer, SocketReceiveFlags::default())
         })
     }
 
@@ -201,7 +203,7 @@ impl<const SUPPORT_OOB: bool> SocketStreamReader for IoUringSocketStreamReader<'
             crate::retained_socket::recvmsg(
                 socket,
                 buffers,
-                SocketRecvFlags::default(),
+                SocketReceiveFlags::default(),
                 crate::retained_socket::Receive::Stream,
             )
             .map(|result| result.bytes)
@@ -232,7 +234,7 @@ impl<const SUPPORT_OOB: bool> SocketStreamReader for IoUringSocketStreamReader<'
                     crate::retained_socket::recvmsg(
                         socket,
                         buffers,
-                        SocketRecvFlags::default(),
+                        SocketReceiveFlags::default(),
                         crate::retained_socket::Receive::Stream,
                     )
                     .map(|result| result.bytes)
@@ -248,14 +250,14 @@ impl<const SUPPORT_OOB: bool> SocketStreamReader for IoUringSocketStreamReader<'
     async fn read_vectored_with_flags(
         &mut self,
         buffers: &mut [IoSliceMut<'_>],
-        flags: SocketRecvFlags,
+        flags: SocketReceiveFlags,
         cancellation: &Cancellation,
-    ) -> OperationResult<base_scheduler::SocketRecvResult> {
+    ) -> OperationResult<base_scheduler::SocketReceiveResult> {
         self.check_open()?;
         self.operations.check_idle()?;
         if self.eof || buffers.iter().all(|buffer| buffer.is_empty()) {
             cancellation.check()?;
-            return Ok(SocketRecvResult::default());
+            return Ok(SocketReceiveResult::default());
         }
         // A peek consumes nothing, so it reaches the socket first and keeps
         // readiness until `WouldBlock`.
@@ -271,7 +273,7 @@ impl<const SUPPORT_OOB: bool> SocketStreamReader for IoUringSocketStreamReader<'
                 )
                 .await;
         }
-        let mut received = SocketRecvResult::default();
+        let mut received = SocketReceiveResult::default();
         // A stream receive passes only its window of the ranges, so a full window is not a short read.
         let capacity = base_scheduler::vectors::stream_capacity(buffers);
         let count = self
@@ -298,9 +300,12 @@ impl<const SUPPORT_OOB: bool> SocketStreamReader for IoUringSocketStreamReader<'
     async fn read_owned_vectored<Buffers: base_scheduler::IoBufSequenceMut>(
         &mut self,
         buffers: Buffers,
-        flags: SocketRecvFlags,
+        flags: SocketReceiveFlags,
         cancellation: &Cancellation,
-    ) -> (OperationResult<base_scheduler::SocketRecvResult>, Buffers) {
+    ) -> (
+        OperationResult<base_scheduler::SocketReceiveResult>,
+        Buffers,
+    ) {
         if let Err(error) = self.check_open() {
             return (Err(error), buffers);
         }
@@ -308,7 +313,7 @@ impl<const SUPPORT_OOB: bool> SocketStreamReader for IoUringSocketStreamReader<'
             return (Err(error.into()), buffers);
         }
         if self.eof || (0..buffers.buffer_count()).all(|index| buffers.buffer(index).is_empty()) {
-            return (Ok(SocketRecvResult::default()), buffers);
+            return (Ok(SocketReceiveResult::default()), buffers);
         }
         let buffers = match self.operations.begin(buffers) {
             Ok(buffers) => buffers,

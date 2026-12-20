@@ -3,12 +3,12 @@
 
 use std::{fmt, io};
 
-/// Blocking work could not be admitted. Job completion separately reports `TaskError`.
+/// A blocking operation could not be admitted. Its completion separately reports `TaskError`.
 #[derive(Debug)]
 pub enum BlockingError {
     /// Cancellation was requested before the closure was admitted.
     Cancelled,
-    /// The scheduler no longer admits blocking work.
+    /// The scheduler no longer admits blocking operations.
     SchedulerClosed,
     /// The dedicated pool could not start its worker threads.
     Io(io::Error),

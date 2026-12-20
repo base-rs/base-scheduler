@@ -85,7 +85,7 @@ fn run_native(test: impl AsyncFnOnce(&Fixture<NativeScheduler<IoUringSelector>>)
         let scheduler = NativeScheduler::with_selector(
             selector,
             NativeExecutorOptions {
-                workers: 1,
+                worker_count: 1,
                 ..Default::default()
             },
         )
@@ -110,7 +110,7 @@ fn run_native_workers(
             selector,
             drivers,
             NativeExecutorOptions {
-                workers: 2,
+                worker_count: 2,
                 ..Default::default()
             },
         )
@@ -495,7 +495,7 @@ fn pooled_socket_receivers_work_on_worker_owned_rings() {
                 selector,
                 drivers,
                 NativeExecutorOptions {
-                    workers: 2,
+                    worker_count: 2,
                     ..Default::default()
                 },
             )

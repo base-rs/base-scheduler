@@ -25,16 +25,17 @@ impl NativeScheduler {
     pub fn with_options(options: NativeOptions) -> io::Result<Self> {
         let (selector, drivers) = ReadinessSelector::with_workers(
             SelectorOptions {
-                threads: options.threads,
-                capacity: options.capacity,
+                blocking_operation_thread_count: options.blocking_operation_thread_count,
+                blocking_operation_queue_length_limit: options
+                    .blocking_operation_queue_length_limit,
             },
-            options.workers,
+            options.worker_count,
         )?;
         Self::with_drivers(
             selector,
             drivers,
             NativeExecutorOptions {
-                workers: options.workers,
+                worker_count: options.worker_count,
                 timer_capacity: options.timer_capacity,
                 stall_rescue: options.stall_rescue,
             },
@@ -43,19 +44,19 @@ impl NativeScheduler {
 }
 
 impl<S: Selector> NativeScheduler<S> {
-    /// Compose an owned selector with native task execution and timers. `workers` and `timer_capacity` must be nonzero; I/O limits are configured when constructing the selector.
+    /// Compose an owned selector with native task execution and timers. `worker_count` and `timer_capacity` must be nonzero; I/O limits are configured when constructing the selector.
     ///
     /// The caller arranges the selector's driver and keeps it progressing through shutdown. If construction fails, the supplied selector is closed.
     pub fn with_selector(selector: S, options: NativeExecutorOptions) -> io::Result<Self> {
         let result = (|| {
-            if options.workers == 0 || options.timer_capacity == 0 {
+            if options.worker_count == 0 || options.timer_capacity == 0 {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     "worker count and timer capacity must be nonzero",
                 ));
             }
             crate::task_service::TaskService::new(
-                options.workers,
+                options.worker_count,
                 options.timer_capacity,
                 options.stall_rescue,
             )
@@ -71,15 +72,15 @@ impl<S: Selector> NativeScheduler<S> {
 
     /// Compose one independently owned I/O driver per native task worker. Drivers are entered and driven by those workers; no separate I/O thread is started. Root and external operations use the selector's documented routing policy.
     ///
-    /// The number of drivers must equal `options.workers`. Failed construction closes the selector and drops unstarted drivers. Worker shutdown continues driving accepted I/O until it retires, even after task abandonment.
+    /// The number of drivers must equal `options.worker_count`. Failed construction closes the selector and drops unstarted drivers. Worker shutdown continues driving accepted I/O until it retires, even after task abandonment.
     pub fn with_drivers<D: base_scheduler_selector::SelectorDriver>(
         selector: S,
         drivers: Vec<D>,
         options: NativeExecutorOptions,
     ) -> io::Result<Self> {
-        let result = if options.workers == 0
+        let result = if options.worker_count == 0
             || options.timer_capacity == 0
-            || drivers.len() != options.workers
+            || drivers.len() != options.worker_count
         {
             Err(io::Error::new(
                 io::ErrorKind::InvalidInput,

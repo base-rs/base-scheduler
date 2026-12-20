@@ -50,7 +50,7 @@ fn measure_with<R: ResourceSource>(
 ) -> io::Result<Sample> {
     let scheduler = Arc::new(
         NativeScheduler::with_options(NativeOptions {
-            workers: options.workers,
+            worker_count: options.workers,
             ..Default::default()
         })
         .unwrap(),

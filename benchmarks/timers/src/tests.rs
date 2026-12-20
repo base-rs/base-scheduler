@@ -90,7 +90,7 @@ fn native_external_and_worker_semantics() {
         let scheduler = Arc::new(
             base_scheduler_native::NativeScheduler::with_options(
                 base_scheduler_native::NativeOptions {
-                    workers: 2,
+                    worker_count: 2,
                     ..Default::default()
                 },
             )
@@ -182,14 +182,14 @@ fn rejects_incompatible_schedulers() {
     test_support::run(|| {
         let one = base_scheduler_native::NativeScheduler::with_options(
             base_scheduler_native::NativeOptions {
-                workers: 1,
+                worker_count: 1,
                 ..Default::default()
             },
         )
         .unwrap();
         let two = base_scheduler_native::NativeScheduler::with_options(
             base_scheduler_native::NativeOptions {
-                workers: 1,
+                worker_count: 1,
                 ..Default::default()
             },
         )
@@ -237,7 +237,7 @@ fn native_resource_moves_between_tasks_and_executors() {
         let scheduler = Arc::new(
             base_scheduler_native::NativeScheduler::with_options(
                 base_scheduler_native::NativeOptions {
-                    workers: 2,
+                    worker_count: 2,
                     ..Default::default()
                 },
             )
@@ -287,7 +287,7 @@ fn native_capacity_and_resource_drop() {
     test_support::run(|| {
         let scheduler = base_scheduler_native::NativeScheduler::with_options(
             base_scheduler_native::NativeOptions {
-                workers: 1,
+                worker_count: 1,
                 timer_capacity: 1,
                 ..Default::default()
             },
@@ -362,7 +362,7 @@ fn native_local_capacity_and_drop() {
         let scheduler = Arc::new(
             base_scheduler_native::NativeScheduler::with_options(
                 base_scheduler_native::NativeOptions {
-                    workers: 1,
+                    worker_count: 1,
                     timer_capacity: 1,
                     ..Default::default()
                 },
@@ -546,7 +546,7 @@ fn overshoot_reports_order_statistics_of_the_expiries() {
         [
             ("overshoot_p50", quantile(0.5, 50.0)),
             ("overshoot_p99", quantile(0.99, 99.0)),
-            ("overshoot_max", quantile(1.0, 100.0)),
+            ("overshoot_maximum", quantile(1.0, 100.0)),
         ]
     );
 }

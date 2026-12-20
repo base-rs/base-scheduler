@@ -10,7 +10,7 @@ pub(crate) mod pool;
 use pool::Pool;
 
 use crate::RecvMsgMultishotOptions;
-use crate::io_uring_recv_message::{IoUringRecvMessage, MessageStorage};
+use crate::io_uring_receive_message::{IoUringReceiveMessage, MessageStorage};
 
 /// Counters for verifying persistent submissions and pool pressure.
 #[derive(Clone, Copy, Debug, Default)]
@@ -57,7 +57,7 @@ impl Drop for RecvMsgBuffer {
 }
 
 pub(super) struct Received<B: IoBuf = RecvMsgBuffer> {
-    pub(super) messages: VecDeque<IoUringRecvMessage<B>>,
+    pub(super) messages: VecDeque<IoUringReceiveMessage<B>>,
     retired: bool,
     error: Option<io::Error>,
     pub(super) statistics: RecvMsgMultishotStatistics,
@@ -85,7 +85,7 @@ impl<B: IoBuf> Default for State<B> {
     }
 }
 impl<B: IoBuf> State<B> {
-    fn next(&self) -> Option<OperationResult<Option<IoUringRecvMessage<B>>>> {
+    fn next(&self) -> Option<OperationResult<Option<IoUringReceiveMessage<B>>>> {
         let mut received = self.received.lock().unwrap();
         if let Some(message) = received.messages.pop_front() {
             Some(Ok(Some(message)))
@@ -113,17 +113,17 @@ impl<B: IoBuf> State<B> {
 
 /// A persistent receive on its original ring, even if the consumer moves threads.
 ///
-/// `recv` returns completed messages without resubmitting the receive. Retaining all buffers pauses reception; returning a buffer rearms an exhausted request. TCP byte ordering and datagram boundaries are preserved. Do not run other receives concurrently on this socket unless your protocol permits competing readers. Drop requests cancellation; `close` waits for terminal original completion.
+/// `receive` returns completed messages without resubmitting the receive. Retaining all buffers pauses reception; returning a buffer rearms an exhausted request. TCP byte ordering and datagram boundaries are preserved. Do not run other receives concurrently on this socket unless your protocol permits competing readers. Drop requests cancellation; `close` waits for terminal original completion.
 pub struct RecvMsgMultishot<B: IoBuf = RecvMsgBuffer> {
     pub(super) state: Arc<State<B>>,
     pub(super) cancel: CancelOnDrop,
 }
 impl<B: IoBuf> RecvMsgMultishot<B> {
     /// Receive the next message; `None` is terminal stream EOF. Empty datagrams are messages. Successful queued progress wins concurrent cancellation. Cancellation with no queued message closes and drains the receiver.
-    async fn receive(
+    async fn next_message(
         &mut self,
         cancellation: &Cancellation,
-    ) -> OperationResult<Option<IoUringRecvMessage<B>>> {
+    ) -> OperationResult<Option<IoUringReceiveMessage<B>>> {
         let mut cancelled = pin!(cancellation.cancelled());
         loop {
             // Completed batches need no listener registration. Listen and recheck only when the queue is empty, closing the race with completion publication.
@@ -193,12 +193,12 @@ impl<B: IoBuf> RecvMsgMultishot<B> {
 
 impl<B: IoBuf> RecvMsgMultishot<B> {
     /// Receive from this bound sequence. The original ring remains its owner after worker migration.
-    pub async fn recv(
+    pub async fn receive(
         &mut self,
         cancellation: &Cancellation,
-    ) -> OperationResult<Option<IoUringRecvMessage<B>>> {
+    ) -> OperationResult<Option<IoUringReceiveMessage<B>>> {
         cancellation.check()?;
-        self.receive(cancellation).await
+        self.next_message(cancellation).await
     }
     /// Stop reception and await retirement of every original request.
     pub async fn close(&mut self) -> io::Result<()> {
@@ -211,12 +211,12 @@ impl IoUringSelector {
     ///
     /// Pre-cancellation leaves an existing receiver unchanged. Cancellation of a pending receive stops and retires this concrete receive sequence before returning; delivered immutable leases remain valid. This stronger behavior is specific to this constructor.
     ///
-    /// This lazy operation selects one ring and retains the socket through final completion. The returned receiver is a backend resource, not an implicit scheduler. Pool registration errors are reported by its first `recv`. Each receiver holds one ring admission slot until EOF or close; reserve additional capacity for sends and other operations which may need the ring. Peeking is rejected: a persistent peek can repeatedly consume the whole pool with copies of the same datagram. Unsupported kernels fail explicitly.
+    /// This lazy operation selects one ring and retains the socket through final completion. The returned receiver is a backend resource, not an implicit scheduler. Pool registration errors are reported by its first `receive`. Each receiver holds one ring admission slot until EOF or close; reserve additional capacity for sends and other operations which may need the ring. Peeking is rejected: a persistent peek can repeatedly consume the whole pool with copies of the same datagram. Unsupported kernels fail explicitly.
     pub async fn socket_recvmsg_multishot(
         &self,
         socket: &NativeSocket,
         options: RecvMsgMultishotOptions,
-        flags: SocketRecvFlags,
+        flags: SocketReceiveFlags,
         cancellation: &Cancellation,
     ) -> OperationResult<RecvMsgMultishot> {
         cancellation.check()?;
@@ -239,7 +239,7 @@ impl IoUringSelector {
         let stream = syscall("socket-type", || socket.get_ref().r#type())? == socket2::Type::STREAM;
         let state = Arc::new(State {
             received: Mutex::new(Received {
-                messages: VecDeque::with_capacity(options.buffers as usize),
+                messages: VecDeque::with_capacity(options.buffer_count as usize),
                 ..Default::default()
             }),
             ..Default::default()
@@ -380,7 +380,7 @@ impl PendingRequest for MultiRequest {
         } else {
             base_scheduler_selector::ecn::parse(parsed.control_data(), control_truncated)
         };
-        let message = IoUringRecvMessage::native(
+        let message = IoUringReceiveMessage::native(
             buffer,
             name_offset..name_offset + name.len(),
             parsed.is_payload_truncated(),

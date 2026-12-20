@@ -2,11 +2,11 @@
 // Copyright, 2026, by Samuel Williams.
 
 #[cfg(target_os = "linux")]
-use base_scheduler::SocketRecvMessage;
+use base_scheduler::SocketReceiveMessage;
 
 use crate::Result;
 use base_scheduler::{
-    BufferPooling, Cancellation, IoBuf, SocketAccept, SocketRecvFlags, SocketRegistration,
+    BufferPooling, Cancellation, IoBuf, SocketAccept, SocketReceiveFlags, SocketRegistration,
     SocketSendFlags, SocketSetOption, SocketStreamReader, SocketStreamReading, SocketStreamWriter,
     SocketStreamWriting, Spawn, TcpNoDelay,
 };
@@ -261,7 +261,7 @@ where
     let mut buffers = [vec![0; HALF], vec![0; HALF]];
     loop {
         let (result, returned) = reader
-            .read_owned_vectored(buffers, SocketRecvFlags::default(), &cancellation)
+            .read_owned_vectored(buffers, SocketReceiveFlags::default(), &cancellation)
             .await;
         buffers = returned;
         let count = result.expect("owned vectored read").bytes;
@@ -320,14 +320,14 @@ async fn multishot_server(
                         .socket_recvmsg_multishot(
                             &socket,
                             base_scheduler_iouring::RecvMsgMultishotOptions::default(),
-                            SocketRecvFlags::default(),
+                            SocketReceiveFlags::default(),
                             &cancellation,
                         )
                         .await
                         .expect("start multishot receive");
                     let mut writer = shared.socket_stream_writer(&socket).expect("stream writer");
                     while let Some(message) = receiving
-                        .recv(&cancellation)
+                        .receive(&cancellation)
                         .await
                         .expect("multishot receive")
                     {
@@ -480,7 +480,7 @@ pub(crate) fn run(backend: &str, workers: usize, connections: usize) -> Result<(
             use base_scheduler_native::{NativeOptions, NativeScheduler};
             let scheduler = Arc::new(
                 NativeScheduler::with_options(NativeOptions {
-                    workers,
+                    worker_count: workers,
                     ..Default::default()
                 })
                 .expect("Native runtime setup"),
@@ -501,7 +501,7 @@ pub(crate) fn run(backend: &str, workers: usize, connections: usize) -> Result<(
             use base_scheduler_native::{NativeExecutorOptions, NativeScheduler};
             let (selector, drivers) = IoUringSelector::with_workers(
                 IoUringOptions {
-                    capacity: connections.saturating_mul(2).max(256),
+                    request_count_limit: connections.saturating_mul(2).max(256),
                     ..Default::default()
                 },
                 workers,
@@ -512,7 +512,7 @@ pub(crate) fn run(backend: &str, workers: usize, connections: usize) -> Result<(
                     selector,
                     drivers,
                     NativeExecutorOptions {
-                        workers,
+                        worker_count: workers,
                         ..Default::default()
                     },
                 )

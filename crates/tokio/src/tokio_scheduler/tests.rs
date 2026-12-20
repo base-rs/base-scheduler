@@ -12,26 +12,21 @@ use std::sync::{
 use std::time::Duration;
 
 const TIMEOUT: Duration = Duration::from_secs(10);
-fn scheduler(capacity: usize) -> TokioScheduler {
+fn scheduler(blocking_operation_thread_count: usize) -> TokioScheduler {
     crate::test_support::with_options(TokioOptions {
-        threads: 1,
-        capacity,
+        blocking_operation_thread_count,
+        ..Default::default()
     })
     .unwrap()
 }
 
 #[test]
 fn invalid_options_and_closed_services_return_errors_and_buffers() {
-    for options in [
-        TokioOptions {
-            threads: 0,
-            capacity: 1,
-        },
-        TokioOptions {
-            threads: 1,
-            capacity: 0,
-        },
-    ] {
+    {
+        let options = TokioOptions {
+            blocking_operation_thread_count: 0,
+            ..Default::default()
+        };
         assert_eq!(
             crate::test_support::with_options(options)
                 .err()
@@ -275,6 +270,79 @@ fn abandoned_io_and_scheduler_drop_retain_worker_access_until_retirement() {
 }
 
 #[test]
+fn a_zero_queue_length_limit_admits_a_call_only_when_a_thread_is_free() {
+    let scheduler = crate::test_support::with_options(TokioOptions {
+        blocking_operation_thread_count: 1,
+        blocking_operation_queue_length_limit: 0,
+    })
+    .unwrap();
+    let never = Cancellation::never();
+    let (started, start) = mpsc::channel();
+    let (release, released) = mpsc::channel::<()>();
+    let running = block_on(scheduler.spawn_blocking(
+        move || {
+            started.send(()).unwrap();
+            released.recv_timeout(TIMEOUT).unwrap();
+        },
+        &never,
+    ))
+    .unwrap();
+    start.recv_timeout(TIMEOUT).unwrap();
+    // With no queue, a call waits while the only thread is busy, then is admitted as it is handed the thread.
+    let mut waiting = Box::pin(scheduler.spawn_blocking(|| 7, &never));
+    assert!(block_on(poll_once(&mut waiting)).is_none());
+    release.send(()).unwrap();
+    block_on(running).unwrap();
+    assert_eq!(block_on(block_on(waiting).unwrap()).unwrap(), 7);
+    block_on(scheduler.shutdown());
+}
+
+#[test]
+fn the_work_pool_admits_its_queue_at_once_and_starts_operations_in_order() {
+    let scheduler = scheduler(1);
+    let never = Cancellation::never();
+    let (started, start) = mpsc::channel();
+    let (release, released) = mpsc::channel::<()>();
+    let running = block_on(scheduler.spawn_blocking(
+        move || {
+            started.send(()).unwrap();
+            released.recv_timeout(TIMEOUT).unwrap();
+        },
+        &never,
+    ))
+    .unwrap();
+    start.recv_timeout(TIMEOUT).unwrap();
+    // Every call with room in the queue is admitted at once, with its handle, while the thread is busy.
+    let (ran, order) = mpsc::channel();
+    let queued: Vec<_> = (0..TokioOptions::default().blocking_operation_queue_length_limit)
+        .map(|index| {
+            let ran = ran.clone();
+            let mut admission =
+                Box::pin(scheduler.spawn_blocking(move || ran.send(index).unwrap(), &never));
+            block_on(poll_once(&mut admission))
+                .expect("a call with room in the queue is admitted at once")
+                .unwrap()
+        })
+        .collect();
+    let last = TokioOptions::default().blocking_operation_queue_length_limit;
+    let mut waiting = Box::pin(scheduler.spawn_blocking(move || ran.send(last).unwrap(), &never));
+    assert!(block_on(poll_once(&mut waiting)).is_none());
+    release.send(()).unwrap();
+    block_on(running).unwrap();
+    let waiting = block_on(waiting).unwrap();
+    for queued in queued {
+        block_on(queued).unwrap();
+    }
+    block_on(waiting).unwrap();
+    // Queued operations, then the one that waited, start in the order they were admitted.
+    assert_eq!(
+        order.try_iter().collect::<Vec<_>>(),
+        (0..=last).collect::<Vec<_>>()
+    );
+    block_on(scheduler.shutdown());
+}
+
+#[test]
 fn running_cancellation_preserves_results_and_abandonment_keeps_capacity_occupied() {
     let scheduler = scheduler(1);
     for abandon in [false, true] {
@@ -295,9 +363,16 @@ fn running_cancellation_preserves_results_and_abandonment_keeps_capacity_occupie
         if abandon {
             drop(running);
             let never = Cancellation::never();
+            // The abandoned operation keeps its place while it runs; fill the queue behind it.
+            let queued: Vec<_> = (0..TokioOptions::default().blocking_operation_queue_length_limit)
+                .map(|index| block_on(scheduler.spawn_blocking(move || index, &never)).unwrap())
+                .collect();
             let mut next = Box::pin(scheduler.spawn_blocking(|| 42, &never));
             assert!(block_on(poll_once(&mut next)).is_none());
             release.send(()).unwrap();
+            for (index, queued) in queued.into_iter().enumerate() {
+                assert_eq!(block_on(queued).unwrap(), index);
+            }
             assert_eq!(block_on(block_on(next).unwrap()).unwrap(), 42);
         } else {
             release.send(()).unwrap();

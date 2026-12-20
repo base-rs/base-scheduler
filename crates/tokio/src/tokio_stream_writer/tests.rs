@@ -202,7 +202,12 @@ fn foreign_scheduler_is_rejected_before_changing_writer_state() {
             let mut incoming = [0; 1];
             assert_eq!(
                 scheduler
-                    .socket_recv_poll(&receiver, &mut incoming, SocketRecvFlags::default(), &never)
+                    .socket_recv_poll(
+                        &receiver,
+                        &mut incoming,
+                        SocketReceiveFlags::default(),
+                        &never
+                    )
                     .await
                     .unwrap(),
                 1
@@ -316,7 +321,7 @@ fn partial_initial_sends_continue_from_the_accepted_offset() {
                     .socket_recv_poll(
                         &receiver,
                         &mut incoming[received..],
-                        SocketRecvFlags::default(),
+                        SocketReceiveFlags::default(),
                         &never,
                     )
                     .await
@@ -635,7 +640,7 @@ fn every_write_form_waits_for_accepted_output_and_preserves_terminal_errors() {
                         .socket_recv_poll(
                             &receiver,
                             &mut byte,
-                            base_scheduler::SocketRecvFlags::default(),
+                            base_scheduler::SocketReceiveFlags::default(),
                             &never
                         )
                         .await

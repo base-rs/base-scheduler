@@ -8,8 +8,8 @@ use crate::{Ecn, IoBuf, SocketAddressView};
 /// Address views borrow the message and cannot survive extraction of its payload:
 ///
 /// ```compile_fail
-/// use base_scheduler::{OwnedSocketRecvMessage, SocketAddressView, SocketRecvMessage, SocketRecvResult};
-/// let message = OwnedSocketRecvMessage::new(SocketRecvResult {
+/// use base_scheduler::{OwnedSocketReceiveMessage, SocketAddressView, SocketReceiveMessage, SocketReceiveResult};
+/// let message = OwnedSocketReceiveMessage::new(SocketReceiveResult {
 ///     bytes: 1, address: Some("127.0.0.1:1234".parse().unwrap()),
 ///     truncated: false, control_truncated: false, ecn: None,
 /// }, vec![0]);
@@ -17,7 +17,7 @@ use crate::{Ecn, IoBuf, SocketAddressView};
 /// let payload = message.into_payload();
 /// let endpoint = address.to_socket_address();
 /// ```
-pub trait SocketRecvMessage: Send + 'static {
+pub trait SocketReceiveMessage: Send + 'static {
     /// The independently owned storage returned by [`into_payload`](Self::into_payload).
     type Payload: IoBuf;
 
@@ -30,14 +30,14 @@ pub trait SocketRecvMessage: Send + 'static {
     /// Whether a datagram exceeded the supplied payload capacity. The exposed bytes are the received prefix, not the original datagram length.
     fn truncated(&self) -> bool;
 
-    /// Whether the receive discarded ancillary data. See `SocketRecvResult::control_truncated`.
+    /// Whether the receive discarded ancillary data. See `SocketReceiveResult::control_truncated`.
     fn control_truncated(&self) -> bool;
 
-    /// The datagram's ECN marking, when the system supplied it. See `SocketRecvResult::ecn`. The default reports none, for messages that cannot carry it.
+    /// The datagram's ECN marking, when the system supplied it. See `SocketReceiveResult::ecn`. The default reports none, for messages that cannot carry it.
     fn ecn(&self) -> Option<Ecn> {
         None
     }
 
-    /// Consume the message and return independently owned storage exposing the same payload bytes and range as `payload()`, including any modifications through `SocketRecvMessageMut`. The owner can be passed to owned I/O or retained after receiver shutdown. Address views cannot outlive this transfer.
+    /// Consume the message and return independently owned storage exposing the same payload bytes and range as `payload()`, including any modifications through `SocketReceiveMessageMut`. The owner can be passed to owned I/O or retained after receiver shutdown. Address views cannot outlive this transfer.
     fn into_payload(self) -> Self::Payload;
 }
