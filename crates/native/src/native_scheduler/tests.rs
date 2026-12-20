@@ -6,10 +6,10 @@ use base_scheduler::TaskError;
 use futures_lite::future::block_on;
 use std::{sync::Arc, task::Poll};
 
-fn scheduler(blocking_operation_count_limit: usize) -> NativeScheduler {
+fn scheduler(blocking_operation_thread_count: usize) -> NativeScheduler {
     NativeScheduler::with_options(NativeOptions {
         worker_count: 1,
-        blocking_operation_count_limit,
+        blocking_operation_thread_count,
         ..Default::default()
     })
     .unwrap()
@@ -53,7 +53,7 @@ fn default_scheduler_and_borrowed_non_send_root_future_work() {
 fn zero_executor_workers_and_timer_slots_are_rejected() {
     for options in [
         NativeOptions {
-            blocking_operation_count_limit: 0,
+            blocking_operation_thread_count: 0,
             ..Default::default()
         },
         NativeOptions {

@@ -85,7 +85,7 @@ fn files_move_between_threads_and_compatible_scheduler_instances() {
             .unwrap();
             let second = NativeScheduler::with_options(NativeOptions {
                 worker_count: 1,
-                blocking_operation_count_limit: 1,
+                blocking_operation_thread_count: 1,
                 ..Default::default()
             })
             .unwrap();
@@ -233,7 +233,7 @@ fn run_admission(test: impl AsyncFnOnce(&AdmissionFixture) + Send + 'static) {
         let fixture = AdmissionFixture(
             NativeScheduler::with_options(NativeOptions {
                 worker_count: 1,
-                blocking_operation_count_limit: 1,
+                blocking_operation_thread_count: 1,
                 ..Default::default()
             })
             .unwrap(),
@@ -314,7 +314,7 @@ fn admission_conformance_rejects_ignored_bounds_and_cancellation() {
         let fixture = IncorrectFixture(IncorrectAdmission {
             native: NativeScheduler::with_options(NativeOptions {
                 worker_count: 1,
-                blocking_operation_count_limit: 1,
+                blocking_operation_thread_count: 1,
                 ..Default::default()
             })
             .unwrap(),

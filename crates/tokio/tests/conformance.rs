@@ -88,7 +88,8 @@ fn files_move_between_threads_and_compatible_scheduler_instances() {
         block_on(async {
             let first = with_options(TokioOptions::default()).unwrap();
             let second = with_options(TokioOptions {
-                blocking_operation_count_limit: 1,
+                blocking_operation_thread_count: 1,
+                ..Default::default()
             })
             .unwrap();
             let directory = tempfile::tempdir().unwrap();
@@ -226,7 +227,8 @@ fn run_admission(test: impl AsyncFnOnce(&AdmissionFixture) + Send + 'static) {
     run(move || {
         let fixture = AdmissionFixture(
             with_options(TokioOptions {
-                blocking_operation_count_limit: 1,
+                blocking_operation_thread_count: 1,
+                ..Default::default()
             })
             .unwrap(),
         );

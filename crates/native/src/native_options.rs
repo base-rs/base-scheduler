@@ -6,8 +6,10 @@
 pub struct NativeOptions {
     /// Number of work-stealing task workers. Must be nonzero.
     pub worker_count: usize,
-    /// At most this many blocking operations run at once, each on its own thread; the pool starts this many threads on first blocking use. Up to sixteen times as many more wait in a first-in-first-out queue, and further `spawn_blocking` calls wait in admission until an operation finishes. Must be nonzero.
-    pub blocking_operation_count_limit: usize,
+    /// Number of threads that run blocking operations, started together on first blocking use. Must be nonzero.
+    pub blocking_operation_thread_count: usize,
+    /// At most this many admitted blocking operations wait in a first-in-first-out queue for a thread; further `spawn_blocking` calls wait in admission, in first-in-first-out order, until there is room. Running operations do not count. Zero means no queue: a call is admitted only when a thread is free.
+    pub blocking_operation_queue_length_limit: usize,
     /// Reserve at least this many simultaneous timer registrations per worker. Must be nonzero. A full owning queue returns `WouldBlock`; spare capacity on other workers is not borrowed.
     pub timer_capacity: usize,
     /// Rescue timers stranded behind a stuck worker; see `NativeExecutorOptions::stall_rescue`. Enabled by default.
@@ -17,7 +19,8 @@ impl Default for NativeOptions {
     fn default() -> Self {
         Self {
             worker_count: std::thread::available_parallelism().map_or(1, usize::from),
-            blocking_operation_count_limit: 4,
+            blocking_operation_thread_count: 4,
+            blocking_operation_queue_length_limit: 64,
             timer_capacity: 1024,
             stall_rescue: true,
         }

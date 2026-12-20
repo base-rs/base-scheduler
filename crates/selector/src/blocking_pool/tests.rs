@@ -35,7 +35,8 @@ fn prepared_work_allocates_only_jobs_and_completion_channels() {
     }
 
     let scheduler = ReadinessSelector::with_options(SelectorOptions {
-        blocking_operation_count_limit: 1,
+        blocking_operation_thread_count: 1,
+        ..Default::default()
     })
     .unwrap();
     let mut worker = None;

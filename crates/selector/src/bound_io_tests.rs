@@ -9,7 +9,8 @@ use std::io::{self, IoSlice, IoSliceMut};
 
 fn scheduler() -> ReadinessSelector {
     ReadinessSelector::with_options(crate::SelectorOptions {
-        blocking_operation_count_limit: 8,
+        blocking_operation_thread_count: 8,
+        ..Default::default()
     })
     .unwrap()
 }

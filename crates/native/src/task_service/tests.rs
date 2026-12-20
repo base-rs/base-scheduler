@@ -59,7 +59,7 @@ impl SpawnScopedFixture for NativeScheduler {
 fn scoped_scheduler() -> NativeScheduler {
     NativeScheduler::with_options(crate::NativeOptions {
         worker_count: 2,
-        blocking_operation_count_limit: 4,
+        blocking_operation_thread_count: 4,
         ..Default::default()
     })
     .unwrap()
@@ -200,7 +200,7 @@ fn worker_startup_failures_are_reported() {
         assert!(
             NativeScheduler::with_options(crate::NativeOptions {
                 worker_count: 2,
-                blocking_operation_count_limit: 1,
+                blocking_operation_thread_count: 1,
                 ..Default::default()
             })
             .is_err()

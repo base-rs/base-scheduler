@@ -9,9 +9,10 @@ use std::{
 };
 
 const TIMEOUT: Duration = Duration::from_secs(10);
-fn scheduler(blocking_operation_count_limit: usize) -> TokioScheduler {
+fn scheduler(blocking_operation_thread_count: usize) -> TokioScheduler {
     crate::test_support::with_options(crate::TokioOptions {
-        blocking_operation_count_limit,
+        blocking_operation_thread_count,
+        ..Default::default()
     })
     .unwrap()
 }

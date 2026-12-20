@@ -35,7 +35,8 @@ pub(crate) fn with_options(options: crate::TokioOptions) -> std::io::Result<crat
 }
 pub(crate) fn scheduler() -> crate::TokioScheduler {
     with_options(crate::TokioOptions {
-        blocking_operation_count_limit: 4,
+        blocking_operation_thread_count: 4,
+        ..Default::default()
     })
     .unwrap()
 }

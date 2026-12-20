@@ -10,9 +10,10 @@ use std::{
 };
 
 const TIMEOUT: Duration = Duration::from_secs(10);
-fn scheduler(blocking_operation_count_limit: usize) -> ReadinessSelector {
+fn scheduler(blocking_operation_thread_count: usize) -> ReadinessSelector {
     ReadinessSelector::with_options(crate::SelectorOptions {
-        blocking_operation_count_limit,
+        blocking_operation_thread_count,
+        ..Default::default()
     })
     .unwrap()
 }

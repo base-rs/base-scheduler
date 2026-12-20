@@ -25,7 +25,8 @@ impl NativeScheduler {
     pub fn with_options(options: NativeOptions) -> io::Result<Self> {
         let (selector, drivers) = ReadinessSelector::with_workers(
             SelectorOptions {
-                blocking_operation_count_limit: options.blocking_operation_count_limit,
+                blocking_operation_thread_count: options.blocking_operation_thread_count,
+                ..Default::default()
             },
             options.worker_count,
         )?;
@@ -42,7 +43,7 @@ impl NativeScheduler {
 }
 
 impl<S: Selector> NativeScheduler<S> {
-    /// Compose an owned selector with native task execution and timers. `workers` and `timer_capacity` must be nonzero; I/O limits are configured when constructing the selector.
+    /// Compose an owned selector with native task execution and timers. `worker_count` and `timer_capacity` must be nonzero; I/O limits are configured when constructing the selector.
     ///
     /// The caller arranges the selector's driver and keeps it progressing through shutdown. If construction fails, the supplied selector is closed.
     pub fn with_selector(selector: S, options: NativeExecutorOptions) -> io::Result<Self> {
