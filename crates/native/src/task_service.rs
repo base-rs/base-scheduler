@@ -83,7 +83,6 @@ pub(crate) struct Shared {
     workers_remaining: AtomicUsize,
     pub(crate) workers: Vec<WorkerState>,
     closed: AtomicBool,
-    pub(crate) idle_workers: AtomicUsize,
     // Task-future ownership can retire before its final runnable returns. Shutdown waits for both.
     remaining: AtomicUsize,
     // Written on every task schedule, by whichever thread wakes the task, and on every runnable retirement, which then reads `closed`. Unpadded, it usually shared a cache line with `closed`, depending on where the allocation started, so that traffic made each retirement's read miss. Padding keeps it off their lines; the remaining fields still share lines with the less frequent spawn and park writes.
@@ -164,7 +163,6 @@ impl Shared {
                 })
                 .collect(),
             closed: AtomicBool::new(false),
-            idle_workers: AtomicUsize::new(0),
             remaining: AtomicUsize::new(0),
             outstanding: CachePadded(AtomicUsize::new(0)),
             changed: Event::new(),
@@ -200,10 +198,7 @@ impl Shared {
     }
     pub(crate) fn wake_idle(&self, preferred: usize) {
         std::sync::atomic::fence(Ordering::SeqCst);
-        if self.idle_workers.load(Ordering::SeqCst) == 0 {
-            return;
-        }
-        // After the fence, as `wake_if_sleeping` needs.
+        // After the fence, as `wake_if_sleeping` needs: each worker's flag, the preferred one's first.
         if let Some(worker) = self.workers.get(preferred)
             && worker.wake_if_sleeping()
         {

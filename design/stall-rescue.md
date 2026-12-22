@@ -37,7 +37,7 @@ Stage 3 must choose how readiness stalls are detected (see [open questions](#ope
 - *T* is a fixed internal default. There is no public tuning knob.
 - Native provides an off switch for diagnostics, benchmarks and deterministic tests. One possible form is a `stall_rescue: bool` in `NativeExecutorOptions` that defaults to on, but the exact form belongs to the implementation.
 
-When no other worker is idle, rescue still invokes wakers. A root future then makes progress, and a rescued task is queued earlier. However, `TaskService::wake_idle` returns early when `idle_workers == 0` (`crates/native/src/task_service.rs`), so the task runs only when some worker next searches for work. The bound applies only while a worker is idle.
+When no other worker is idle, rescue still invokes wakers. A root future then makes progress, and a rescued task is queued earlier. However, `TaskService::wake_idle` wakes only a worker whose `sleeping` flag is set (`crates/native/src/task_service.rs`), so the task runs only when some worker next searches for work. The bound applies only while a worker is idle.
 
 **Declared blocking.** `Blocking::spawn_blocking` remains the way to declare blocking work up front. Rescue is a fallback for blocking that wasn't declared, not a replacement for `spawn_blocking`, and it does not make blocking inside a task free. A task that blocks still holds its worker's thread and delays everything else that worker would have run.
 
