@@ -552,11 +552,15 @@ fn a_watcher_that_turns_to_other_work_hands_the_watch_on() {
                 let turns = shared.workers[1].heartbeat.turns.load(Ordering::Relaxed);
                 waiter_waker.wake_by_ref();
                 let start = Instant::now();
-                while start.elapsed() < DELAY
-                    && !(shared.workers[1].heartbeat.turns.load(Ordering::Relaxed) != turns
-                        && shared.workers[1].is_sleeping())
-                {
+                // Spin before each look, so that the loop's body runs however soon worker 1 has parked again.
+                loop {
                     std::hint::spin_loop();
+                    if start.elapsed() >= DELAY
+                        || shared.workers[1].heartbeat.turns.load(Ordering::Relaxed) != turns
+                            && shared.workers[1].is_sleeping()
+                    {
+                        break;
+                    }
                 }
                 holder_waker.wake_by_ref();
                 send.send(()).unwrap();

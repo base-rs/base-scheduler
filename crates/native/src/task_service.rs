@@ -198,17 +198,12 @@ impl Shared {
     }
     pub(crate) fn wake_idle(&self, preferred: usize) {
         std::sync::atomic::fence(Ordering::SeqCst);
-        // After the fence, as `wake_if_sleeping` needs: each worker's flag, the preferred one's first.
-        if let Some(worker) = self.workers.get(preferred)
-            && worker.wake_if_sleeping()
-        {
-            return;
-        }
-        for worker in &self.workers {
-            if worker.wake_if_sleeping() {
-                return;
-            }
-        }
+        // After the fence, as `wake_if_sleeping` needs: each worker's flag, the preferred one's first, then the others' from the one after it, so that wakers that miss it do not all wake, and write the flag of, the same worker.
+        let count = self.workers.len();
+        let start = preferred.min(count);
+        let _ = (start..start + count)
+            .map(|index| &self.workers[index % count])
+            .find(|worker| worker.wake_if_sleeping());
     }
     pub(crate) fn retire_runnable(&self) {
         if self.outstanding.fetch_sub(1, Ordering::AcqRel) == (NOTIFY_IDLE | 1) {
