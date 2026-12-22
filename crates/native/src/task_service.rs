@@ -61,7 +61,7 @@ const NOTIFY_IDLE: usize = 1 << (usize::BITS - 1);
 
 // Pads a value to its own 128-byte block: one cache line on Apple and other 128-byte-line cores, and an adjacent-line prefetch pair on x86-64.
 #[repr(align(128))]
-struct CachePadded<T>(T);
+pub(crate) struct CachePadded<T>(pub(crate) T);
 impl<T> std::ops::Deref for CachePadded<T> {
     type Target = T;
     fn deref(&self) -> &T {
@@ -203,13 +203,14 @@ impl Shared {
         if self.idle_workers.load(Ordering::SeqCst) == 0 {
             return;
         }
+        // After the fence, as `wake_if_sleeping` needs.
         if let Some(worker) = self.workers.get(preferred)
-            && worker.wake()
+            && worker.wake_if_sleeping()
         {
             return;
         }
         for worker in &self.workers {
-            if worker.wake() {
+            if worker.wake_if_sleeping() {
                 return;
             }
         }
