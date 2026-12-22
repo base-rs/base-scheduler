@@ -129,13 +129,11 @@ fn worker_yields_after_a_concurrent_steal_retry() {
 #[test]
 fn idle_retry_restores_worker_sleep_state() {
     let worker = worker_state();
-    let idle_workers = AtomicUsize::new(1);
     worker.sleeping.store(true, Ordering::SeqCst);
 
     assert!(
         finish_idle_search(
             &worker,
-            &idle_workers,
             Steal::Retry,
             || panic!("retry results do not check whether the worker should park"),
             || panic!("retry results do not park"),
@@ -143,37 +141,31 @@ fn idle_retry_restores_worker_sleep_state() {
         .is_none()
     );
     assert!(!worker.sleeping.load(Ordering::SeqCst));
-    assert_eq!(idle_workers.load(Ordering::SeqCst), 0);
 }
 
 #[test]
 fn idle_success_restores_worker_state_and_returns_the_runnable() {
     let worker = worker_state();
-    let idle_workers = AtomicUsize::new(1);
     worker.sleeping.store(true, Ordering::SeqCst);
 
     let runnable = finish_idle_search(
         &worker,
-        &idle_workers,
         Steal::Success(runnable()),
         || panic!("successful results do not check whether the worker should park"),
         || panic!("successful results do not park"),
     )
     .expect("successful steal was discarded");
     assert!(!worker.sleeping.load(Ordering::SeqCst));
-    assert_eq!(idle_workers.load(Ordering::SeqCst), 0);
     drop(runnable);
 }
 
 #[test]
 fn idle_empty_search_skips_park_after_shutdown() {
     let worker = worker_state();
-    let idle_workers = AtomicUsize::new(1);
     worker.sleeping.store(true, Ordering::SeqCst);
 
     let result = finish_idle_search(
         &worker,
-        &idle_workers,
         Steal::Empty,
         || false,
         || panic!("a shut down scheduler must not park its worker"),
@@ -181,19 +173,16 @@ fn idle_empty_search_skips_park_after_shutdown() {
 
     assert!(result.is_none());
     assert!(!worker.sleeping.load(Ordering::SeqCst));
-    assert_eq!(idle_workers.load(Ordering::SeqCst), 0);
 }
 
 #[test]
 fn idle_empty_search_parks_while_scheduler_is_running() {
     let worker = worker_state();
-    let idle_workers = AtomicUsize::new(1);
     let parked = AtomicBool::new(false);
     worker.sleeping.store(true, Ordering::SeqCst);
 
     let result = finish_idle_search(
         &worker,
-        &idle_workers,
         Steal::Empty,
         || true,
         || parked.store(true, Ordering::SeqCst),
@@ -202,7 +191,6 @@ fn idle_empty_search_parks_while_scheduler_is_running() {
     assert!(result.is_none());
     assert!(parked.load(Ordering::SeqCst));
     assert!(!worker.sleeping.load(Ordering::SeqCst));
-    assert_eq!(idle_workers.load(Ordering::SeqCst), 0);
 }
 
 #[test]
@@ -407,7 +395,6 @@ fn quiescent_publication(after_recheck: bool) {
         assert!(matches!(search(&target, &local, 1, None), Steal::Empty));
         if after_recheck {
             worker.sleeping.store(true, Ordering::SeqCst);
-            target.idle_workers.fetch_add(1, Ordering::SeqCst);
             std::sync::atomic::fence(Ordering::SeqCst);
             assert!(matches!(search(&target, &local, 1, None), Steal::Empty));
         }
@@ -426,13 +413,11 @@ fn quiescent_publication(after_recheck: bool) {
             Steal::Empty
         } else {
             worker.sleeping.store(true, Ordering::SeqCst);
-            target.idle_workers.fetch_add(1, Ordering::SeqCst);
             std::sync::atomic::fence(Ordering::SeqCst);
             search(&target, &local, 1, None)
         };
         let runnable = finish_idle_search(
             worker,
-            &target.idle_workers,
             result,
             || true,
             || {
@@ -445,7 +430,6 @@ fn quiescent_publication(after_recheck: bool) {
         )
         .unwrap_or_else(|| search(&target, &local, 1, None).success().unwrap());
         assert!(!worker.sleeping.load(Ordering::SeqCst));
-        assert_eq!(target.idle_workers.load(Ordering::SeqCst), 0);
         runnable.run();
         target.retire_runnable();
         finished.send(()).unwrap();
@@ -468,13 +452,11 @@ fn idle_wake_falls_back_when_the_preferred_worker_is_busy() {
     let idle = &shared.workers[1];
     idle.thread.set(std::thread::current()).unwrap();
     idle.sleeping.store(true, Ordering::SeqCst);
-    shared.idle_workers.store(1, Ordering::SeqCst);
 
     shared.wake_idle(0);
 
     assert!(!idle.sleeping.load(Ordering::SeqCst));
-    assert_eq!(shared.idle_workers.load(Ordering::SeqCst), 1);
-    // A concurrent wake may clear sleeping before the worker decrements the idle count. Repeating the scan in that interval must also be harmless.
+    // A concurrent wake may clear sleeping before the worker leaves its wait. Repeating the scan in that interval must also be harmless.
     shared.wake_idle(0);
     assert!(!idle.sleeping.load(Ordering::SeqCst));
 
@@ -493,7 +475,6 @@ fn idle_wake_prefers_the_requested_sleeping_worker() {
         worker.thread.set(std::thread::current()).unwrap();
         worker.sleeping.store(true, Ordering::SeqCst);
     }
-    shared.idle_workers.store(2, Ordering::SeqCst);
 
     shared.wake_idle(1);
 
@@ -845,7 +826,6 @@ fn a_worker_leaving_idle_with_work_hands_on_the_watch() {
         .unwrap();
     let idle = || {
         shared.workers[2].set_sleeping(true);
-        shared.idle_workers.store(1, Ordering::SeqCst);
     };
     let task = queued_on(&shared, &service, 1, &victims[0][0]);
     for affine in [false, true] {
@@ -876,7 +856,6 @@ fn a_worker_leaving_idle_with_work_hands_on_the_watch() {
     hand_off(&shared, 0);
     assert!(shared.workers[2].is_sleeping());
     shared.workers[2].set_sleeping(false);
-    shared.idle_workers.store(0, Ordering::SeqCst);
 }
 
 #[test]
