@@ -203,13 +203,14 @@ impl Shared {
         if self.idle_workers.load(Ordering::SeqCst) == 0 {
             return;
         }
+        // After the fence, as `wake_if_sleeping` needs.
         if let Some(worker) = self.workers.get(preferred)
-            && worker.wake()
+            && worker.wake_if_sleeping()
         {
             return;
         }
         for worker in &self.workers {
-            if worker.wake() {
+            if worker.wake_if_sleeping() {
                 return;
             }
         }

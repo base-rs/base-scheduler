@@ -145,6 +145,11 @@ impl WorkerState {
         );
     }
 
+    /// Wake this worker as `wake` does, if it is sleeping, without writing its flag otherwise: for a caller whose SeqCst fence, after publishing its work, pairs with the one the worker issues after setting its flag, so that either the worker's recheck sees the work, or this load sees the flag. `wake`'s swap would write the flag of every worker it is asked of, awake or not, taking each one's line from it.
+    pub(crate) fn wake_if_sleeping(&self) -> bool {
+        self.sleeping.load(Ordering::Relaxed) && self.wake()
+    }
+
     pub(crate) fn wake(&self) -> bool {
         if self.sleeping.swap(false, Ordering::SeqCst) {
             let target = self
