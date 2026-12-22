@@ -1,6 +1,7 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
+use crate::task_service::CachePadded;
 use crate::task_service::Runnable;
 use crate::task_service::Shared;
 use crossbeam_deque::{Injector, Steal, Stealer, Worker};
@@ -49,6 +50,7 @@ pub(crate) struct Timers {
 }
 
 // Keep each worker's flags off its neighbours' cache lines.
+// Fields that one thread or another writes often each have a 128-byte block of their own, apart from those that other workers read on every search, such as `affine`, `stuck` and `stealers`: the heartbeat, which the owner writes on every turn; `sleeping`, which it writes on every idle transition and wakers swap; `seen`, which watchers write; and the timers and incoming queue. Each is aligned to its block, as crossbeam pads `Injector`'s ends on x86-64 and aarch64, and Rust places no field in another's padding, so the small fields share a block only with each other there; elsewhere, crossbeam pads to the smaller lines those targets have, which no adjacent-line prefetcher pairs. With `sleeping` among them, a search's loads of a victim's flags missed on a line its owner had just written.
 #[repr(align(128))]
 pub(crate) struct WorkerState {
     pub(crate) incoming: Injector<Runnable>,
@@ -60,7 +62,7 @@ pub(crate) struct WorkerState {
     #[cfg(any(test, feature = "diagnostics"))]
     pub(crate) unclassified_rescues: AtomicUsize,
     stealers: [Stealer<Runnable>; 2],
-    sleeping: AtomicBool,
+    sleeping: CachePadded<AtomicBool>,
     // Whether this worker's selector worker is affine (`design/selector-affinity.md`): other workers take from its local queues only once it stops reaching turn boundaries. Set when it enters its driver.
     affine: AtomicBool,
     seen: Seen,
@@ -90,7 +92,7 @@ impl WorkerState {
             #[cfg(any(test, feature = "diagnostics"))]
             unclassified_rescues: AtomicUsize::new(0),
             stealers,
-            sleeping: AtomicBool::new(false),
+            sleeping: CachePadded(AtomicBool::new(false)),
             affine: AtomicBool::new(false),
             seen: Seen {
                 turns: AtomicUsize::new(0),
@@ -141,6 +143,11 @@ impl WorkerState {
             turns.load(Ordering::Relaxed).wrapping_add(1),
             Ordering::Relaxed,
         );
+    }
+
+    /// Wake this worker as `wake` does, if it is sleeping, without writing its flag otherwise: for a caller whose SeqCst fence, after publishing its work, pairs with the one the worker issues after setting its flag, so that either the worker's recheck sees the work, or this load sees the flag. `wake`'s swap would write the flag of every worker it is asked of, awake or not, taking each one's line from it.
+    pub(crate) fn wake_if_sleeping(&self) -> bool {
+        self.sleeping.load(Ordering::Relaxed) && self.wake()
     }
 
     pub(crate) fn wake(&self) -> bool {
