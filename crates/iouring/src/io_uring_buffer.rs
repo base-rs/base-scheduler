@@ -1,7 +1,7 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-use base_scheduler::{BufferLease, BufferSlice, FrozenBuffer, IoBuf, IoBufMut, ReceiveBuffer};
+use base_scheduler::{BufferLease, BufferSlice, IoBuf, IoBufMut, ReceiveBuffer, SharedLease};
 use std::ops::Range;
 
 /// An exclusive initialized payload in an io_uring pool. Receive metadata stays outside the exposed range. Completed storage can move between threads; its final owner returns it directly to its original slab.
@@ -30,7 +30,7 @@ impl AsMut<[u8]> for IoUringBuffer {
     }
 }
 impl ReceiveBuffer for IoUringBuffer {
-    type Frozen = BufferSlice<FrozenBuffer>;
+    type Frozen = BufferSlice<SharedLease>;
     fn truncate(&mut self, length: usize) {
         assert!(length <= self.range.len(), "buffer length out of bounds");
         self.range.end = self.range.start + length;

@@ -368,7 +368,7 @@ fn leases_and_views_keep_their_send_and_sync_contracts() {
     fn send<T: Send>(_: T) {}
     send_and_sync::<HeapBufferPool>();
     send_and_sync::<base_scheduler::BufferLease>();
-    send_and_sync::<base_scheduler::FrozenBuffer>();
+    send_and_sync::<base_scheduler::SharedLease>();
     let pool = HeapBufferPool::new(1, 8).unwrap();
     send(pool.acquire(&Cancellation::never()));
 }
@@ -391,4 +391,18 @@ fn forgetting_a_frozen_view_never_recycles_its_slot() {
     }
     drop(pool);
     assert_eq!(borrowed, [42; 8]);
+}
+
+// The pool provides its slots to base-buffer's stream buffers and lists:
+// what one takes from them, the pool no longer has.
+#[test]
+fn the_pool_provides_its_slots() {
+    use base_scheduler::Provider;
+    let pool = HeapBufferPool::new(1, 8).unwrap();
+    let slots = pool.slot_pool();
+    assert_eq!((slots.capacity(), slots.buffer_size()), (1, 8));
+    let lease = slots.try_acquire().unwrap();
+    assert!(pool.try_acquire().is_none());
+    drop(lease);
+    assert!(pool.try_acquire().is_some());
 }

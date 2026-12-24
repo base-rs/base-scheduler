@@ -4,7 +4,7 @@
 //! Splitting a lease: views frozen off its front while it keeps writing after
 //! them in the same slot, and reclaiming the whole slot once they are gone.
 
-use base_scheduler::{FrozenBuffer, HeapBufferPool, ReceiveBuffer};
+use base_scheduler::{HeapBufferPool, ReceiveBuffer, SharedLease};
 use std::sync::{Arc, Barrier};
 
 fn filled(pool: &HeapBufferPool) -> base_scheduler::BufferLease {
@@ -71,7 +71,7 @@ fn the_slot_returns_after_the_last_holder_whichever_drops_last() {
 fn views_dropped_on_other_threads_let_the_lease_reclaim() {
     let pool = HeapBufferPool::new(1, 64).unwrap();
     let mut lease = filled(&pool);
-    let views: Vec<FrozenBuffer> = (0..4).map(|_| lease.split_to(8)).collect();
+    let views: Vec<SharedLease> = (0..4).map(|_| lease.split_to(8)).collect();
     let barrier = Arc::new(Barrier::new(views.len()));
     std::thread::scope(|scope| {
         for (index, view) in views.into_iter().enumerate() {
@@ -240,7 +240,7 @@ fn random_splits_keep_every_view_intact() {
         let mut lease = pool.try_acquire().unwrap();
         let mut slot = [0u8; SIZE];
         let mut start = 0;
-        let mut views: Vec<(FrozenBuffer, Vec<u8>)> = Vec::new();
+        let mut views: Vec<(SharedLease, Vec<u8>)> = Vec::new();
         let mut counter = 0u8;
         for _ in 0..steps {
             match random.below(6) {

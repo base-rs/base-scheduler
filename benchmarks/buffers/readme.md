@@ -14,7 +14,7 @@ The [portable-policy comparison](portable-policy.md) checks the later refactor t
 
 `scheduler.buffer_pool(BufferPoolOptions::new(count, size))` reserves stable initialized storage. Acquisition returns a unique writable `BufferLease`; pool exhaustion waits with cancellation. A file or socket receiver returns completed leases independently of the receiver, allowing subsequent receives while application code retains earlier chunks.
 
-Parse or decrypt in place while the lease is unique. `freeze()` consumes writable access and produces a cloneable immutable `FrozenBuffer`; `view(range)` retains a zero-copy range. The final lease or view returns the slot. Setup allocates storage and bookkeeping once; the allocation test checks that steady-state acquisition, freeze, views, and return allocate nothing.
+Parse or decrypt in place while the lease is unique. `freeze()` consumes writable access and produces a cloneable immutable `SharedLease`; `view(range)` retains a zero-copy range. The final lease or view returns the slot. Setup allocates storage and bookkeeping once; the allocation test checks that steady-state acquisition, freeze, views, and return allocate nothing.
 
 A parser owns framing and compaction: retain views of complete frames and copy a partial tail when contiguous storage is needed. Retaining one small view keeps its entire slot unavailable, so selectively copying long-lived fragments can reduce memory pressure. The receiver does not hide a growing receive queue.
 
