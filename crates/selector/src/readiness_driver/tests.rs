@@ -452,8 +452,8 @@ fn publication_notifies_pending_waits_when_it_sets_readiness() {
     let count = Arc::new(Count::default());
     let waker = Waker::from(Arc::clone(&count));
     let mut context = Context::from_waker(&waker);
-    let mut one = Box::pin(direction.wait(group));
-    let mut two = Box::pin(direction.wait(group));
+    let mut one = std::pin::pin!(direction.wait(group));
+    let mut two = std::pin::pin!(direction.wait(group));
     assert!(one.as_mut().poll(&mut context).is_pending());
     assert!(two.as_mut().poll(&mut context).is_pending());
     direction.publish();
@@ -468,14 +468,13 @@ fn publication_notifies_pending_waits_when_it_sets_readiness() {
     assert!(one.as_mut().poll(&mut context).is_ready());
     assert!(two.as_mut().poll(&mut context).is_ready());
     assert!(
-        Box::pin(direction.wait(group))
-            .as_mut()
+        std::pin::pin!(direction.wait(group))
             .poll(&mut context)
             .is_ready()
     );
     // After a clear, the next publication sets readiness and notifies again.
     direction.clear(direction.snapshot());
-    let mut three = Box::pin(direction.wait(group));
+    let mut three = std::pin::pin!(direction.wait(group));
     assert!(three.as_mut().poll(&mut context).is_pending());
     direction.publish();
     assert_eq!(count.0.load(Ordering::Relaxed), 3);
@@ -504,8 +503,8 @@ fn simultaneous_listeners_have_distinct_wakers_and_drop_unregisters_only_one() {
     let first_waker = Waker::from(Arc::clone(&first));
     let second_waker = Waker::from(Arc::clone(&second));
     let abandoned_waker = Waker::from(Arc::clone(&abandoned));
-    let mut one = Box::pin(direction.wait(group));
-    let mut two = Box::pin(direction.wait(group));
+    let mut one = std::pin::pin!(direction.wait(group));
+    let mut two = std::pin::pin!(direction.wait(group));
     let mut three = Box::pin(direction.wait(group));
     assert!(
         one.as_mut()
