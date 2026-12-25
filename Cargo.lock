@@ -205,6 +205,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "base-buffer"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "49435df771fa692c39096c2291dafbca82c55fad0c31d8be4d4d19b2daef53bf"
+dependencies = [
+ "event-listener",
+]
+
+[[package]]
 name = "base-console"
 version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -255,6 +264,7 @@ name = "base-scheduler"
 version = "0.7.0"
 dependencies = [
  "allocation-counter",
+ "base-buffer",
  "event-listener",
  "futures-channel",
  "futures-lite",

@@ -40,11 +40,11 @@ impl AsMut<[u8]> for TestBuffer {
 unsafe impl IoBuf for TestBuffer {}
 unsafe impl IoBufMut for TestBuffer {}
 impl ReceiveBuffer for TestBuffer {
-    type Frozen = FrozenBuffer;
+    type Frozen = SharedLease;
     fn truncate(&mut self, length: usize) {
         self.0.truncate(length);
     }
-    fn freeze(self) -> FrozenBuffer {
+    fn freeze(self) -> SharedLease {
         self.0.freeze()
     }
 }

@@ -14,6 +14,14 @@ impl IoUringBufferPool {
     }
 }
 
+// The slots behind the pool, for base-buffer's stream buffers and lists.
+impl Provider for IoUringBufferPool {
+    #[inline]
+    fn slot_pool(&self) -> &SlotPool {
+        self.0.slot_pool()
+    }
+}
+
 impl BufferPool for IoUringBufferPool {
     type Buffer = crate::IoUringBuffer;
     fn capacity(&self) -> usize {
@@ -35,5 +43,21 @@ impl BufferPool for IoUringBufferPool {
             .acquire(cancellation)
             .await
             .map(|buffer| crate::IoUringBuffer::new(buffer, 0, self.buffer_size()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // The pool provides its slots to base-buffer's stream buffers and lists:
+    // what one takes from them, the pool no longer has.
+    #[test]
+    fn the_pool_provides_its_slots() {
+        let pool = IoUringBufferPool::new(BufferPoolOptions::new(1, 8)).unwrap();
+        let lease = pool.slot_pool().try_acquire().unwrap();
+        assert!(pool.try_acquire().is_none());
+        drop(lease);
+        assert!(pool.try_acquire().is_some());
     }
 }

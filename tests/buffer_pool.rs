@@ -368,7 +368,7 @@ fn leases_and_views_keep_their_send_and_sync_contracts() {
     fn send<T: Send>(_: T) {}
     send_and_sync::<HeapBufferPool>();
     send_and_sync::<base_scheduler::BufferLease>();
-    send_and_sync::<base_scheduler::FrozenBuffer>();
+    send_and_sync::<base_scheduler::SharedLease>();
     let pool = HeapBufferPool::new(1, 8).unwrap();
     send(pool.acquire(&Cancellation::never()));
 }
@@ -391,4 +391,38 @@ fn forgetting_a_frozen_view_never_recycles_its_slot() {
     }
     drop(pool);
     assert_eq!(borrowed, [42; 8]);
+}
+
+// The pool provides its slots to base-buffer's stream buffers and lists:
+// what one takes from them, the pool no longer has.
+#[test]
+fn the_pool_provides_its_slots() {
+    use base_scheduler::Provider;
+    let pool = HeapBufferPool::new(1, 8).unwrap();
+    let slots = pool.slot_pool();
+    assert_eq!((slots.capacity(), slots.buffer_size()), (1, 8));
+    let lease = slots.try_acquire().unwrap();
+    assert!(pool.try_acquire().is_none());
+    drop(lease);
+    assert!(pool.try_acquire().is_some());
+}
+
+// A waiter notified of a returned slot whose cancellation then wins, as
+// `acquire` polls cancellation first, passes the notification on to the next
+// waiter, which takes the slot.
+#[test]
+fn a_cancelled_waiter_that_was_notified_passes_the_slot_on() {
+    let pool = HeapBufferPool::new(1, 8).unwrap();
+    let lease = pool.try_acquire().unwrap();
+    let token = Cancellation::new();
+    let never = Cancellation::never();
+    let mut cancelled = pin!(pool.acquire(&token));
+    let mut waiting = pin!(pool.acquire(&never));
+    assert!(block_on(poll_once(cancelled.as_mut())).is_none());
+    assert!(block_on(poll_once(waiting.as_mut())).is_none());
+    drop(lease);
+    token.cancel();
+    assert!(block_on(cancelled).is_err());
+    let lease = block_on(waiting).unwrap();
+    assert_eq!(lease.as_ref(), [0; 8]);
 }

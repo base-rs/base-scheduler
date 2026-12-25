@@ -1,7 +1,7 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-use base_scheduler::{BufferLease, BufferSlice, FrozenBuffer, HeapBufferPool};
+use base_scheduler::{BufferLease, BufferSlice, HeapBufferPool, SharedLease};
 use io_uring::{IoUring, opcode, types};
 use std::{
     fs::File,
@@ -53,7 +53,7 @@ struct Driver {
     regions: Vec<Region>,
     files: Vec<OwnedFd>,
     pending: Vec<Option<Flight>>,
-    retained: Vec<Option<BufferSlice<FrozenBuffer>>>,
+    retained: Vec<Option<BufferSlice<SharedLease>>>,
     work: Workload,
 }
 impl Drop for Driver {

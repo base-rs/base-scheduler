@@ -61,8 +61,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.88.0
       - run: cargo test --locked --workspace --all-features --exclude base-scheduler-bake
 
-  # The pool's leases, split leases and frozen views share slots through
-  # unsafe ownership code; Miri checks it under both aliasing models, on a
+  # The pool's leases, split leases and shared leases share slots through
+  # unsafe ownership code in base-buffer, whose own CI checks it; here Miri
+  # runs the lease tests through base-scheduler's re-exports and the pool
+  # with cancellation built over it, under both aliasing models, on a
   # pinned nightly so that a Miri change cannot fail unrelated pull requests.
   miri:
     name: miri (${{ matrix.model.name }})
@@ -86,7 +88,6 @@ jobs:
         env:
           MIRIFLAGS: ${{ matrix.model.flags }}
         run: |
-          cargo miri test --locked -p base-scheduler --lib -- heap_buffer_pool
           cargo miri test --locked -p base-scheduler --test buffer_lease --test buffer_pool
           for seed in 2 3; do
             MIRI_SEED=$seed cargo miri test --locked -p base-scheduler --test buffer_lease -- random_splits

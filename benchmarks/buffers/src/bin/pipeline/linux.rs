@@ -1,7 +1,7 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-use base_scheduler::{BufferLease, BufferSlice, Cancellation, FrozenBuffer, HeapBufferPool, IoBuf};
+use base_scheduler::{BufferLease, BufferSlice, Cancellation, HeapBufferPool, IoBuf, SharedLease};
 use io_uring::{IoUring, cqueue, opcode, types};
 use std::{
     collections::VecDeque,
@@ -17,7 +17,7 @@ const HEADER: usize = 16;
 const ALIGNMENT: usize = 4096;
 const REPORT_USAGE: u16 = 1 << 3;
 const COPIED: u32 = 1 << 31;
-type View = BufferSlice<FrozenBuffer>;
+type View = BufferSlice<SharedLease>;
 
 #[derive(Clone)]
 struct Workload {
