@@ -22,7 +22,7 @@ pub trait AddressInfoCollection: Send + Sync + 'static {
 
 impl<T: AddressInfoView + Send + Sync + 'static> AddressInfoCollection for Vec<T> {
     fn entries(&self) -> impl Iterator<Item: AddressInfoView + Send> + Send {
-        self.as_slice().iter()
+        self.iter()
     }
 }
 

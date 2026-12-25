@@ -106,7 +106,7 @@ fn worker_owned_receives_complete_cancel_and_abandon_with_only_nonblocking_turns
     let mut reader = selector.socket_stream_reader(&socket).unwrap();
     let never = Cancellation::never();
     {
-        let mut read = Box::pin(reader.read_owned(vec![7; 16], &never));
+        let mut read = std::pin::pin!(reader.read_owned(vec![7; 16], &never));
         assert!(read.as_mut().poll(&mut context).is_pending());
         worker.turn(Some(Duration::ZERO)).unwrap();
         worker.turn(Some(Duration::ZERO)).unwrap();
@@ -124,14 +124,14 @@ fn worker_owned_receives_complete_cancel_and_abandon_with_only_nonblocking_turns
         drop(peer);
     }
     // Use another connection so EOF on the first cannot satisfy the cancellation probe.
-    drive(&mut worker, &mut context, Box::pin(reader.close()).as_mut()).unwrap();
+    drive(&mut worker, &mut context, std::pin::pin!(reader.close())).unwrap();
     drop(reader);
     block_on(selector.socket_close(socket)).unwrap();
     let (socket, _peer) = sockets(&selector);
     let mut reader = selector.socket_stream_reader(&socket).unwrap();
     {
         let token = Cancellation::new();
-        let mut read = Box::pin(reader.read_owned(vec![7; 16], &token));
+        let mut read = std::pin::pin!(reader.read_owned(vec![7; 16], &token));
         assert!(read.as_mut().poll(&mut context).is_pending());
         worker.turn(Some(Duration::ZERO)).unwrap();
         worker.turn(Some(Duration::ZERO)).unwrap();
@@ -141,19 +141,19 @@ fn worker_owned_receives_complete_cancel_and_abandon_with_only_nonblocking_turns
         assert_eq!(buffer, [7; 16]);
     }
     {
-        let mut read = Box::pin(reader.read_owned(vec![7; 16], &never));
+        let mut read = std::pin::pin!(reader.read_owned(vec![7; 16], &never));
         assert!(read.as_mut().poll(&mut context).is_pending());
         worker.turn(Some(Duration::ZERO)).unwrap();
         worker.turn(Some(Duration::ZERO)).unwrap();
         // Abandonment must not strand the buffer owner or the bound reader's close.
     }
-    drive(&mut worker, &mut context, Box::pin(reader.close()).as_mut()).unwrap();
+    drive(&mut worker, &mut context, std::pin::pin!(reader.close())).unwrap();
     drop(reader);
     block_on(selector.socket_close(socket)).unwrap();
     drive(
         &mut worker,
         &mut context,
-        Box::pin(selector.shutdown()).as_mut(),
+        std::pin::pin!(selector.shutdown()),
     );
 }
 
@@ -727,7 +727,7 @@ fn registrations_do_not_consume_transient_operation_capacity() {
         .map(|_| selector.socket_monitor(&socket, Interest::Readable))
         .collect();
     for reader in &mut readers {
-        let mut wait = Box::pin(selector.socket_monitor_wait(reader, &never));
+        let mut wait = std::pin::pin!(selector.socket_monitor_wait(reader, &never));
         assert!(wait.as_mut().poll(&mut context).is_pending());
         worker.turn(Some(Duration::ZERO)).unwrap();
     }
@@ -987,7 +987,7 @@ fn shutdown_overtakes_an_accepted_local_registration() {
             .is_ok()
     );
     let never = Cancellation::never();
-    let mut waiting = Box::pin(selector.socket_monitor_wait(&mut reader, &never));
+    let mut waiting = std::pin::pin!(selector.socket_monitor_wait(&mut reader, &never));
     assert!(waiting.as_mut().poll(&mut context).is_pending());
     std::thread::scope(|scope| {
         scope.spawn(|| selector.close()).join().unwrap();
@@ -1222,7 +1222,7 @@ fn a_wait_after_its_poll_ends_registers_on_the_current_workers_ring() {
             let inspect = reader.retained();
             let never = Cancellation::never();
             {
-                let mut waiting = Box::pin(selector.socket_monitor_wait(&mut reader, &never));
+                let mut waiting = std::pin::pin!(selector.socket_monitor_wait(&mut reader, &never));
                 let _ = waiting.as_mut().poll(&mut context);
                 // The previous poll ended, so this wait's new poll uses the current worker's ring.
                 let status = inspect.registration().status.lock().unwrap();
@@ -1334,11 +1334,11 @@ fn shutdown_retires_active_and_accepted_queued_monitors() {
     let mut first = selector.socket_monitor(&socket, Interest::Readable);
     let mut second = selector.socket_monitor(&socket, Interest::Readable);
     let never = Cancellation::never();
-    let mut active = Box::pin(selector.socket_monitor_wait(&mut first, &never));
+    let mut active = std::pin::pin!(selector.socket_monitor_wait(&mut first, &never));
     assert!(active.as_mut().poll(&mut context).is_pending());
     worker.turn(Some(Duration::ZERO)).unwrap();
     worker.turn(Some(Duration::ZERO)).unwrap();
-    let mut queued = Box::pin(selector.socket_monitor_wait(&mut second, &never));
+    let mut queued = std::pin::pin!(selector.socket_monitor_wait(&mut second, &never));
     assert!(queued.as_mut().poll(&mut context).is_pending());
     selector.close();
     assert_eq!(
@@ -1392,7 +1392,7 @@ fn a_forgotten_wait_does_not_prevent_reuse_or_retirement() {
     // Forgetting leaks only the future. A new exclusive borrow can replace its cached waker and reuse the same registration.
     std::mem::forget(waiting);
     {
-        let mut waiting = Box::pin(selector.socket_monitor_wait(&mut reader, &never));
+        let mut waiting = std::pin::pin!(selector.socket_monitor_wait(&mut reader, &never));
         assert!(waiting.as_mut().poll(&mut context).is_pending());
     }
     let mut byte = [0];
