@@ -183,18 +183,17 @@ struct LocalWorker {
 struct Seen {
     turns: AtomicUsize,
     since: AtomicU64,
-    // The idle workers watching it, each from its look until its park returns (`Watching`), which spare the worker's own wakes for a watcher (`wake_for_local`) and the hand-off's while one has seen it at its current heartbeat (`spared`): read on each, written only as watchers come and go.
+    // The idle workers watching it, each from its look until its park returns (`Watching`), which spare the worker's own wakes for a watcher (`wake_for_local`) and the hand-off's while any is counted (`spared`): read on each, written only as watchers come and go.
     watchers: AtomicUsize,
 }
 
-/// Whether a wake for a watcher of affine `worker` would change nothing, and is spared: it is not marked stuck, which opens its queues to any idle worker at once, and an idle worker watches it and has seen it, holding tasks, at its current heartbeat. That watcher parks until `worker` could be judged stuck at that heartbeat, `STALL` after it was first seen holding tasks at it, which nothing `worker` queues meanwhile brings sooner, and which a woken watcher would only look again at. Two watchers looking at once may leave the earlier one's sight recorded and the later one counted, which delays the judgement by the time between their looks. Once `worker` turns, every wake for a watcher wakes one, as each did before, until one has looked, so that it is seen at its new heartbeat as soon as it holds tasks. `since` is `NOT_SEEN` only before any watcher has seen it.
+/// Whether a wake for a watcher of affine `worker` is spared: it is not marked stuck, which opens its queues to any idle worker at once, and an idle worker watches it. That watcher looks again within `LOOK` of its last look, which a wake would only bring sooner: so a worker that turns and then stalls is seen holding tasks at its new heartbeat within `LOOK` of the turn, and judged stuck within `STALL` more.
 fn spared(worker: &WorkerState) -> bool {
-    let seen = &worker.seen;
-    worker.stuck().is_none()
-        && seen.watchers.load(Ordering::Relaxed) != 0
-        && seen.since.load(Ordering::Relaxed) != NOT_SEEN
-        && seen.turns.load(Ordering::Relaxed) == worker.heartbeat.turns.load(Ordering::Relaxed)
+    worker.stuck().is_none() && worker.seen.watchers.load(Ordering::Relaxed) != 0
 }
+
+/// The longest a watcher parks before it looks again: half the stall threshold. A worker's own wakes do not bring its watchers to look sooner (`spared`), so this bounds how long after a turn one first sees it holding tasks at its new heartbeat, and so judging it stuck to one and a half thresholds after its last turn boundary, within the two that `design/selector-affinity.md` allows, for two wakes a threshold of each watcher.
+const LOOK: u64 = crate::monitor::STALL / 2;
 
 /// The affine workers an idle worker watches, from its look (`watch`) until its park returns (`Watching::end`), each counted in its `Seen::watchers`. Ended on drop too, so that a turn that panics leaves no count behind it.
 pub(crate) struct Watching<'a> {
@@ -251,7 +250,7 @@ fn holding(shared: &Shared, identifier: usize, victim: usize, worker: &WorkerSta
         && shared.affine.load(Ordering::Relaxed)
 }
 
-/// For an idle worker about to park: look at every affine worker that is awake with tasks in its local queues (`design/selector-affinity.md`), and watch each, in `watching`, until the park returns. One that has held them without reaching a turn boundary for `STALL`, as watchers have seen it, is judged stuck, and its local queues may be stolen from. Returns such a worker, if any, and how long to park at most before looking again, which is until the next of the others could be judged stuck.
+/// For an idle worker about to park: look at every affine worker that is awake with tasks in its local queues (`design/selector-affinity.md`), and watch each, in `watching`, until the park returns. One that has held them without reaching a turn boundary for `STALL`, as watchers have seen it, is judged stuck, and its local queues may be stolen from. Returns such a worker, if any, and how long to park at most before looking again: until the next of the others could be judged stuck, and no longer than `LOOK`.
 fn watch(
     shared: &Shared,
     identifier: usize,
@@ -284,7 +283,7 @@ fn watch(
         if now >= due {
             stuck = stuck.or(Some(victim));
         } else {
-            wait = shorter(wait, Some(Duration::from_nanos(due - now)));
+            wait = shorter(wait, Some(Duration::from_nanos((due - now).min(LOOK))));
             watching.add(victim);
         }
     }
@@ -292,7 +291,7 @@ fn watch(
     (stuck, wait)
 }
 
-/// For a worker leaving idle with work, its watching ended: if an affine worker still holds queued tasks, and no other idle worker watches it at its current heartbeat, or it is marked stuck (`spared`), wake one to go on watching it, or to take its tasks, since this one no longer will.
+/// For a worker leaving idle with work, its watching ended: if an affine worker still holds queued tasks, and no other idle worker watches it, or it is marked stuck (`spared`), wake one to go on watching it, or to take its tasks, since this one no longer will.
 fn hand_off(shared: &Shared, identifier: usize) {
     if shared.rescue
         && shared.affine.load(Ordering::Relaxed)
@@ -369,7 +368,7 @@ pub(crate) fn schedule(shared: &Arc<Shared>, runnable: Runnable) {
     }
 }
 
-/// After worker `identifier` pushed tasks into its own local queues: wake an idle worker, `preferred` first, as `wake_idle` does, to take them; or, for an affine worker, which keeps them while it reaches turn boundaries, to watch it, unless an idle worker already watches it at its current heartbeat (`spared`). The fence pairs with a watcher's, before its look or its hand-off (`Watching::end`): either it sees these tasks, or this sees it gone.
+/// After worker `identifier` pushed tasks into its own local queues: wake an idle worker, `preferred` first, as `wake_idle` does, to take them; or, for an affine worker, which keeps them while it reaches turn boundaries, to watch it, unless an idle worker already watches it (`spared`). The fence pairs with a watcher's, before its look or its hand-off (`Watching::end`): either it sees these tasks, or this sees it gone.
 fn wake_for_local(shared: &Shared, identifier: usize, preferred: usize) {
     std::sync::atomic::fence(Ordering::SeqCst);
     let worker = &shared.workers[identifier];
