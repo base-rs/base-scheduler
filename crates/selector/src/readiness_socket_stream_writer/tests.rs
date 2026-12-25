@@ -211,7 +211,7 @@ fn a_blocked_registered_write_waits_without_a_same_generation_probe() {
     let direction = registration.direction(Interest::Writable);
     direction.publish();
     let attempts = std::sync::atomic::AtomicUsize::new(0);
-    let mut writing = Box::pin(writer.write_with(&never, |_| {
+    let mut writing = std::pin::pin!(writer.write_with(&never, |_| {
         attempts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Err(io::ErrorKind::WouldBlock.into())
     }));

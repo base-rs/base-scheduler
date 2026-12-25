@@ -2537,7 +2537,7 @@ fn idle_wait_publishes_completions_and_preserves_explicit_wakes() {
     let mut worker = driver.enter();
     assert!(!worker.turn(Some(Duration::ZERO)).unwrap());
     let never = Cancellation::never();
-    let mut operation = Box::pin(selector.file_read(&file, vec![0; 6], &never));
+    let mut operation = std::pin::pin!(selector.file_read(&file, vec![0; 6], &never));
     let waker = worker.waker();
     let mut context = Context::from_waker(&waker);
     assert!(operation.as_mut().poll(&mut context).is_pending());
