@@ -29,9 +29,6 @@ members = [
 ]
 resolver = "3"
 
-[patch.crates-io]
-base-buffer = { path = "../base-buffer-step2" }
-
 [workspace.metadata.bake]
 manifest = "bake/Cargo.toml"
 
@@ -41,7 +38,7 @@ notes-exclude = ["benchmarks", "design", "performance", "results.md"]
 reviewers = ["base-rs/maintainers"]
 
 [dependencies]
-base-buffer = "0.3"
+base-buffer = "0.4"
 event-listener = "5.4.2"
 
 [lints.rust]
