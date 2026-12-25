@@ -1,6 +1,6 @@
 # Splitting a pool lease
 
-Decided by the user on 2026-12-14 and implemented for `base-scheduler` 0.6.8. A reader that keeps its data in a pool lease can hand out what it has read as immutable views and keep reading after it in the same slot, without a copy and without acquiring another lease. The stream buffer above the scheduler, base-buffer's `StreamBuffer`, is its first user; scheduler primitives stay unopinionated, so the policy of when to share and when to copy lives there.
+Decided by the user on 2026-12-14 and implemented for `base-scheduler` 0.6.8. Since the buffer model's step 2, on 2026-12-25, the lease and its views are base-buffer's, re-exported here, and `FrozenBuffer` is named `SharedLease`; this note keeps the names it was decided with. A reader that keeps its data in a pool lease can hand out what it has read as immutable views and keep reading after it in the same slot, without a copy and without acquiring another lease. The stream buffer above the scheduler, base-buffer's `StreamBuffer`, is its first user; scheduler primitives stay unopinionated, so the policy of when to share and when to copy lives there.
 
 ## Requirement
 
