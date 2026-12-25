@@ -40,6 +40,19 @@ Prepare a release from a clean checkout of `main` with `cargo bake cargo:release
 
 See [releases.md](releases.md) for the full release history.
 
+### v0.8.0
+
+**Breaking changes**
+
+- `FrozenBuffer` is now `SharedLease`, re-exported from base-buffer with the same methods; rename uses of `base_scheduler::FrozenBuffer` to `base_scheduler::SharedLease`, including in base-scheduler-iouring's `IoUringBuffer`, whose `ReceiveBuffer::Frozen` is now `BufferSlice<SharedLease>`. ([#176](https://github.com/base-rs/base-scheduler/pull/176))
+- base-scheduler depends on base-buffer 0.4 and re-exports its owned-I/O traits and pool types, so a crate that implements or names them through base-buffer uses base-buffer 0.4; base-buffer 0.3's types implement base-scheduler 0.7's traits, not these. ([#176](https://github.com/base-rs/base-scheduler/pull/176))
+
+**Changes**
+
+- Re-export the owned-I/O traits and pool storage from base-buffer 0.4, keeping HeapBufferPool as a wrapper that adds cancellation, and make the heap and io_uring pools providers for base-buffer's stream buffers and lists. ([#176](https://github.com/base-rs/base-scheduler/pull/176))
+- Pin test futures on the stack and iterate an address list's vector directly, as Rust 1.101's Clippy asks. ([#177](https://github.com/base-rs/base-scheduler/pull/177))
+- Turn stall rescue off in the worker timer ownership test, so that a monitor rescue cannot expire the test's due timer before the worker does. ([#173](https://github.com/base-rs/base-scheduler/pull/173))
+
 ### v0.7.0
 
 **Breaking changes**
@@ -66,15 +79,6 @@ See [releases.md](releases.md) for the full release history.
 - Let a pool lease freeze the front of its range as a view and keep writing after it, so that a reader can hand out pool data without copying while it reuses the rest of the slot. ([#168](https://github.com/base-rs/base-scheduler/pull/168))
 - Update bake to 0.30 and bake-cargo to 0.14. ([#166](https://github.com/base-rs/base-scheduler/pull/166))
 - Update the lockfile away from the yanked serde 1.0.229 and pin-project-lite 0.2.17 releases. ([#165](https://github.com/base-rs/base-scheduler/pull/165))
-
-### v0.6.7
-
-- Cap stream vectored transfers at the system's vector limit, so that more slices give a short count rather than an error. ([#163](https://github.com/base-rs/base-scheduler/pull/163))
-- Add Clock::timeout_local, which bounds operations that are not Send. ([#162](https://github.com/base-rs/base-scheduler/pull/162))
-- Update the task tooling to bake 0.25, bake-cargo 0.13.1, and base-project 0.1.16. ([#161](https://github.com/base-rs/base-scheduler/pull/161))
-- Run tasks with bake::main(), which reports errors through base-console. ([#160](https://github.com/base-rs/base-scheduler/pull/160))
-- Declare Rust 1.88 as the minimum supported version, as the Bake development tooling requires. ([#159](https://github.com/base-rs/base-scheduler/pull/159))
-- Update the timers benchmark to base-benchmark 0.4 and bake-benchmark 0.3. ([#158](https://github.com/base-rs/base-scheduler/pull/158))
 
 <!-- bake-readme:releases:end -->
 
