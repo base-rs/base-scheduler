@@ -810,7 +810,11 @@ fn a_busy_affine_worker_does_not_hide_a_stuck_one() {
         (None, Some(Duration::from_nanos(STALL / 2)))
     );
     shared.workers[1].beat();
-    assert_eq!(looked(&shared, 0, STALL), (Some(2), None));
+    // Worker 1 keeps its deadline, so that a steal from worker 2 that finds nothing parks no longer.
+    assert_eq!(
+        looked(&shared, 0, STALL),
+        (Some(2), Some(Duration::from_nanos(STALL)))
+    );
     super::search(&shared, &local, 1, Some(2))
         .success()
         .unwrap()
@@ -890,20 +894,25 @@ fn a_watcher_is_counted_from_its_look_until_its_park_returns() {
     super::watch(&shared, 0, || 0, &mut first);
     super::watch(&shared, 0, || 0, &mut second);
     assert_eq!((watchers(1), watchers(2)), (2, 2));
+    // Seen at their heartbeats and counted, their own wakes for a watcher are spared.
+    assert!(super::spared(&shared.workers[1]) && super::spared(&shared.workers[2]));
     first.end();
     assert_eq!((watchers(1), watchers(2)), (1, 1));
     // Ending twice counts nothing more off, and dropping ends.
     first.end();
     drop(second);
     assert_eq!((watchers(1), watchers(2)), (0, 0));
+    assert!(!super::spared(&shared.workers[1]));
     // One judged stuck is stolen from, not watched; one that turned is watched again.
     shared.workers[1].beat();
     let mut third = super::Watching::new(&shared);
+    // Should the steal from worker 2 find nothing, the park ends by worker 1's deadline, as its wakes are spared meanwhile.
     assert_eq!(
         super::watch(&shared, 0, || STALL, &mut third),
-        (Some(2), None)
+        (Some(2), Some(std::time::Duration::from_nanos(STALL)))
     );
     assert_eq!((watchers(1), watchers(2)), (1, 0));
+    assert!(super::spared(&shared.workers[1]) && !super::spared(&shared.workers[2]));
     drop(third);
     assert_eq!(watchers(1), 0);
     for (victim, task) in [1, 2].into_iter().zip(tasks) {
@@ -993,6 +1002,12 @@ fn a_worker_leaving_idle_hands_on_no_watch_that_another_keeps() {
     assert!(hands_on(), "it turned since");
     watch_at_its_heartbeat(&shared, 1, 0);
     assert!(hands_on(), "nobody else watches it");
+    // Marked stuck, its queues are open to any idle worker, which it wakes, watched or not.
+    watch_at_its_heartbeat(&shared, 1, 1);
+    shared.workers[1].set_stuck(Some(Stuck::Poll));
+    assert!(hands_on(), "stuck");
+    shared.workers[1].set_stuck(None);
+    watch_at_its_heartbeat(&shared, 1, 0);
     super::search(&shared, &local, 1, Some(1))
         .success()
         .unwrap()

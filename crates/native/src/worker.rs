@@ -178,19 +178,20 @@ struct LocalWorker {
     current: Worker<Runnable>,
 }
 
-/// What idle workers watching an affine worker last saw: its heartbeat, and when they first saw it holding queued tasks with that heartbeat (`NOT_SEEN` for never). Shared, so that a watcher that turns to other work hands on the observation rather than its clock. Written racily by watchers; a torn pair only makes one judgement early or late. Watchers write it, so it has its own cache lines, apart from the flags the worker and its wakers use.
+/// What idle workers watching an affine worker last saw: its heartbeat, and when they first saw it holding queued tasks with that heartbeat (`NOT_SEEN` for never), and how many watch it. Shared, so that a watcher that turns to other work hands on the observation rather than its clock. Written racily by watchers; a torn pair only makes one judgement early or late. Watchers write it, at each look and park's end, so it has its own cache lines, apart from the flags the worker's wakers use; the worker itself reads it at each task it keeps (`spared`).
 #[repr(align(128))]
 struct Seen {
     turns: AtomicUsize,
     since: AtomicU64,
-    // The idle workers watching it, each from its look until its park returns (`Watching`), which spare the worker's own wakes for a watcher (`wake_for_local`) and the hand-off's while one has seen it at its current heartbeat (`watched`): read on each, written only as watchers come and go.
+    // The idle workers watching it, each from its look until its park returns (`Watching`), which spare the worker's own wakes for a watcher (`wake_for_local`) and the hand-off's while one has seen it at its current heartbeat (`spared`): read on each, written only as watchers come and go.
     watchers: AtomicUsize,
 }
 
-/// Whether an idle worker watches `worker`, and has seen it, holding tasks, at its current heartbeat: then that watcher parks until `worker` could be judged stuck at that heartbeat, `STALL` after it was first seen holding tasks at it, which nothing `worker` queues meanwhile brings sooner, so that another watcher's wake would change nothing. Once `worker` turns, the first wake for a watcher after it wakes one, as every one did before, so that it is seen at its new heartbeat as soon as it holds tasks, and judged on time.
-fn watched(worker: &WorkerState) -> bool {
+/// Whether a wake for a watcher of affine `worker` would change nothing, and is spared: it is not marked stuck, which opens its queues to any idle worker at once, and an idle worker watches it and has seen it, holding tasks, at its current heartbeat. That watcher parks until `worker` could be judged stuck at that heartbeat, `STALL` after it was first seen holding tasks at it, which nothing `worker` queues meanwhile brings sooner, and which a woken watcher would only look again at. Two watchers looking at once may leave the earlier one's sight recorded and the later one counted, which delays the judgement by the time between their looks. Once `worker` turns, every wake for a watcher wakes one, as each did before, until one has looked, so that it is seen at its new heartbeat as soon as it holds tasks. `since` is `NOT_SEEN` only before any watcher has seen it.
+fn spared(worker: &WorkerState) -> bool {
     let seen = &worker.seen;
-    seen.watchers.load(Ordering::Relaxed) != 0
+    worker.stuck().is_none()
+        && seen.watchers.load(Ordering::Relaxed) != 0
         && seen.since.load(Ordering::Relaxed) != NOT_SEEN
         && seen.turns.load(Ordering::Relaxed) == worker.heartbeat.turns.load(Ordering::Relaxed)
 }
@@ -250,7 +251,7 @@ fn holding(shared: &Shared, identifier: usize, victim: usize, worker: &WorkerSta
         && shared.affine.load(Ordering::Relaxed)
 }
 
-/// For an idle worker about to park: look at every affine worker that is awake with tasks in its local queues (`design/selector-affinity.md`), and watch each, in `watching`, until the park returns. One that has held them without reaching a turn boundary for `STALL`, as watchers have seen it, is judged stuck, and its local queues may be stolen from. Returns such a worker, if any, and how long to park at most before looking again, which is until the next one could be judged stuck.
+/// For an idle worker about to park: look at every affine worker that is awake with tasks in its local queues (`design/selector-affinity.md`), and watch each, in `watching`, until the park returns. One that has held them without reaching a turn boundary for `STALL`, as watchers have seen it, is judged stuck, and its local queues may be stolen from. Returns such a worker, if any, and how long to park at most before looking again, which is until the next of the others could be judged stuck.
 fn watch(
     shared: &Shared,
     identifier: usize,
@@ -287,15 +288,11 @@ fn watch(
             watching.add(victim);
         }
     }
-    if stuck.is_some() {
-        // Steal now; the next idle search looks again.
-        (stuck, None)
-    } else {
-        (None, wait)
-    }
+    // Steal from a stuck one now. The others it watches keep their deadlines: should the steal find nothing, as when another idle worker took the tasks first, the park ends by then, as watching them, counted, has spared the wakes that would have ended it.
+    (stuck, wait)
 }
 
-/// For a worker leaving idle with work, its watching ended: if an affine worker still holds queued tasks, and no other idle worker watches it at its current heartbeat (`watched`), wake one to go on watching it, since this one no longer will.
+/// For a worker leaving idle with work, its watching ended: if an affine worker still holds queued tasks, and no other idle worker watches it at its current heartbeat, or it is marked stuck (`spared`), wake one to go on watching it, or to take its tasks, since this one no longer will.
 fn hand_off(shared: &Shared, identifier: usize) {
     if shared.rescue
         && shared.affine.load(Ordering::Relaxed)
@@ -303,7 +300,7 @@ fn hand_off(shared: &Shared, identifier: usize) {
             .workers
             .iter()
             .enumerate()
-            .any(|(victim, worker)| holding(shared, identifier, victim, worker) && !watched(worker))
+            .any(|(victim, worker)| holding(shared, identifier, victim, worker) && !spared(worker))
     {
         shared.wake_idle(usize::MAX);
     }
@@ -372,11 +369,11 @@ pub(crate) fn schedule(shared: &Arc<Shared>, runnable: Runnable) {
     }
 }
 
-/// After worker `identifier` pushed tasks into its own local queues: wake an idle worker, `preferred` first, as `wake_idle` does, to take them; or, for an affine worker, which keeps them while it reaches turn boundaries, to watch it, unless an idle worker already watches it at its current heartbeat (`watched`). The fence pairs with a watcher's, before its look or its hand-off (`Watching::end`): either it sees these tasks, or this sees it gone.
+/// After worker `identifier` pushed tasks into its own local queues: wake an idle worker, `preferred` first, as `wake_idle` does, to take them; or, for an affine worker, which keeps them while it reaches turn boundaries, to watch it, unless an idle worker already watches it at its current heartbeat (`spared`). The fence pairs with a watcher's, before its look or its hand-off (`Watching::end`): either it sees these tasks, or this sees it gone.
 fn wake_for_local(shared: &Shared, identifier: usize, preferred: usize) {
     std::sync::atomic::fence(Ordering::SeqCst);
     let worker = &shared.workers[identifier];
-    if worker.affine.load(Ordering::Relaxed) && worker.stuck().is_none() && watched(worker) {
+    if worker.affine.load(Ordering::Relaxed) && spared(worker) {
         return;
     }
     shared.wake_sleeping(preferred);
