@@ -413,7 +413,7 @@ fn runnable_tasks_queued_on_an_affine_worker_behind_a_long_poll_run_on_another_w
     queued_behind_a_long_poll(affine_scheduler);
 }
 
-// An affine worker that goes on waking its own tasks in a long poll, after a watcher has seen it holding one, spares the wakes for a watcher (`design/selector-affinity.md`); the watcher still judges it stuck, and the tasks run elsewhere.
+// An affine worker that goes on waking its own tasks in a long poll, after a watcher may have seen it holding one, may spare its wakes for a watcher (`design/selector-affinity.md`); it is still judged stuck, and the tasks run elsewhere.
 #[test]
 fn tasks_an_affine_worker_wakes_while_watched_in_a_long_poll_run_on_another_worker() {
     test_support::run(|| {
