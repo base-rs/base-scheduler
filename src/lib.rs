@@ -159,7 +159,7 @@ pub use address_resolve_error_kind::AddressResolveErrorKind;
 pub use address_service::AddressService;
 pub use advice_mode::AdviceMode;
 pub use allocation_mode::AllocationMode;
-/// The owned-I/O traits and pool storage, defined in base-buffer.
+// The owned-I/O traits and pool storage, defined in base-buffer.
 pub use base_buffer::{
     BufferLease, BufferPoolOptions, BufferPoolOptionsError, BufferSlice, IoBuf, IoBufMut,
     IoBufSequence, IoBufSequenceMut, Provider, ReceiveBuffer, SharedLease, SlotPool,

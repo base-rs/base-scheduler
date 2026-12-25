@@ -9,6 +9,8 @@ use std::future::Future;
 /// Published receive buffers count against capacity, including while an accepted receive is idle. Use a separate pool for independently required scratch buffers or file pipelines. The scheduler's portable factory supplies a shared total budget; concrete backend experiments may document a different capacity distribution.
 ///
 /// Acquisition returns a fully initialized `buffer_size()` prefix with at least `alignment()` alignment. Its previous contents are unspecified. Exhaustion waits with cancellation instead of growing the pool. Retained views and accepted I/O count against capacity until their access retires, including after future abandonment. Kernel registration and publication are implementation details; neither may grant concurrent access to a leased buffer.
+///
+/// A waker woken by an implementation's `acquire` only schedules its task: within `wake`, it returns no buffer of the same pool and neither polls nor drops a pending `acquire` of it, since base-buffer's pool, which [`HeapBufferPool`](crate::HeapBufferPool) wraps, wakes waiters while holding their list.
 pub trait BufferPool: Clone + Send + Sync + 'static {
     /// The exclusively writable receive storage returned by acquisition.
     type Buffer: ReceiveBuffer;

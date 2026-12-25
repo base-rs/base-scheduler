@@ -63,7 +63,8 @@ jobs:
 
   # The pool's leases, split leases and shared leases share slots through
   # unsafe ownership code in base-buffer, whose own CI checks it; here Miri
-  # checks the waiting pool built over it, under both aliasing models, on a
+  # runs the lease tests through base-scheduler's re-exports and the pool
+  # with cancellation built over it, under both aliasing models, on a
   # pinned nightly so that a Miri change cannot fail unrelated pull requests.
   miri:
     name: miri (${{ matrix.model.name }})

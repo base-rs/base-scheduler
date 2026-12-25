@@ -12,6 +12,8 @@ use std::{
 /// A bounded, shareable collection of stable initialized slots in one contiguous slab: base-buffer's [`SlotPool`], waiting with cancellation. Construction reserves all payload storage; acquiring, splitting, freezing, slicing, and returning leases allocate no payload or reference-count wrappers.
 ///
 /// Pools may be shared across connections and file pipelines. Exhaustion waits with cancellation instead of growing the pool. Retained views count against capacity. This portable implementation of `BufferPool` uses a heap allocation. Backends may supply another pool implementation with the same ownership contract.
+///
+/// Pool waiters are woken while the pool holds their list, so a waker the pool wakes only schedules its task: within `wake`, it returns no slot of the same pool and neither polls nor drops a pending `acquire` of it, any of which would take the list again and never return. Leases are dropped in task context, never in an interrupt handler, as base-buffer's [`SlotPool`] states.
 #[derive(Clone)]
 pub struct HeapBufferPool(SlotPool);
 
