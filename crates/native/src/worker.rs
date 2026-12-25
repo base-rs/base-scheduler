@@ -192,7 +192,7 @@ fn spared(worker: &WorkerState) -> bool {
     worker.stuck().is_none() && worker.seen.watchers.load(Ordering::Relaxed) != 0
 }
 
-/// The longest a watcher parks before it looks again: half the stall threshold. A worker's own wakes do not bring its watchers to look sooner (`spared`), so this bounds how long after a turn one first sees it holding tasks at its new heartbeat, and so judging it stuck to one and a half thresholds after its last turn boundary, within the two that `design/selector-affinity.md` allows, for two wakes a threshold of each watcher.
+/// The longest a watcher parks before it looks again: half the stall threshold. A worker's own wakes do not bring its watchers to look sooner (`spared`), so this bounds how long after a turn one first sees it holding tasks at its new heartbeat, and so judging it stuck to one and a half thresholds after the later of its last turn boundary and its first task queued since, within the two that `design/selector-affinity.md` allows. Each watcher wakes at least twice a threshold for it, and more when a look finds its queues empty between tasks, which leaves the watcher uncounted for the worker's next task to wake.
 const LOOK: u64 = crate::monitor::STALL / 2;
 
 /// The affine workers an idle worker watches, from its look (`watch`) until its park returns (`Watching::end`), each counted in its `Seen::watchers`. Ended on drop too, so that a turn that panics leaves no count behind it.
