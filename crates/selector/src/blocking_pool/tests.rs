@@ -208,7 +208,7 @@ fn a_handed_off_waiter_is_woken_with_its_handle_as_its_operation_is_queued() {
     let (release, running) = hold(&pool);
     let (started, start) = mpsc::channel();
     let (finish, finished) = mpsc::channel::<()>();
-    let mut admission = Box::pin(pool.spawn(
+    let mut admission = std::pin::pin!(pool.spawn(
         move || {
             started.send(()).unwrap();
             finished.recv_timeout(TIMEOUT).unwrap();
@@ -361,7 +361,7 @@ fn closing_wakes_a_parked_waiter_and_withdraws_it_without_running_its_closure() 
     let (release, running) = hold(&pool);
     let drops = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let capture = CountDrop(Arc::clone(&drops));
-    let mut waiting = Box::pin(pool.spawn(
+    let mut waiting = std::pin::pin!(pool.spawn(
         move || unreachable!("a waiter withdrawn by closure ran: {:p}", &capture),
         &NEVER,
     ));

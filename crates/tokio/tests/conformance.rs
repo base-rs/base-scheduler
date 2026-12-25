@@ -183,7 +183,7 @@ async fn hold(scheduler: &TokioScheduler) -> Hold {
     let never = Cancellation::never();
     let mut queued = Vec::new();
     loop {
-        let mut filler = Box::pin(scheduler.spawn_blocking(|| (), &never));
+        let mut filler = std::pin::pin!(scheduler.spawn_blocking(|| (), &never));
         // A filler that waits has reached the line; dropping it leaves the line.
         match futures_lite::future::poll_once(filler.as_mut()).await {
             Some(handle) => queued.push(handle.unwrap()),

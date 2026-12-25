@@ -117,7 +117,7 @@ impl Spawn for Fixture {
     {
         if self.closed.load(Ordering::SeqCst) && self.fault != Fault::IgnoreClose {
             if self.fault == Fault::PollClosed {
-                let mut future = Box::pin(future);
+                let mut future = std::pin::pin!(future);
                 let _ = future
                     .as_mut()
                     .poll(&mut Context::from_waker(Waker::noop()));

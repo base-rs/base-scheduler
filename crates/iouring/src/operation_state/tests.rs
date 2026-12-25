@@ -62,7 +62,7 @@ fn retirement_releases_the_owned_value_before_waking_close() {
     let guard = state.begin(Owner(Arc::clone(&retired))).ok().unwrap();
     let waker = Waker::from(Arc::new(CheckRetired(Arc::clone(&retired))));
     let mut context = Context::from_waker(&waker);
-    let mut closing = Box::pin(state.close());
+    let mut closing = std::pin::pin!(state.close());
     assert!(closing.as_mut().poll(&mut context).is_pending());
     drop(guard);
     assert!(closing.as_mut().poll(&mut context).is_ready());
