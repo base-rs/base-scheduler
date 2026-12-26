@@ -6,11 +6,12 @@
 // runs on a thread with a deadline, so a wake that takes a lock still held by
 // the delivery, and hangs, fails the test.
 
+use crate::support::WakeCounter;
 use base_scheduler::{Cancellation, Clock, HeapBufferPool, OperationResult};
 use futures_lite::future::block_on;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Barrier, Mutex, mpsc};
 use std::task::{Context, RawWaker, RawWakerVTable, Wake, Waker};
 use std::time::{Duration, Instant};
@@ -335,15 +336,6 @@ fn a_watch_waker_clone_can_drop_a_wait_while_another_thread_cancels() {
     });
 }
 
-// Counts its wakes.
-struct Counting(AtomicUsize);
-
-impl Wake for Counting {
-    fn wake(self: Arc<Self>) {
-        self.0.fetch_add(1, Ordering::SeqCst);
-    }
-}
-
 struct Panicking;
 
 impl Wake for Panicking {
@@ -359,20 +351,18 @@ impl Wake for Panicking {
 #[test]
 fn a_waker_panicking_during_a_stop_leaves_the_rest_woken_or_listed() {
     let root = Cancellation::new();
-    let counts: Vec<_> = (0..70)
-        .map(|_| Arc::new(Counting(AtomicUsize::new(0))))
-        .collect();
+    let counts: Vec<_> = (0..70).map(|_| Arc::new(WakeCounter::default())).collect();
     let mut waits = vec![pending(cancelled(&root), &Waker::from(Arc::new(Panicking)))];
     for count in &counts[1..] {
         waits.push(pending(cancelled(&root), &Waker::from(count.clone())));
     }
     let watched = root.watch();
-    let watch = Arc::new(Counting(AtomicUsize::new(0)));
+    let watch = Arc::new(WakeCounter::default());
     let watching: Waiting<()> = Box::pin(async move { watched.cancelled().await });
     let _watching = pending(watching, &Waker::from(watch.clone()));
     let stop = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| root.cancel_by(None)));
     assert!(stop.is_err());
-    let wakes = |count: &Counting| count.0.load(Ordering::SeqCst);
+    let wakes = |count: &WakeCounter| count.0.load(Ordering::SeqCst);
     let woken = counts[1..].iter().filter(|count| wakes(count) == 1).count();
     // Its batch, but not every wait.
     assert!((1..counts.len() - 1).contains(&woken), "{woken} woken");
