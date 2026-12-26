@@ -174,8 +174,38 @@ impl WorkerState {
 struct LocalWorker {
     identifier: usize,
     scheduler: Weak<Shared>,
-    ready: Worker<Runnable>,
-    current: Worker<Runnable>,
+    // The ready queue, which wakes, steals and incoming batches fill, and the batch being run. Freezing a batch flips which queue is which rather than swapping them, so the worker loop holds its context borrowed, shared with wakes, for its whole life, rather than reaching it through the thread-local at every task.
+    queues: [Worker<Runnable>; 2],
+    // Whether the ready queue is `queues[1]`.
+    flipped: Cell<bool>,
+}
+
+impl LocalWorker {
+    fn new(identifier: usize, scheduler: Weak<Shared>, queues: [Worker<Runnable>; 2]) -> Self {
+        Self {
+            identifier,
+            scheduler,
+            queues,
+            flipped: Cell::new(false),
+        }
+    }
+
+    // The queue that wakes, steals and incoming batches fill, which the next batch runs.
+    fn ready(&self) -> &Worker<Runnable> {
+        &self.queues[usize::from(self.flipped.get())]
+    }
+
+    // The batch being run.
+    fn current(&self) -> &Worker<Runnable> {
+        &self.queues[usize::from(!self.flipped.get())]
+    }
+
+    // Freezes the ready queue as the batch to run, leaving the emptied batch to fill, and says whether the batch holds any task. The batch queue is empty: fresh, or run until empty.
+    fn freeze(&self) -> bool {
+        debug_assert!(self.current().is_empty(), "a batch runs until it is empty");
+        self.flipped.set(!self.flipped.get());
+        !self.current().is_empty()
+    }
 }
 
 /// What idle workers watching an affine worker last saw: its heartbeat, and when they first saw it holding queued tasks with that heartbeat (`NOT_SEEN` for never), and how many watch it. Shared, so that a watcher that turns to other work hands on the observation rather than its clock. Written racily by watchers; a torn pair only makes one judgement early or late. Watchers write it, at each look and park's end, so it has its own cache lines, apart from the flags the worker's wakers use; the worker itself reads it at each task it keeps (`spared`).
@@ -343,7 +373,7 @@ pub(crate) fn schedule(shared: &Arc<Shared>, runnable: Runnable) {
                     || shared.workers[preferred].stuck().is_some())
             {
                 preferred = worker.identifier;
-                worker.ready.push(runnable);
+                worker.ready().push(runnable);
                 return None;
             }
         }
@@ -403,9 +433,9 @@ fn search(
     let mut retry = false;
     // Admit external wakes at each batch boundary, even while local tasks keep waking themselves.
     if !incoming.is_empty() {
-        let _ = take_stolen(incoming.steal_batch(&local.ready), &mut retry);
+        let _ = take_stolen(incoming.steal_batch(local.ready()), &mut retry);
     }
-    if let Some(runnable) = local.ready.pop() {
+    if let Some(runnable) = local.ready().pop() {
         return Steal::Success(runnable);
     }
     // Every queued or currently polled runnable holds an existing outstanding token. A racing publication still follows the idle fence, recheck, and wake protocol.
@@ -425,21 +455,21 @@ fn search(
             continue;
         }
         let worker = &shared.workers[victim];
-        // Both generations remain stealable while their owner swaps their roles, unless the owner is affine and making progress.
+        // Both generations remain stealable while their owner flips their roles, unless the owner is affine and making progress.
         let affine = any_affine
             && worker.affine.load(Ordering::Relaxed)
             && worker.stuck().is_none()
             && stuck != Some(victim);
         for stealer in worker.stealers.iter().filter(|_| !affine) {
             if let Some(runnable) =
-                take_stolen(stealer.steal_batch_and_pop(&local.ready), &mut retry)
+                take_stolen(stealer.steal_batch_and_pop(local.ready()), &mut retry)
             {
                 return Steal::Success(runnable);
             }
         }
         // Remote wakes remain stealable while the previous worker is busy.
         if let Some(runnable) = take_stolen(
-            worker.incoming.steal_batch_and_pop(&local.ready),
+            worker.incoming.steal_batch_and_pop(local.ready()),
             &mut retry,
         ) {
             return Steal::Success(runnable);
@@ -499,20 +529,6 @@ fn finish_idle_search(
     runnable
 }
 
-fn find_work(shared: &Shared, iteration: usize, stuck: Option<usize>) -> Steal<Runnable> {
-    CURRENT_WORKER.with(|current| {
-        search(
-            shared,
-            current
-                .borrow()
-                .as_ref()
-                .expect("worker context is installed"),
-            iteration,
-            stuck,
-        )
-    })
-}
-
 /// The shorter of two optional waits, where `None` is unbounded.
 fn shorter(first: Option<Duration>, second: Option<Duration>) -> Option<Duration> {
     match (first, second) {
@@ -570,8 +586,8 @@ pub(crate) fn run_driven<D: base_scheduler_selector::SelectorDriver>(
 fn run_loop(
     shared: Arc<Shared>,
     identifier: usize,
-    [ready, current]: [Worker<Runnable>; 2],
-    mut driver: Option<&mut dyn base_scheduler_selector::SelectorWorker>,
+    queues: [Worker<Runnable>; 2],
+    driver: Option<&mut dyn base_scheduler_selector::SelectorWorker>,
 ) {
     let worker = &shared.workers[identifier];
     worker
@@ -579,27 +595,43 @@ fn run_loop(
         .set(thread::current())
         .expect("worker thread registered once");
     CURRENT_WORKER.with(|context| {
-        context.replace(Some(LocalWorker {
+        context.replace(Some(LocalWorker::new(
             identifier,
-            scheduler: Arc::downgrade(&shared),
-            ready,
-            current,
-        }))
+            Arc::downgrade(&shared),
+            queues,
+        )))
     });
+    // Wakes borrow the context beside the loop, and nothing borrows it mutably until the loop ends.
+    CURRENT_WORKER.with(|context| {
+        let context = context.borrow();
+        let local = context.as_ref().expect("worker context is installed");
+        work(&shared, local, driver);
+    });
+    CURRENT_WORKER.with(|current| current.take());
+}
+
+// The worker loop, with this thread's worker context.
+fn work(
+    shared: &Arc<Shared>,
+    local: &LocalWorker,
+    mut driver: Option<&mut dyn base_scheduler_selector::SelectorWorker>,
+) {
+    let identifier = local.identifier;
+    let worker = &shared.workers[identifier];
     let mut expired = crate::worker_timers::buffer();
     let mut iteration = 0usize;
     let mut needs_turn = false;
     // Set by the idle path, so that leaving idle with work hands any watching on.
     let mut was_idle = false;
     // The affine workers this one watches while it parks.
-    let mut watching = Watching::new(&shared);
+    let mut watching = Watching::new(shared);
     loop {
         iteration = iteration.wrapping_add(1);
         worker.beat();
-        crate::worker_timers::expire(&shared, identifier, &mut expired, false);
+        crate::worker_timers::expire(shared, identifier, &mut expired, false);
         if shared.finished() {
             // Closure may have followed the open timer pass above. Notify local waiters before retiring this worker, even when no task futures remain.
-            crate::worker_timers::expire(&shared, identifier, &mut expired, false);
+            crate::worker_timers::expire(shared, identifier, &mut expired, false);
             if let Some(active) = driver.as_mut() {
                 active.close();
                 drive(&mut driver, None);
@@ -607,7 +639,7 @@ fn run_loop(
             }
             break;
         }
-        let runnable = match find_work(&shared, iteration, None) {
+        let runnable = match search(shared, local, iteration, None) {
             Steal::Empty => {
                 was_idle = true;
                 #[cfg(any(test, feature = "diagnostics"))]
@@ -615,24 +647,24 @@ fn run_loop(
                 worker.sleeping.store(true, Ordering::SeqCst);
                 // Pair with the enqueuer's fence: either this search observes its queued work, or the enqueuer observes this worker's flag. No count of idle workers is kept besides: keeping one cost every idle transition two locked writes to a line all the workers share, to spare a wake the loads of each worker's flag.
                 std::sync::atomic::fence(Ordering::SeqCst);
-                let rescued = crate::monitor::assist(&shared, identifier, &mut expired);
+                let rescued = crate::monitor::assist(shared, identifier, &mut expired);
                 // An affine worker holding tasks without reaching a turn boundary is watched, and stolen from once judged stuck.
                 let (stuck, look) = watch(
-                    &shared,
+                    shared,
                     identifier,
-                    || crate::worker_timers::clock(&shared),
+                    || crate::worker_timers::clock(shared),
                     &mut watching,
                 );
                 // Recheck after publishing the sleeping flag. An unpark token remains available if work arrives immediately before park().
                 let runnable = finish_idle_search(
                     worker,
-                    retry_after_rescue(rescued, find_work(&shared, iteration, stuck)),
+                    retry_after_rescue(rescued, search(shared, local, iteration, stuck)),
                     || !shared.finished(),
                     || {
                         needs_turn = false;
                         drive(
                             &mut driver,
-                            shorter(crate::worker_timers::timeout(&shared, identifier), look),
+                            shorter(crate::worker_timers::timeout(shared, identifier), look),
                         )
                     },
                 );
@@ -650,30 +682,26 @@ fn run_loop(
             continue;
         };
         if std::mem::take(&mut was_idle) {
-            hand_off(&shared, identifier);
+            hand_off(shared, identifier);
         }
         // Publish completions between ready batches. If the queue emptied, the idle path above already collected them with its actual wait timeout.
         if needs_turn {
             drive(&mut driver, Some(Duration::ZERO));
         }
-        run_ready_batch(&shared, runnable);
+        run_ready_batch(shared, local, runnable);
         needs_turn = true;
     }
-    CURRENT_WORKER.with(|current| current.take());
 }
 
 #[inline(always)]
-fn run_ready_batch(shared: &Shared, first: Runnable) {
+fn run_ready_batch(shared: &Shared, local: &LocalWorker, first: Runnable) {
     // Freeze the batch. Wakes during task polling go into the now-empty next queue.
-    let (identifier, has_more) = CURRENT_WORKER.with(|current| {
-        let mut current = current.borrow_mut();
-        let local = current.as_mut().expect("worker context is installed");
-        std::mem::swap(&mut local.ready, &mut local.current);
-        (local.identifier, !local.current.is_empty())
-    });
-    if has_more {
+    let identifier = local.identifier;
+    if local.freeze() {
         wake_for_local(shared, identifier, usize::MAX);
     }
+    // The batch stays this queue until it is empty, so the flag is read once, not after every opaque task poll.
+    let batch = local.current();
     let mut runnable = Some(first);
     while let Some(task) = runnable {
         task.metadata().worker.store(identifier, Ordering::Relaxed);
@@ -692,14 +720,7 @@ fn run_ready_batch(shared: &Shared, first: Runnable) {
             .polls
             .fetch_add(1, Ordering::Relaxed);
         shared.retire_runnable();
-        runnable = CURRENT_WORKER.with(|current| {
-            current
-                .borrow()
-                .as_ref()
-                .expect("worker context is installed")
-                .current
-                .pop()
-        });
+        runnable = batch.pop();
     }
 }
 
