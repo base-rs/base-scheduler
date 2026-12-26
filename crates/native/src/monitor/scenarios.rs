@@ -413,6 +413,43 @@ fn runnable_tasks_queued_on_an_affine_worker_behind_a_long_poll_run_on_another_w
     queued_behind_a_long_poll(affine_scheduler);
 }
 
+// An affine worker that goes on waking its own tasks in a long poll, after a watcher may have seen it holding one, may spare its wakes for a watcher (`design/selector-affinity.md`); it is still judged stuck, and the tasks run elsewhere.
+#[test]
+fn tasks_an_affine_worker_wakes_while_watched_in_a_long_poll_run_on_another_worker() {
+    test_support::run(|| {
+        for workers in [2, 4] {
+            let scheduler = affine_scheduler(workers);
+            let waiters: Vec<_> = (0..4).map(|_| wait_on(&scheduler, 0)).collect();
+            let released = Arc::new(AtomicBool::new(false));
+            let wakers: Vec<_> = waiters.iter().map(|waiter| waiter.waker.clone()).collect();
+            let blocker = spawn_on(&scheduler, 0, || {
+                let wakers = wakers.clone();
+                let released = Arc::clone(&released);
+                async move {
+                    // The first wake lets a watcher see worker 0 holding a task; the later ones come while it watches.
+                    for waker in wakers {
+                        waker.wake();
+                        std::thread::sleep(Duration::from_nanos(crate::monitor::STALL / 4));
+                    }
+                    block(&released);
+                }
+            });
+            for (index, waiter) in waiters.into_iter().enumerate() {
+                step(format!(
+                    "waiting for task {index} woken while worker 0 is held ({workers} workers)"
+                ));
+                let (_, ran_on) = block_on(waiter.task).unwrap().unwrap();
+                assert!(ran_on.is_some_and(|worker| worker != 0), "{ran_on:?}");
+            }
+            released.store(true, Ordering::Release);
+            step("joining the task that held worker 0");
+            block_on(blocker).unwrap();
+            step(format!("shutting down {workers} workers"));
+            block_on(scheduler.shutdown());
+        }
+    });
+}
+
 // A selector worker without I/O that declares itself affine: its turn parks for the timeout, and its waker unparks it.
 #[derive(Default)]
 struct Affine {
