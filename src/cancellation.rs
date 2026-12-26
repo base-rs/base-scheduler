@@ -2,7 +2,7 @@
 // Copyright, 2026, by Samuel Williams.
 
 use crate::{Cancelled, Clock};
-use event_listener::Event;
+use event::Event;
 use std::cell::RefCell;
 use std::future::{Future, pending, poll_fn};
 use std::pin::pin;
@@ -22,7 +22,7 @@ struct Node {
     state: AtomicU8,
     // Whether this node ignores its ancestors' stop requests, following only forcing.
     deferred: bool,
-    // Notified when this node stops, is forced, or its deadline moves earlier.
+    // The waits for this node to stop or be forced, which a stop or forcing wakes.
     event: Event,
     // What only a stop needs, allocated when the node first stops or deferred
     // work first waits for one, so that signals never stopped stay small.
@@ -73,13 +73,12 @@ impl Children {
 struct Stop {
     // The deadline of the stop this node was asked for, changed under the family lock.
     deadline: Mutex<Option<Instant>>,
-    // Notified when a stop reaches the node, its own or, for a deferred node, an
-    // ancestor's, and when it is forced, for `stop_requested`.
+    // The `stop_requested` waits of a deferred node, woken when a stop reaches
+    // it, its own or an ancestor's, and when it is forced.
     event: Event,
     // The wakers of `enforce_deadline` calls, woken outside every lock when the
     // node stops, its deadline moves earlier, or it is forced. They are not
-    // listeners on an event, which would let `event-listener` pass a dropped
-    // listener's notification on to them while holding its lock.
+    // listed waits, since a deadline moving earlier wakes them again.
     // Each call keeps a slot, which it removes when its future is dropped; a woken
     // slot is empty until the call registers again.
     enforcers: Mutex<Slots<Option<Waker>>>,
@@ -144,13 +143,10 @@ impl Node {
         state: u8,
         deadline: Option<Instant>,
     ) -> Self {
-        let event = Event::new();
-        // Allocate shared event state during setup, rather than on the first wait.
-        event.notify(0);
         Self {
             state: AtomicU8::new(state),
             deferred,
-            event,
+            event: Event::default(),
             stop: deadline.map_or_else(OnceLock::new, |deadline| {
                 OnceLock::from(Box::new(Stop {
                     deadline: Mutex::new(Some(deadline)),
@@ -247,7 +243,7 @@ impl Node {
     // Wake deferred work waiting for a stop to reach this node, if any waits.
     fn notify_stop(&self) {
         if let Some(stop) = self.stop.get() {
-            stop.event.notify(usize::MAX);
+            stop.event.notify();
         }
     }
 
@@ -277,7 +273,7 @@ impl Node {
 
     // Wake every wait for this node's cancellation, and its watches.
     fn notify(&self) {
-        self.event.notify(usize::MAX);
+        self.event.notify();
         self.notify_stop();
         self.wake_enforcers();
         let wakers: Vec<Waker> = self
@@ -313,15 +309,18 @@ thread_local! {
     static PENDING: RefCell<Option<Notifications>> = const { RefCell::new(None) };
 }
 
-// Deliver notifications after the family lock is released. `event-listener` wakes
-// a task while holding its event's lock, so a waker that notifies the same event
-// again, as by forcing the stop that woke it, would deadlock: notifications made
-// during delivery on this thread are queued and delivered after it instead. A
-// waker that panics during delivery loses the notifications queued behind it, as
-// `event-listener` loses those of the event it was woken by. Once this thread's
-// queue has been destroyed, as when a thread-local destructor cancels a signal at
-// thread exit, notifications are delivered directly, without that protection, as
-// they were before signals had a second transition.
+// Deliver notifications after the family lock is released. Each event wakes its
+// waits after releasing its own lock, so a waker may make any signal call. One
+// that notifies again, as by forcing the stop that woke it, has its notifications
+// queued on this thread and delivered after the delivery in progress, so that
+// delivery never nests however wakes chain, and a call made within a wake returns
+// before its own waiters are woken. A waker that panics during delivery leaves the
+// waits its event had not yet taken listed, for its next notification, and loses
+// the notifications queued behind it, including those made by the wakes of the
+// waits taken with it, which are still woken. Once
+// this thread's queue has been destroyed, as when a thread-local destructor
+// cancels a signal at thread exit, notifications are delivered directly, nested in
+// the delivery that made them.
 fn deliver(notifications: Notifications) {
     let mut notifications = Some(notifications);
     let queued = PENDING.try_with(|pending| {
@@ -412,6 +411,8 @@ impl Drop for Node {
 /// A task that waits on one signal many times, such as a connection whose reads,
 /// writes and handler waits all share its server's cancellation, can [`watch`](Self::watch)
 /// it once, so that its waits share one registration rather than each registering.
+///
+/// A signal wakes its waiters after releasing every lock, so within `wake` a waker may poll or drop any wait, on the signal that woke it or another, as may a wake it causes in turn, such as a [`HeapBufferPool`](crate::HeapBufferPool)'s when the waker returns a slot. Notifications made within a wake, as by `cancel`, are delivered after it.
 pub struct Cancellation {
     node: Option<Arc<Node>>,
     // The registration this value's waits share, for a value made by `watch`.
@@ -706,7 +707,7 @@ impl Cancellation {
         }
     }
 
-    /// Wait for cancellation using standard future polling and wakeups. This future is immediately ready if already cancelled, and becomes ready when a stop this signal follows is requested. Dropping the wait unregisters its listener without cancelling the signal or other waiters. Listener storage is retained inline in the future, without a separate allocation. A watched signal's wait uses its watch instead, registering nothing of its own.
+    /// Wait for cancellation using standard future polling and wakeups. This future is immediately ready if already cancelled, and becomes ready when a stop this signal follows is requested. Dropping the wait unregisters it without cancelling the signal or other waiters. Its registration is retained inline in the future, without a separate allocation. A watched signal's wait uses its watch instead, registering nothing of its own.
     pub async fn cancelled(&self) {
         let Some(node) = &self.node else {
             return pending().await;
@@ -714,14 +715,11 @@ impl Cancellation {
         if let Some(watch) = &self.watch {
             return poll_fn(|context| watch.poll(node, context)).await;
         }
-        event_listener::listener!(node.event => listener);
-        // Register before checking to preserve a racing cancellation notification.
-        if node.is_active() {
-            listener.await;
-        }
+        // Registers before its last check, preserving a racing cancellation.
+        node.event.wait(|| !node.is_active()).await;
     }
 
-    /// Wait until a stop is requested of this signal or, for a [deferred child](Self::deferred_child), of an ancestor it defers, or until it is cancelled. On any other signal this is [`cancelled`](Self::cancelled). On a deferred child it lets work that must finish, but never does by itself, wind down when asked, while the child stays uncancelled until the stop is forced. A deferred child's wait registers its own listener, even when watched, and its first wait allocates the child's stop state.
+    /// Wait until a stop is requested of this signal or, for a [deferred child](Self::deferred_child), of an ancestor it defers, or until it is cancelled. On any other signal this is [`cancelled`](Self::cancelled). On a deferred child it lets work that must finish, but never does by itself, wind down when asked, while the child stays uncancelled until the stop is forced. A deferred child's wait registers on the child's own list, even when watched, and its first wait allocates the child's stop state.
     ///
     /// ```
     /// use base_scheduler::Cancellation;
@@ -738,26 +736,17 @@ impl Cancellation {
         let Some(node) = &self.node else {
             return pending().await;
         };
+        // Each registers before its last check, preserving a racing stop.
         if node.deferred {
             if node.is_stop_requested() {
                 return;
             }
-            node.stop_state_for_waiting();
+            let stop = node.stop_state_for_waiting();
+            stop.event.wait(|| node.is_stop_requested()).await;
         } else if let Some(watch) = &self.watch {
-            return poll_fn(|context| watch.poll(node, context)).await;
-        }
-        loop {
-            let event = if node.deferred {
-                &node.stop_state().event
-            } else {
-                &node.event
-            };
-            event_listener::listener!(event => listener);
-            // Register before checking to preserve a racing stop notification.
-            if node.is_stop_requested() {
-                return;
-            }
-            listener.await;
+            poll_fn(|context| watch.poll(node, context)).await;
+        } else {
+            node.event.wait(|| !node.is_active()).await;
         }
     }
 
@@ -910,6 +899,8 @@ impl Default for Cancellation {
         Self::new()
     }
 }
+
+mod event;
 
 #[cfg(test)]
 mod tests;

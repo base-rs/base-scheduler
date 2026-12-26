@@ -25,7 +25,7 @@ A `Cancellation` grows from one pointer to two.
 
 ### Registration
 
-Plain waits keep `event_listener`'s listener, whose storage is already held in the wait's future, so they allocate nothing; replacing it with another registry saved nothing in the prototypes measured below. A watch registers with its signal's node once, when `watch()` is called, in slots the node reuses as watches are dropped. Cancelling sets the flag, then takes each watch's wakers under its lock and wakes them. A wait registers before it checks the flag, preserving a racing cancellation: either cancelling finds its waker, or it observes the flag.
+Plain waits are nodes in their signal's own list of waiters, held in the wait's future, so they allocate nothing. Until 2026-12-27 they were `event_listener` listeners, also held in the future, which the list replaced so that a signal wakes its waits after releasing its lock ([graceful cancellation](graceful-cancellation.md#escalation)); replacing the listener with a registry, as measured below, had saved nothing. A watch registers with its signal's node once, when `watch()` is called, in slots the node reuses as watches are dropped. Cancelling sets the flag, then takes each watch's wakers under its lock and wakes them. A wait registers before it checks the flag, preserving a racing cancellation: either cancelling finds its waker, or it observes the flag.
 
 ### Compact paths
 

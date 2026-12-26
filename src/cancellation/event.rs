@@ -1,0 +1,342 @@
+// Released under the MIT License.
+// Copyright, 2026, by Samuel Williams.
+
+// The waits for one of a signal's conditions, such as its cancellation. A
+// notification takes the waits off the list, with their wakers, under the
+// list's lock, a batch at a time so that it allocates nothing, and wakes each
+// batch after releasing the lock, as Tokio's `Notify` does; a wait's own clones
+// and drops of wakers happen outside it too. So the lock is never held across
+// executor code, and a waker may poll or drop any wait, on the signal that woke
+// it or another, within `wake`. Each entry is a node in its pinned wait future,
+// so waiting allocates nothing.
+//
+// An event is notified only once its waits' condition holds, which it then does
+// for good, and a wait checks the condition under the lock before it joins the
+// list, so nothing joins once a notification has begun, and it ends.
+
+use std::cell::UnsafeCell;
+use std::future::Future;
+use std::marker::PhantomPinned;
+use std::mem::MaybeUninit;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::pin::Pin;
+use std::ptr::NonNull;
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::task::{Context, Poll, Waker};
+
+pub(super) struct Event {
+    waits: Mutex<List>,
+}
+
+impl Default for Event {
+    // Locked once during setup, rather than by the first wait: on some
+    // platforms, such as macOS, a mutex allocates its storage when first
+    // locked, and a wait allocates nothing.
+    fn default() -> Self {
+        let event = Self {
+            waits: Mutex::default(),
+        };
+        drop(event.lock());
+        event
+    }
+}
+
+// The listed waits, oldest first, woken in the order they joined.
+#[derive(Default)]
+struct List {
+    head: Option<NonNull<Node>>,
+    tail: Option<NonNull<Node>>,
+}
+
+// SAFETY: The list's pointers are followed only while holding its lock, and
+// each reaches a pinned wait, which unlinks itself under the same lock before
+// its memory can be reused.
+unsafe impl Send for List {}
+
+// Read and written only while holding the lock, once linked, but for `linked`,
+// which only the wait's owner reads or writes.
+struct Node {
+    previous: Option<NonNull<Node>>,
+    next: Option<NonNull<Node>>,
+    // The waker to wake while the node is listed, and `None` otherwise, so that
+    // the lock never drops a waker of the executor's.
+    waker: Option<Waker>,
+    // Set by the notification that took the node off the list.
+    notified: bool,
+    // Whether the node is listed, or was taken off by a notification its owner
+    // has not yet seen.
+    linked: bool,
+}
+
+impl Event {
+    // Nothing panics while holding the lock, so it is never poisoned, but a
+    // poisoned lock is still taken, as the signal's other locks are.
+    fn lock(&self) -> MutexGuard<'_, List> {
+        self.waits.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    // Whether no wait is listed.
+    #[cfg(test)]
+    pub(super) fn is_empty(&self) -> bool {
+        self.lock().head.is_none()
+    }
+
+    // A wait for `ready`, the condition this event is notified for, which holds
+    // for good once it holds.
+    pub(super) fn wait<F: Fn() -> bool>(&self, ready: F) -> Wait<'_, F> {
+        Wait {
+            event: self,
+            ready,
+            node: UnsafeCell::new(Node {
+                previous: None,
+                next: None,
+                waker: None,
+                notified: false,
+                linked: false,
+            }),
+            _pinned: PhantomPinned,
+        }
+    }
+
+    // Wake every listed wait, once its condition holds.
+    pub(super) fn notify(&self) {
+        let mut batch = Batch::new();
+        let mut waits = self.lock();
+        loop {
+            let more = waits.take(&mut batch);
+            drop(waits);
+            batch.wake();
+            if !more {
+                return;
+            }
+            waits = self.lock();
+        }
+    }
+}
+
+impl List {
+    // SAFETY: `node` must be alive and off the list, and the lock held.
+    unsafe fn push(&mut self, node: NonNull<Node>) {
+        unsafe {
+            (*node.as_ptr()).previous = self.tail;
+            (*node.as_ptr()).next = None;
+            match self.tail {
+                Some(tail) => (*tail.as_ptr()).next = Some(node),
+                None => self.head = Some(node),
+            }
+        }
+        self.tail = Some(node);
+    }
+
+    // SAFETY: `node` must be listed, and the lock held.
+    unsafe fn unlink(&mut self, node: NonNull<Node>) {
+        unsafe {
+            let (previous, next) = ((*node.as_ptr()).previous, (*node.as_ptr()).next);
+            match previous {
+                Some(previous) => (*previous.as_ptr()).next = next,
+                None => self.head = next,
+            }
+            match next {
+                Some(next) => (*next.as_ptr()).previous = previous,
+                None => self.tail = previous,
+            }
+        }
+    }
+
+    // Under the lock, take waits off the front of the list, and their wakers,
+    // until the batch is full. Returns whether any wait is still listed.
+    fn take(&mut self, batch: &mut Batch) -> bool {
+        while batch.len < BATCH {
+            let Some(node) = self.head else {
+                return false;
+            };
+            // SAFETY: A listed node is alive, holds its waker, and is read and
+            // written only under the lock, which the caller holds. Once off the
+            // list with `notified` set, it is its owner's alone again.
+            unsafe {
+                self.unlink(node);
+                (*node.as_ptr()).notified = true;
+                batch.push((*node.as_ptr()).waker.take().unwrap_unchecked());
+            }
+        }
+        self.head.is_some()
+    }
+}
+
+// How many wakers a notification takes under the lock at a time.
+const BATCH: usize = 32;
+
+// Wakers taken under the lock, to wake after releasing it, in the order they
+// were taken, without allocating.
+struct Batch {
+    wakers: [MaybeUninit<Waker>; BATCH],
+    // The wakers from `woken` to `len` are initialized and not yet woken.
+    woken: usize,
+    len: usize,
+}
+
+impl Batch {
+    fn new() -> Self {
+        Self {
+            wakers: [const { MaybeUninit::uninit() }; BATCH],
+            woken: 0,
+            len: 0,
+        }
+    }
+
+    fn push(&mut self, waker: Waker) {
+        self.wakers[self.len].write(waker);
+        self.len += 1;
+    }
+
+    // The next waker not yet woken, no longer counted, so that it is read once.
+    fn next(&mut self) -> Option<Waker> {
+        (self.woken < self.len).then(|| {
+            self.woken += 1;
+            // SAFETY: The waker at the old `woken` was initialized, and is no
+            // longer counted.
+            unsafe { self.wakers[self.woken - 1].assume_init_read() }
+        })
+    }
+
+    // Wake each waker, emptying the batch.
+    fn wake(&mut self) {
+        while let Some(waker) = self.next() {
+            waker.wake();
+        }
+        self.woken = 0;
+        self.len = 0;
+    }
+}
+
+impl Drop for Batch {
+    // Wakers are left only when one panicked in `wake`: the rest are woken
+    // still, each caught, since their waits are already off the list and no
+    // later notification would find them. A caught panic's payload is dropped
+    // under `catch_unwind` too, as is the payload of any panic its drop makes,
+    // since a panic escaping a drop during the unwind would abort.
+    fn drop(&mut self) {
+        while let Some(waker) = self.next() {
+            let mut caught = catch_unwind(AssertUnwindSafe(|| waker.wake()));
+            while let Err(payload) = caught {
+                caught = catch_unwind(AssertUnwindSafe(|| drop(payload)));
+            }
+        }
+    }
+}
+
+// One wait's place among an event's waits.
+pub(super) struct Wait<'a, F> {
+    event: &'a Event,
+    ready: F,
+    node: UnsafeCell<Node>,
+    _pinned: PhantomPinned,
+}
+
+// SAFETY: The node is shared with other threads only through the list, under
+// its lock, and its `linked` not at all; the rest is the event, shared by
+// reference, and the condition.
+unsafe impl<F: Send> Send for Wait<'_, F> {}
+
+// SAFETY: A shared reference to a wait reaches the event and the condition, and
+// not the node: only its owner, through its pin, and the list, under its lock,
+// read or write it.
+unsafe impl<F: Sync> Sync for Wait<'_, F> {}
+
+impl<F: Fn() -> bool> Future for Wait<'_, F> {
+    type Output = ();
+
+    // Kept out of line, so that the wait it is part of, such as `cancelled`,
+    // keeps a small poll for its other paths, such as a watched signal's.
+    #[inline(never)]
+    fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<()> {
+        let this = self.into_ref().get_ref();
+        let node = this.node.get();
+        // SAFETY: Only the owner reaches `linked`, through the pin.
+        if unsafe { (*node).linked } {
+            let waits = this.event.lock();
+            // SAFETY: The node is listed or was taken off by a notification, and
+            // the lock is held.
+            unsafe {
+                if !(*node).notified {
+                    if (*node)
+                        .waker
+                        .as_ref()
+                        .is_some_and(|waker| waker.will_wake(context.waker()))
+                    {
+                        return Poll::Pending;
+                    }
+                    drop(waits);
+                    // Polled through another waker: keep the wait listed and swap
+                    // in a clone of that waker, made outside the lock and
+                    // installed under it, dropping the one it replaces outside it
+                    // again. A panic in either leaves the node as it was, listed
+                    // or notified, for `drop` to remove.
+                    let waker = context.waker().clone();
+                    let waits = this.event.lock();
+                    if !(*node).notified {
+                        let previous = (*node).waker.replace(waker);
+                        drop(waits);
+                        drop(previous);
+                        return Poll::Pending;
+                    }
+                    // Notified while the clone was made. Seen only after the
+                    // unused clone is dropped, so that if its drop panics, `drop`
+                    // still finds the node notified.
+                    drop(waits);
+                    drop(waker);
+                }
+                (*node).linked = false;
+            }
+            // A notification means the condition holds, checked below.
+        }
+        if (this.ready)() {
+            return Poll::Ready(());
+        }
+        let waker = context.waker().clone();
+        let mut waits = this.event.lock();
+        // Checked under the lock, which a notification takes after the
+        // condition comes to hold: either it finds this wait listed, or this
+        // observes the condition.
+        if (this.ready)() {
+            drop(waits);
+            drop(waker);
+            return Poll::Ready(());
+        }
+        // SAFETY: The node is off the list, the owner's alone, and pinned, so it
+        // stays where the list points until it unlinks itself on drop.
+        unsafe {
+            (*node).waker = Some(waker);
+            (*node).notified = false;
+            (*node).linked = true;
+            waits.push(NonNull::new_unchecked(node));
+        }
+        drop(waits);
+        Poll::Pending
+    }
+}
+
+impl<F> Drop for Wait<'_, F> {
+    fn drop(&mut self) {
+        let node = self.node.get();
+        // SAFETY: Only the owner reaches `linked`.
+        if unsafe { !(*node).linked } {
+            return;
+        }
+        let mut waits = self.event.lock();
+        // SAFETY: The node is listed or was taken off by a notification, which
+        // took its waker, and the lock is held.
+        unsafe {
+            if (*node).notified {
+                return;
+            }
+            waits.unlink(NonNull::new_unchecked(node));
+            let waker = (*node).waker.take();
+            drop(waits);
+            drop(waker);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;
