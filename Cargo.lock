@@ -206,12 +206,9 @@ dependencies = [
 
 [[package]]
 name = "base-buffer"
-version = "0.4.0"
+version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "49435df771fa692c39096c2291dafbca82c55fad0c31d8be4d4d19b2daef53bf"
-dependencies = [
- "event-listener",
-]
+checksum = "5458362768a5be966eeb5e6b422dcf7f7bcff08535fe5a84fab29fb94f5a876d"
 
 [[package]]
 name = "base-console"

@@ -426,3 +426,68 @@ fn a_cancelled_waiter_that_was_notified_passes_the_slot_on() {
     let lease = block_on(waiting).unwrap();
     assert_eq!(lease.as_ref(), [0; 8]);
 }
+
+// The pool wakes its waiters after releasing their list, so the waker of an
+// acquisition the pool wakes can drop another pending acquisition of the
+// same pool, with the same cancellation, within `wake`, and the woken one
+// completes. Run on a thread with a deadline, so a hang fails the test.
+#[test]
+fn a_pool_wake_can_drop_another_pending_acquire_of_the_same_pool() {
+    use std::{
+        future::Future,
+        pin::Pin,
+        sync::{Arc, Mutex, mpsc},
+        task::{Context, Wake, Waker},
+        time::Duration,
+    };
+    type Pending = Pin<
+        Box<
+            dyn Future<Output = Result<base_scheduler::BufferLease, base_scheduler::Cancelled>>
+                + Send,
+        >,
+    >;
+    struct Runs(Mutex<Option<Box<dyn FnOnce() + Send>>>);
+    impl Wake for Runs {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            if let Some(code) = self.0.lock().unwrap().take() {
+                code();
+            }
+        }
+    }
+    fn pending(pool: &HeapBufferPool, cancellation: &Cancellation, waker: &Waker) -> Pending {
+        let (pool, cancellation) = (pool.clone(), cancellation.clone());
+        let mut waiting: Pending = Box::pin(async move { pool.acquire(&cancellation).await });
+        assert!(
+            waiting
+                .as_mut()
+                .poll(&mut Context::from_waker(waker))
+                .is_pending()
+        );
+        waiting
+    }
+    let (sender, receiver) = mpsc::channel();
+    std::thread::spawn(move || {
+        let pool = HeapBufferPool::new(1, 8).unwrap();
+        let held = pool.try_acquire().unwrap();
+        let cancellation = Cancellation::new();
+        let other: Arc<Mutex<Option<Pending>>> = Arc::default();
+        let dropping = other.clone();
+        let waker = Waker::from(Arc::new(Runs(Mutex::new(Some(Box::new(move || {
+            drop(dropping.lock().unwrap().take());
+        }))))));
+        let woken = pending(&pool, &cancellation, &waker);
+        *other.lock().unwrap() = Some(pending(&pool, &cancellation, Waker::noop()));
+        drop(held);
+        // The wake ran within the return, dropping the other acquisition.
+        let dropped = other.lock().unwrap().is_none();
+        sender.send((dropped, block_on(woken).is_ok())).unwrap();
+    });
+    let (dropped, acquired) = receiver
+        .recv_timeout(Duration::from_secs(60))
+        .expect("the pool's wake hung");
+    assert!(dropped, "the pool's wake did not run within the return");
+    assert!(acquired);
+}

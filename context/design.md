@@ -30,7 +30,7 @@ The extraction preserves Socketry's `Send` operation futures and `Send + Sync` f
 
 Spawned futures, blocking closures, their outputs, and their handles are `Send + 'static`. This prevents borrowing caller stack storage into independently scheduled work. `Spawn` and `Blocking` do not require the scheduler object itself to be `Send + Sync`; an implementation may provide a thread-local submission endpoint for `Send` work. I/O and clock capabilities are shared services. Local-only futures and resources need a separate, deliberately designed interface later; they are not silently accepted by this API. Scoped tasks, below, are the one interface whose futures need not be `'static`.
 
-The production dependency is `event-listener`, used for runtime-independent cancellation and buffer-return notifications. There are no backend feature switches. Protocol libraries and backends can coexist as different concrete types in one program.
+The production dependencies are `base-buffer`, whose pool notifies buffer returns on its own list of waiters, waking them after releasing it, and `event-listener`, used for runtime-independent cancellation and the io_uring backend's internal events. There are no backend feature switches. Protocol libraries and backends can coexist as different concrete types in one program.
 
 ## Operation lifecycle, cancellation, and buffers
 

@@ -10,7 +10,7 @@ use std::future::Future;
 ///
 /// Acquisition returns a fully initialized `buffer_size()` prefix with at least `alignment()` alignment. Its previous contents are unspecified. Exhaustion waits with cancellation instead of growing the pool. Retained views and accepted I/O count against capacity until their access retires, including after future abandonment. Kernel registration and publication are implementation details; neither may grant concurrent access to a leased buffer.
 ///
-/// A waker that a pending `acquire` registered, when the pool wakes it, only schedules its task: within `wake`, it returns no buffer of the same pool and neither polls nor drops a pending `acquire` of it, since base-buffer's pool, which [`HeapBufferPool`](crate::HeapBufferPool) wraps, wakes waiters while holding their list.
+/// A pool wakes the waker that a pending `acquire` registered after releasing any list of waiters, as base-buffer's pool, which [`HeapBufferPool`](crate::HeapBufferPool) wraps, does, so within `wake` that waker may return a buffer of the same pool, or poll or drop a pending `acquire` of it. A [`Cancellation`](crate::Cancellation)'s wakes keep one rule, which binds the pool's wakes too when they run within a signal's delivery: [`HeapBufferPool`](crate::HeapBufferPool) states it.
 pub trait BufferPool: Clone + Send + Sync + 'static {
     /// The exclusively writable receive storage returned by acquisition.
     type Buffer: ReceiveBuffer;
