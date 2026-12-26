@@ -39,7 +39,6 @@ reviewers = ["base-rs/maintainers"]
 
 [dependencies]
 base-buffer = "0.4.1"
-event-listener = "5.4.2"
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(coverage)'] }

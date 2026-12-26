@@ -193,28 +193,14 @@ mod watch {
         let second = root.watch();
         drop(first);
         let reused = root.watch();
-        assert_eq!(node.watches.lock().unwrap().slots.len(), 2);
+        assert_eq!(node.event.registrations().slots.len(), 2);
         drop((second, reused));
-        assert!(
-            node.watches
-                .lock()
-                .unwrap()
-                .slots
-                .iter()
-                .all(Option::is_none)
-        );
+        assert!(node.event.registrations().slots.iter().all(Option::is_none));
         // Dropping after cancellation releases its slot as well.
         let late = root.watch();
         root.cancel();
         drop(late);
-        assert!(
-            node.watches
-                .lock()
-                .unwrap()
-                .slots
-                .iter()
-                .all(Option::is_none)
-        );
+        assert!(node.event.registrations().slots.iter().all(Option::is_none));
     }
 
     #[test]

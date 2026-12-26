@@ -262,7 +262,6 @@ version = "0.8.1"
 dependencies = [
  "allocation-counter",
  "base-buffer",
- "event-listener",
  "futures-channel",
  "futures-lite",
  "libc",
