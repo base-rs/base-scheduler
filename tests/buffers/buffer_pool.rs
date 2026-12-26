@@ -404,6 +404,13 @@ fn the_pool_provides_its_slots() {
     assert!(pool.try_acquire().is_none() && pool.allocate(1).is_none());
     drop(segment);
     assert!(pool.try_acquire().is_some());
+    // A stream buffer takes slots from the pool itself, without a call
+    // through the provider.
+    let slots = pool.slot_pool().unwrap();
+    assert_eq!((slots.capacity(), slots.buffer_size()), (1, 8));
+    let lease = slots.try_acquire().unwrap();
+    assert!(pool.try_acquire().is_none());
+    drop(lease);
 }
 
 // A waiter notified of a returned slot whose cancellation then wins, as

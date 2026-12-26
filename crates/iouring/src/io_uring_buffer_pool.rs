@@ -64,5 +64,9 @@ mod tests {
         assert!(pool.try_acquire().is_none());
         drop(segment);
         assert!(pool.try_acquire().is_some());
+        // A stream buffer takes slots from the pool itself.
+        let lease = pool.slot_pool().unwrap().try_acquire().unwrap();
+        assert!(pool.try_acquire().is_none());
+        drop(lease);
     }
 }
