@@ -19,7 +19,7 @@ use std::{
 };
 
 /// How long a timer may stay due and uncollected on a worker that is not sleeping before that worker is stuck. Rescue follows the deadline by about this much.
-const STALL: u64 = Duration::from_millis(1).as_nanos() as u64;
+pub(crate) const STALL: u64 = Duration::from_millis(1).as_nanos() as u64;
 /// The monitor's shortest interval between passes, which bounds its wake rate while deadlines keep falling due on busy workers. It also samples a stuck worker this often, and a deadline less than this much earlier than its plan does not wake it, so rescue can be this much later.
 const PERIOD: u64 = Duration::from_millis(1).as_nanos() as u64;
 

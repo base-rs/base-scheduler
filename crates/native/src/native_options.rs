@@ -12,7 +12,7 @@ pub struct NativeOptions {
     pub blocking_operation_queue_length_limit: usize,
     /// Reserve at least this many simultaneous timer registrations per worker. Must be nonzero. A full owning queue returns `WouldBlock`; spare capacity on other workers is not borrowed.
     pub timer_capacity: usize,
-    /// Rescue timers stranded behind a stuck worker; see `NativeExecutorOptions::stall_rescue`. Enabled by default.
+    /// Rescue timers, and tasks queued on an affine selector worker, stranded behind a stuck worker; see `NativeExecutorOptions::stall_rescue`. Enabled by default.
     pub stall_rescue: bool,
 }
 impl Default for NativeOptions {
