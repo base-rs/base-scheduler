@@ -38,6 +38,8 @@ impl Notification {
             key: None,
             #[cfg(test)]
             before_drop_lock: None,
+            #[cfg(test)]
+            before_repoll_lock: None,
         }
     }
     pub(super) fn notify(&self) {
@@ -75,6 +77,9 @@ pub(crate) struct Listener<'a> {
     // Force the cancellation/notification interleaving without timing assumptions.
     #[cfg(test)]
     before_drop_lock: Option<Box<dyn FnOnce() + Send + Sync + 'a>>,
+    // Likewise, a notification after a registered listener's lock-free check.
+    #[cfg(test)]
+    before_repoll_lock: Option<Box<dyn FnOnce() + Send + Sync + 'a>>,
 }
 impl Listener<'_> {
     fn notified(&self) -> bool {
@@ -85,21 +90,16 @@ impl Listener<'_> {
         if self.notified() {
             return Poll::Ready(Ok(()));
         }
+        if let Some((id, index)) = self.key {
+            return self.repoll(id, index, cx);
+        }
         // Clone before taking the lock: even cloning a custom waker can
-        // reenter the notifier. The locked recheck observes that notification.
+        // reenter the notifier. A notification then precedes this
+        // registration, which it does not cover.
         let mut replacement = Some(cx.waker().clone());
         let result = {
             let mut state = self.notification.state.lock().unwrap();
-            if self.notified() {
-                Poll::Ready(Ok(()))
-            } else if let Some((id, index)) = self.key {
-                let entry = state.entries[index].as_mut().unwrap();
-                debug_assert_eq!(entry.id, id);
-                if !entry.waker.will_wake(cx.waker()) {
-                    std::mem::swap(&mut entry.waker, replacement.as_mut().unwrap());
-                }
-                Poll::Pending
-            } else if let Some(id) = state.last_id.checked_add(1) {
+            if let Some(id) = state.last_id.checked_add(1) {
                 state.last_id = id;
                 let entry = Some(Entry {
                     id,
@@ -124,7 +124,47 @@ impl Listener<'_> {
         drop(replacement);
         result
     }
+
+    // A registered listener, polled again. A task polls it with the waker it
+    // registered on almost every poll, which needs no clone: `will_wake` only
+    // compares, so it may run under the lock, where a clone may not. Another
+    // waker is cloned after releasing the lock, as a registration's is, and
+    // installed by a second pass, which rechecks the notification the clone
+    // may have published.
+    fn repoll(&mut self, id: usize, index: usize, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        #[cfg(test)]
+        if let Some(callback) = self.before_repoll_lock.take() {
+            callback();
+        }
+        let mut replacement = None;
+        loop {
+            let mut state = self.notification.state.lock().unwrap();
+            if self.notified() {
+                drop(state);
+                drop(replacement);
+                return Poll::Ready(Ok(()));
+            }
+            let entry = state.entries[index].as_mut().unwrap();
+            debug_assert_eq!(entry.id, id);
+            if entry.waker.will_wake(cx.waker()) {
+                return Poll::Pending;
+            }
+            match replacement.take() {
+                Some(replacement) => {
+                    let replaced = std::mem::replace(&mut entry.waker, replacement);
+                    drop(state);
+                    drop(replaced);
+                    return Poll::Pending;
+                }
+                None => {
+                    drop(state);
+                    replacement = Some(cx.waker().clone());
+                }
+            }
+        }
+    }
 }
+
 impl Drop for Listener<'_> {
     fn drop(&mut self) {
         if let Some((id, index)) = self.key {

@@ -96,6 +96,18 @@ fn simultaneous_notifications_deliver_each_registration_once() {
     }
 }
 
+// A notification after a registered listener's lock-free check, and before its lock, clears its entry: the locked recheck finds it notified rather than its entry gone.
+#[test]
+fn notification_before_a_repoll_s_lock_completes_the_listener() {
+    let notification = Notification::new();
+    let (count, waker) = counter();
+    let mut listener = notification.listen();
+    pending(&mut listener, &waker);
+    listener.before_repoll_lock = Some(Box::new(|| notification.notify()));
+    ready(&mut listener, &waker);
+    assert_eq!(count.0.load(Ordering::Relaxed), 1);
+}
+
 #[test]
 fn notification_during_cancellation_preserves_a_reused_slot() {
     let notification = Notification::new();
@@ -223,11 +235,17 @@ fn waker_clone_drop_and_wake_can_reenter_notification() {
     let waker = hook.waker();
     let mut listener = notification.listen();
     pending(&mut listener, &waker);
-    // Clone can publish before the locked recheck on a later poll.
+    // A later poll with the registered waker clones nothing, so its clone hook cannot run.
     let notify = Arc::clone(&notification);
     *hook.cloned.lock().unwrap() = Some(Box::new(move || notify.notify()));
-    ready(&mut listener, &waker);
+    pending(&mut listener, &waker);
+    // With another waker, the clone can publish before the locked recheck.
+    let moved = Hook::new(&notification);
+    let notify = Arc::clone(&notification);
+    *moved.cloned.lock().unwrap() = Some(Box::new(move || notify.notify()));
+    ready(&mut listener, &moved.waker());
     drop(listener);
+    *hook.cloned.lock().unwrap() = None;
 
     // Replacing a stored waker drops the old waker after releasing the lock.
     let mut listener = notification.listen();
