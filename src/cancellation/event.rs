@@ -164,15 +164,13 @@ impl List {
             let Some(node) = self.head else {
                 return false;
             };
-            // SAFETY: A listed node is alive, and is read and written only under
-            // the lock, which the caller holds. Once off the list with
-            // `notified` set, it is its owner's alone again.
+            // SAFETY: A listed node is alive, holds its waker, and is read and
+            // written only under the lock, which the caller holds. Once off the
+            // list with `notified` set, it is its owner's alone again.
             unsafe {
                 self.unlink(node);
                 (*node.as_ptr()).notified = true;
-                if let Some(waker) = (*node.as_ptr()).waker.take() {
-                    batch.push(waker);
-                }
+                batch.push((*node.as_ptr()).waker.take().unwrap_unchecked());
             }
         }
         self.head.is_some()
