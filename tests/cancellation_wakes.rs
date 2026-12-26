@@ -352,12 +352,14 @@ impl Wake for Panicking {
     }
 }
 
-// A waker that panics while a stop is delivered still has the waits taken with
-// it woken, and forcing the signal then wakes its watch, which the panic left.
+// A waker that panics while a stop is delivered, the first of more waits than a
+// notification takes at a time, still has the waits taken with it woken, and
+// forcing the signal then wakes the waits behind them and its watch, which the
+// panic left.
 #[test]
 fn a_waker_panicking_during_a_stop_leaves_the_rest_woken_or_listed() {
     let root = Cancellation::new();
-    let counts: Vec<_> = (0..3)
+    let counts: Vec<_> = (0..70)
         .map(|_| Arc::new(Counting(AtomicUsize::new(0))))
         .collect();
     let mut waits = vec![pending(cancelled(&root), &Waker::from(Arc::new(Panicking)))];
@@ -371,7 +373,9 @@ fn a_waker_panicking_during_a_stop_leaves_the_rest_woken_or_listed() {
     let stop = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| root.cancel_by(None)));
     assert!(stop.is_err());
     let wakes = |count: &Counting| count.0.load(Ordering::SeqCst);
-    assert!(counts[1..].iter().all(|count| wakes(count) == 1));
+    let woken = counts[1..].iter().filter(|count| wakes(count) == 1).count();
+    // Its batch, but not every wait.
+    assert!((1..counts.len() - 1).contains(&woken), "{woken} woken");
     assert_eq!(wakes(&watch), 0);
     root.cancel();
     assert!(counts[1..].iter().all(|count| wakes(count) == 1));

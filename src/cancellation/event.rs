@@ -200,10 +200,13 @@ impl Batch {
 impl Drop for Batch {
     // Wakers are left only when one panicked in `wake`: the rest are woken
     // still, each caught, since their waits are already off the list and no
-    // later notification would find them.
+    // later notification would find them. A caught panic's payload is leaked,
+    // as its drop could panic again during the unwind, which would abort.
     fn drop(&mut self) {
         while let Some(waker) = self.next() {
-            let _ = catch_unwind(AssertUnwindSafe(|| waker.wake()));
+            if let Err(payload) = catch_unwind(AssertUnwindSafe(|| waker.wake())) {
+                std::mem::forget(payload);
+            }
         }
     }
 }

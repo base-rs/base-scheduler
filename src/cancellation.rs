@@ -316,7 +316,8 @@ thread_local! {
 // delivery never nests however wakes chain, and a call made within a wake returns
 // before its own waiters are woken. A waker that panics during delivery leaves the
 // waits its event had not yet taken listed, for its next notification, and loses
-// the notifications queued behind it. Once
+// the notifications queued behind it, including those made by the wakes of the
+// waits taken with it, which are still woken. Once
 // this thread's queue has been destroyed, as when a thread-local destructor
 // cancels a signal at thread exit, notifications are delivered directly, nested in
 // the delivery that made them.
