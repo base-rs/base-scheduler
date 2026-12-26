@@ -4,9 +4,8 @@
 use crate::Interest;
 use crate::{TokioScheduler, TokioSocket};
 use base_scheduler::{
-    BufferPool, BufferPoolOptions, BufferPooling, Cancellation, OperationResult,
-    OwnedSocketReceiveMessage, SocketPacketReader, SocketReceiveFlags, SocketReceiveResult,
-    SocketType,
+    BufferPoolOptions, BufferPooling, Cancellation, OperationResult, OwnedSocketReceiveMessage,
+    SocketPacketReader, SocketReceiveFlags, SocketReceiveResult, SocketType,
 };
 use std::{
     future::poll_fn,
@@ -48,8 +47,7 @@ impl<'a> TokioSocketPacketReader<'a> {
 }
 
 impl SocketPacketReader for TokioSocketPacketReader<'_> {
-    type Message =
-        OwnedSocketReceiveMessage<<base_scheduler::HeapBufferPool as BufferPool>::Buffer>;
+    type Message = OwnedSocketReceiveMessage<base_scheduler::OwnedBuffer>;
 
     async fn read(
         &mut self,
@@ -82,6 +80,8 @@ impl SocketPacketReader for TokioSocketPacketReader<'_> {
             match result {
                 Poll::Ready(result) => {
                     return result.map(|result| {
+                        // The backend never reports more bytes than it was given room for.
+                        debug_assert!(result.bytes <= buffer.len());
                         buffer.truncate(result.bytes);
                         Some(OwnedSocketReceiveMessage::new(result, buffer))
                     });

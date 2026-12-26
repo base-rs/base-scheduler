@@ -116,7 +116,7 @@ impl Reader<'_> {
     async fn receive(
         &mut self,
         cancellation: &Cancellation,
-    ) -> OperationResult<Option<OwnedSocketReceiveMessage<BufferLease>>> {
+    ) -> OperationResult<Option<OwnedSocketReceiveMessage<OwnedBuffer>>> {
         cancellation.check()?;
         if self.closed {
             return Ok(None);
@@ -148,8 +148,7 @@ impl Reader<'_> {
     }
 }
 impl SocketStreamReader for Reader<'_> {
-    type Buffer = BufferLease;
-    async fn read(&mut self, cancellation: &Cancellation) -> OperationResult<Option<Self::Buffer>> {
+    async fn read(&mut self, cancellation: &Cancellation) -> OperationResult<Option<OwnedBuffer>> {
         self.receive(cancellation)
             .await
             .map(|message| message.map(OwnedSocketReceiveMessage::into_payload))
@@ -206,7 +205,7 @@ impl SocketStreamReader for Reader<'_> {
     }
 }
 impl SocketPacketReader for Reader<'_> {
-    type Message = OwnedSocketReceiveMessage<BufferLease>;
+    type Message = OwnedSocketReceiveMessage<OwnedBuffer>;
     async fn read(
         &mut self,
         cancellation: &Cancellation,
@@ -488,14 +487,14 @@ impl SocketStreamReading for Receives {
     fn socket_stream_reader(
         &self,
         socket: &SocketType,
-    ) -> io::Result<impl SocketStreamReader<Buffer = BufferLease> + '_ + use<'_>> {
+    ) -> io::Result<impl SocketStreamReader + '_ + use<'_>> {
         self.socket_stream_reader_with_pool(socket, HeapBufferPool::new(2, 64 * 1024)?)
     }
     fn socket_stream_reader_with_pool(
         &self,
         _: &SocketType,
         pool: HeapBufferPool,
-    ) -> io::Result<impl SocketStreamReader<Buffer = BufferLease> + '_ + use<'_>> {
+    ) -> io::Result<impl SocketStreamReader + '_ + use<'_>> {
         Ok(Reader {
             source: self,
             pool,
@@ -509,7 +508,7 @@ impl SocketPacketReading for Receives {
         &self,
         socket: &SocketType,
     ) -> io::Result<
-        impl SocketPacketReader<Message: SocketReceiveMessageMut<Payload = BufferLease>> + '_ + use<'_>,
+        impl SocketPacketReader<Message: SocketReceiveMessageMut<Payload = OwnedBuffer>> + '_ + use<'_>,
     > {
         self.socket_packet_reader_with_pool(socket, HeapBufferPool::new(2, 64 * 1024)?)
     }
@@ -518,7 +517,7 @@ impl SocketPacketReading for Receives {
         _: &SocketType,
         pool: HeapBufferPool,
     ) -> io::Result<
-        impl SocketPacketReader<Message: SocketReceiveMessageMut<Payload = BufferLease>> + '_ + use<'_>,
+        impl SocketPacketReader<Message: SocketReceiveMessageMut<Payload = OwnedBuffer>> + '_ + use<'_>,
     > {
         Ok(Reader {
             source: self,

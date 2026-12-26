@@ -2,8 +2,8 @@
 // Copyright, 2026, by Samuel Williams.
 
 use base_scheduler::{
-    BufferPool, BufferSlice, Cancellation, IoBuf, OperationResult, ReceiveBuffer,
-    SocketStreamReader, SocketStreamReading,
+    BufferSlice, Cancellation, IoBuf, OperationResult, SharedBuffer, SocketStreamReader,
+    SocketStreamReading,
 };
 use std::io;
 
@@ -77,7 +77,7 @@ impl FrameDecoder {
 }
 
 /// Receive fixed-size records from a byte stream. The consumer may retain frames across receives; bound retention so at least one pool slot can progress. Datagram boundaries and truncation need a message-aware parser instead.
-pub async fn receive<S, B, F>(
+pub async fn receive<S, F>(
     scheduler: &S,
     socket: &S::Socket,
     pool: S::Pool,
@@ -88,16 +88,14 @@ pub async fn receive<S, B, F>(
 where
     S: SocketStreamReading,
     S::Socket: 'static,
-    B: ReceiveBuffer,
-    S::Pool: BufferPool<Buffer = B>,
-    F: FnMut(Frame<B::Frozen>) -> OperationResult<()> + Send,
+    F: FnMut(Frame<SharedBuffer>) -> OperationResult<()> + Send,
 {
     let mut decoder = FrameDecoder::new(frame_size)?;
     cancellation.check()?;
     let mut reader = scheduler.socket_stream_reader_with_pool(socket, pool)?;
     let result = async {
         while let Some(chunk) = reader.read(cancellation).await? {
-            decoder.push(chunk.freeze(), &mut consume)?;
+            decoder.push(chunk.share(), &mut consume)?;
         }
         decoder.finish()?;
         Ok(())

@@ -8,7 +8,7 @@ async fn read_pooled<R: FileReader, P: BufferPool>(
     reader: &mut R,
     pool: &P,
     cancellation: &Cancellation,
-) -> OperationResult<Option<P::Buffer>> {
+) -> OperationResult<Option<OwnedBuffer>> {
     let buffer = pool.acquire(cancellation).await?;
     let (result, mut buffer) = reader.read(buffer, cancellation).await;
     let count = result?;
@@ -43,7 +43,6 @@ async fn finish_write<W: FileWriter, B: IoBuf>(
 async fn run<S>(scheduler: &S, mode: &str, size: usize, bytes: usize) -> serde_json::Value
 where
     S: FileReading + FileWriting + FileOpen + FileClose + BufferPooling,
-    <S::Pool as BufferPool>::Buffer: std::fmt::Debug,
 {
     assert!(size > 0, "buffer size must be positive");
     let directory = tempfile::tempdir().unwrap();

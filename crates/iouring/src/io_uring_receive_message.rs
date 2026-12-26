@@ -2,7 +2,7 @@
 // Copyright, 2026, by Samuel Williams.
 
 use base_scheduler::{
-    Ecn, IoBuf, IoBufMut, OwnedSocketReceiveMessage, SocketAddress, SocketAddressView,
+    Ecn, IoBuf, IoBufMut, OwnedBuffer, OwnedSocketReceiveMessage, SocketAddress, SocketAddressView,
     SocketReceiveMessage, SocketReceiveMessageMut,
 };
 use std::{
@@ -11,7 +11,7 @@ use std::{
 };
 
 /// A completed receive with payload ownership and backend-native or portable metadata. Native source addresses remain in the retained receive allocation until requested.
-pub struct IoUringReceiveMessage<B: IoBuf = crate::IoUringBuffer> {
+pub struct IoUringReceiveMessage<B: IoBuf = OwnedBuffer> {
     payload: B,
     address: Address,
     truncated: bool,
@@ -29,6 +29,19 @@ pub(crate) trait MessageStorage: IoBuf {
     fn storage(&self) -> &[u8];
 }
 
+// A pool's buffer reaches only its window: a message holding one carries a
+// portable address, never a native range outside it.
+impl MessageStorage for OwnedBuffer {
+    fn storage(&self) -> &[u8] {
+        self.data()
+    }
+}
+
+/// Storage that also holds a message's native address, outside its payload:
+/// only the backend's retained receive buffers, never a pool's buffer, whose
+/// storage is its window alone.
+pub(crate) trait NativeStorage: MessageStorage {}
+
 impl<B: IoBuf> IoUringReceiveMessage<B> {
     pub(crate) fn native(
         payload: B,
@@ -36,7 +49,10 @@ impl<B: IoBuf> IoUringReceiveMessage<B> {
         truncated: bool,
         control_truncated: bool,
         ecn: Option<Ecn>,
-    ) -> Self {
+    ) -> Self
+    where
+        B: NativeStorage,
+    {
         Self {
             payload,
             address: Address::Native(name),

@@ -4,7 +4,7 @@
 use base_scheduler::*;
 use std::io;
 
-/// Shared reusable payload storage for demand-driven reads. Completed leases remain valid independently of the pool and return storage after their final owner retires.
+/// Shared reusable payload storage for demand-driven reads, handed out as [`OwnedBuffer`]s. Completed buffers remain valid independently of the pool and return storage after their final owner retires.
 #[derive(Clone)]
 pub struct IoUringBufferPool(HeapBufferPool);
 
@@ -28,9 +28,8 @@ impl Provider for IoUringBufferPool {
 }
 
 impl BufferPool for IoUringBufferPool {
-    type Buffer = crate::IoUringBuffer;
-    fn capacity(&self) -> usize {
-        self.0.capacity()
+    fn buffer_count(&self) -> usize {
+        self.0.buffer_count()
     }
     fn buffer_size(&self) -> usize {
         self.0.buffer_size()
@@ -38,16 +37,11 @@ impl BufferPool for IoUringBufferPool {
     fn alignment(&self) -> usize {
         self.0.alignment()
     }
-    fn try_acquire(&self) -> Option<Self::Buffer> {
-        self.0
-            .try_acquire()
-            .map(|buffer| crate::IoUringBuffer::new(buffer, 0, self.buffer_size()))
+    fn try_acquire(&self) -> Option<OwnedBuffer> {
+        self.0.try_acquire()
     }
-    async fn acquire(&self, cancellation: &Cancellation) -> Result<Self::Buffer, Cancelled> {
-        self.0
-            .acquire(cancellation)
-            .await
-            .map(|buffer| crate::IoUringBuffer::new(buffer, 0, self.buffer_size()))
+    async fn acquire(&self, cancellation: &Cancellation) -> Result<OwnedBuffer, Cancelled> {
+        self.0.acquire(cancellation).await
     }
 }
 
@@ -65,8 +59,8 @@ mod tests {
         drop(segment);
         assert!(pool.try_acquire().is_some());
         // A stream buffer takes slots from the pool itself.
-        let lease = pool.slot_pool().unwrap().try_acquire().unwrap();
+        let slot = pool.slot_pool().unwrap().try_acquire().unwrap();
         assert!(pool.try_acquire().is_none());
-        drop(lease);
+        drop(slot);
     }
 }

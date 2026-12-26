@@ -14,7 +14,7 @@ fn retained_ranges_prevent_reuse_and_fragmented_records_copy_only_their_bytes() 
     let mut decoder = FrameDecoder::new(4).unwrap();
     let mut frames = Vec::new();
     decoder
-        .push(first.freeze(), |frame| {
+        .push(first.share(), |frame| {
             frames.push(frame);
             Ok(())
         })
@@ -26,7 +26,7 @@ fn retained_ranges_prevent_reuse_and_fragmented_records_copy_only_their_bytes() 
     second.as_mut()[..10].copy_from_slice(b"ddeeeeffff");
     second.truncate(10);
     decoder
-        .push(second.freeze(), |frame| {
+        .push(second.share(), |frame| {
             frames.push(frame);
             Ok(())
         })
@@ -52,7 +52,7 @@ fn framing_handles_tiny_chunks_incomplete_eof_and_consumer_errors() {
     for byte in b"abc" {
         let mut buffer = pool.try_acquire().unwrap();
         buffer.as_mut()[0] = *byte;
-        decoder.push(buffer.freeze(), |_| unreachable!()).unwrap();
+        decoder.push(buffer.share(), |_| unreachable!()).unwrap();
     }
     assert_eq!(
         decoder.finish().unwrap_err().kind(),
@@ -61,7 +61,7 @@ fn framing_handles_tiny_chunks_incomplete_eof_and_consumer_errors() {
     let mut buffer = pool.try_acquire().unwrap();
     buffer.as_mut()[0] = b'd';
     let error = decoder
-        .push(buffer.freeze(), |frame| {
+        .push(buffer.share(), |frame| {
             assert_eq!(frame.as_ref(), b"abcd");
             Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe).into())
         })
@@ -70,7 +70,7 @@ fn framing_handles_tiny_chunks_incomplete_eof_and_consumer_errors() {
     let mut decoder = FrameDecoder::new(1).unwrap();
     assert!(
         decoder
-            .push(pool.try_acquire().unwrap().freeze(), |_| Err(
+            .push(pool.try_acquire().unwrap().share(), |_| Err(
                 std::io::Error::from(std::io::ErrorKind::BrokenPipe).into()
             ))
             .is_err()

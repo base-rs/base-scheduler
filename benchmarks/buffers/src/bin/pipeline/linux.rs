@@ -1,7 +1,7 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-use base_scheduler::{BufferLease, BufferSlice, Cancellation, HeapBufferPool, IoBuf, SharedLease};
+use base_scheduler::{Cancellation, HeapBufferPool, OwnedBuffer, SharedBuffer};
 use io_uring::{IoUring, cqueue, opcode, types};
 use std::{
     collections::VecDeque,
@@ -17,7 +17,7 @@ const HEADER: usize = 16;
 const ALIGNMENT: usize = 4096;
 const REPORT_USAGE: u16 = 1 << 3;
 const COPIED: u32 = 1 << 31;
-type View = BufferSlice<SharedLease>;
+type View = SharedBuffer;
 
 #[derive(Clone)]
 struct Workload {
@@ -50,7 +50,7 @@ struct Storage {
 impl Storage {
     fn new(work: &Workload) -> Arc<Self> {
         let pool = HeapBufferPool::new(work.depth * 4 + 1, work.size + ALIGNMENT - 1).unwrap();
-        let mut leases: Vec<_> = (0..pool.capacity())
+        let mut leases: Vec<_> = (0..pool.buffer_count())
             .map(|_| pool.try_acquire().unwrap())
             .collect();
         let mut regions: Vec<_> = leases
@@ -78,7 +78,7 @@ impl Storage {
         drop(leases);
         Arc::new(Self { pool, regions })
     }
-    fn offset(&self, buffer: &BufferLease) -> usize {
+    fn offset(&self, buffer: &OwnedBuffer) -> usize {
         let base = buffer.as_ref().as_ptr() as usize;
         self.regions[self
             .regions
@@ -118,7 +118,7 @@ struct Sending {
 enum Flight {
     Receive {
         connection: usize,
-        buffer: BufferLease,
+        buffer: OwnedBuffer,
         filled: usize,
     },
     Send(Sending),
@@ -168,7 +168,7 @@ impl Drop for Driver {
 }
 impl Driver {
     fn new(work: Workload, storage: Arc<Storage>, sockets: Arc<Vec<OwnedFd>>) -> Self {
-        let capacity = (storage.pool.capacity() * 2).next_power_of_two();
+        let capacity = (storage.pool.buffer_count() * 2).next_power_of_two();
         Self {
             ring: IoUring::new(capacity as u32).unwrap(),
             storage,
@@ -269,7 +269,7 @@ impl Driver {
             "send failed: {}",
             std::io::Error::from_raw_os_error(-result)
         );
-        let Flight::Send(mut sending) = self.pending[id].take().unwrap() else {
+        let Flight::Send(sending) = self.pending[id].take().unwrap() else {
             unreachable!("send result without request")
         };
         let count = result as usize;
@@ -277,15 +277,10 @@ impl Driver {
         let retry = if count < sending.buffer.as_ref().len() {
             assert_eq!(self.work.transport, "tcp", "datagrams must remain whole");
             self.counters.short_sends += 1;
-            let pointer = sending.buffer.as_ref().as_ptr() as usize;
-            let length = sending.buffer.as_ref().len();
-            let owner = sending.buffer.into_inner();
-            let start = pointer - owner.as_ref().as_ptr() as usize;
             let retry = Sending {
                 connection: sending.connection,
-                buffer: owner.view(start + count..start + length),
+                buffer: sending.buffer.range(count..),
             };
-            sending.buffer = owner.slice(start..start + length);
             Some(retry)
         } else {
             None
@@ -453,7 +448,7 @@ fn receive(mut driver: Driver, output: Option<Output>) -> Counters {
             );
             std::hint::black_box(bytes);
             buffer.truncate(offset + filled);
-            let frozen = buffer.freeze();
+            let frozen = buffer.share();
             if driver.work.retained {
                 if let Some(previous) = retained[connection].take() {
                     assert_eq!(
@@ -463,11 +458,11 @@ fn receive(mut driver: Driver, output: Option<Output>) -> Counters {
                         received[connection]
                     );
                 }
-                retained[connection] = Some(frozen.view(offset..offset + HEADER));
+                retained[connection] = Some(frozen.range(offset..offset + HEADER));
             }
             let sending = Sending {
                 connection,
-                buffer: frozen.view(offset + HEADER..offset + filled),
+                buffer: frozen.range(offset + HEADER..offset + filled),
             };
             drop(frozen);
             if let Some(output) = &output {
@@ -658,7 +653,7 @@ pub(super) fn execute(args: &[String]) -> serde_json::Value {
     for peer in peers {
         peer.join().unwrap();
     }
-    let leases: Vec<_> = (0..storage.pool.capacity())
+    let leases: Vec<_> = (0..storage.pool.buffer_count())
         .map(|_| {
             storage
                 .pool
@@ -811,7 +806,7 @@ mod tests {
                     peer.join().unwrap();
                 }
                 assert!(counters.short_sends > 0);
-                let leases: Vec<_> = (0..storage.pool.capacity())
+                let leases: Vec<_> = (0..storage.pool.buffer_count())
                     .map(|_| storage.pool.try_acquire().unwrap())
                     .collect();
                 assert!(storage.pool.try_acquire().is_none());
@@ -846,7 +841,7 @@ mod tests {
             drop(driver);
             drop(client);
             // The failure policy deliberately leaks this accepted request's owner. Even after the ring is destroyed, that slot must never be advertised for writing without observing retirement.
-            let leases: Vec<_> = (0..storage.pool.capacity() - 1)
+            let leases: Vec<_> = (0..storage.pool.buffer_count() - 1)
                 .map(|_| storage.pool.try_acquire().unwrap())
                 .collect();
             assert!(storage.pool.try_acquire().is_none());
@@ -910,8 +905,8 @@ mod tests {
                     .pool
                     .try_acquire()
                     .unwrap()
-                    .freeze()
-                    .slice(0..128);
+                    .share()
+                    .range(0..128);
                 let id = driver.free.pop().unwrap();
                 // Model the valid state after a send result promised a later notification. The kernel has retired its access before this CQE is decoded. Physical-network measurements observe res=0, while newer kernels may report a positive copied-byte count.
                 driver.pending[id] = Some(Flight::Notification(owner));
@@ -967,7 +962,7 @@ mod tests {
             drop(client);
             let buffer = driver.storage.pool.try_acquire().unwrap();
             let offset = driver.storage.offset(&buffer);
-            let owner = buffer.freeze().slice(offset..offset + work.size);
+            let owner = buffer.share().range(offset..offset + work.size);
             driver.queue(Flight::Send(Sending {
                 connection: 0,
                 buffer: owner,
@@ -1000,7 +995,7 @@ mod tests {
                 listen: None,
             };
             let storage = Storage::new(&work);
-            let held: Vec<_> = (0..storage.pool.capacity() - 1)
+            let held: Vec<_> = (0..storage.pool.buffer_count() - 1)
                 .map(|_| storage.pool.try_acquire().unwrap())
                 .collect();
             let (sockets, peers) = super::peers(&work);
@@ -1013,7 +1008,7 @@ mod tests {
             }
             drop(held);
 
-            let held: Vec<_> = (0..storage.pool.capacity())
+            let held: Vec<_> = (0..storage.pool.buffer_count())
                 .map(|_| storage.pool.try_acquire().unwrap())
                 .collect();
             let (sockets, peers) = super::peers(&work);

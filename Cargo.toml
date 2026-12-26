@@ -52,4 +52,4 @@ futures-lite = "2.6.1"
 libc = "0.2"
 
 [patch.crates-io]
-base-buffer = { path = "../base-buffer-step3-impl" }
+base-buffer = { path = "../base-buffer-simplify" }

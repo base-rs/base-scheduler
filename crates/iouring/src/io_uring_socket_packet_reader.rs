@@ -5,8 +5,8 @@ use crate::Interest;
 use crate::{IoUringBufferPool, IoUringSelector, MonitorStorage};
 use base_scheduler::{
     BufferPool, BufferPoolOptions, BufferPooling, Cancellation, OperationResult,
-    OwnedSocketReceiveMessage, ReceiveBuffer, SocketPacketReader, SocketReceiveFlags,
-    SocketReceiveResult, SocketType,
+    OwnedSocketReceiveMessage, SocketPacketReader, SocketReceiveFlags, SocketReceiveResult,
+    SocketType,
 };
 use base_scheduler_selector::NativeSocket;
 use std::{
@@ -87,6 +87,8 @@ impl SocketPacketReader for IoUringSocketPacketReader<'_> {
             match result {
                 Poll::Ready(result) => {
                     return result.map(|result| {
+                        // The backend never reports more bytes than it was given room for.
+                        debug_assert!(result.bytes <= buffer.len());
                         buffer.truncate(result.bytes);
                         Some(crate::IoUringReceiveMessage::portable(
                             OwnedSocketReceiveMessage::new(result, buffer),

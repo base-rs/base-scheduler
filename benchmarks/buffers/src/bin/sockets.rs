@@ -280,7 +280,7 @@ where
                     let count = buffer.as_ref().len();
                     assert_eq!(buffer.as_ref()[0], 42);
                     if mode == "shared" {
-                        retained = Some(buffer.freeze().slice(..count));
+                        retained = Some(buffer.share().slice(..count));
                     } else {
                         std::hint::black_box(buffer.as_ref());
                     }
@@ -360,7 +360,7 @@ where
     S::Socket: 'static,
 {
     assert!(workload.connections > 0);
-    let capacity = pool.capacity();
+    let capacity = pool.buffer_count();
     let group = Arc::new(ConnectionGroup {
         pool,
         warming: AtomicUsize::new(workload.connections),

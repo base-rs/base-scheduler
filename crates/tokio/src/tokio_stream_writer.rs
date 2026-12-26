@@ -339,9 +339,7 @@ impl base_scheduler::SocketStreamWriting for TokioScheduler {
         &'scheduler self,
         socket: &Self::Socket,
     ) -> io::Result<
-        impl base_scheduler::SocketStreamWriter<
-            Buffer = <Self::Pool as base_scheduler::BufferPool>::Buffer,
-        >
+        impl base_scheduler::SocketStreamWriter<Buffer = base_scheduler::OwnedBuffer>
         + 'scheduler
         + use<'scheduler>,
     >

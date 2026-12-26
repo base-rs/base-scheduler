@@ -165,7 +165,7 @@ where
     }
 }
 
-// Each read returns a chunk leased from the reader's default pool of two
+// Each read returns a chunk acquired from the reader's default pool of two
 // 64 KiB slots; the echo borrows it and drops it before the next read.
 async fn echo_pooled<S>(scheduler: &S, socket: S::Socket)
 where
@@ -340,7 +340,7 @@ async fn multishot_server(
                             assert_ne!(sent, 0, "echo write made zero progress");
                             bytes = &bytes[sent..];
                         }
-                        // Return this lease to the backend's fixed receive pool.
+                        // Return this buffer to the backend's fixed receive pool.
                         drop(message);
                     }
                     receiving.close().await.expect("retire multishot receive");

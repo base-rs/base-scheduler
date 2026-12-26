@@ -1,7 +1,7 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-use crate::{BufferPool, BufferPooling, SocketOperation, SocketStreamReader};
+use crate::{BufferPooling, SocketOperation, SocketStreamReader};
 use std::io;
 
 /// Construct sequential stream input bound to this scheduler. Backends can substitute their own static reader while keeping protocol code independent of registration and receive mechanisms.
@@ -14,11 +14,7 @@ pub trait SocketStreamReading: SocketOperation + BufferPooling {
     fn socket_stream_reader<'scheduler>(
         &'scheduler self,
         socket: &Self::Socket,
-    ) -> io::Result<
-        impl SocketStreamReader<Buffer = <Self::Pool as BufferPool>::Buffer>
-        + 'scheduler
-        + use<'scheduler, Self>,
-    >
+    ) -> io::Result<impl SocketStreamReader + 'scheduler + use<'scheduler, Self>>
     where
         Self::Socket: 'static;
 
@@ -27,11 +23,7 @@ pub trait SocketStreamReading: SocketOperation + BufferPooling {
         &'scheduler self,
         socket: &Self::Socket,
         pool: Self::Pool,
-    ) -> io::Result<
-        impl SocketStreamReader<Buffer = <Self::Pool as BufferPool>::Buffer>
-        + 'scheduler
-        + use<'scheduler, Self>,
-    >
+    ) -> io::Result<impl SocketStreamReader + 'scheduler + use<'scheduler, Self>>
     where
         Self::Socket: 'static;
 }

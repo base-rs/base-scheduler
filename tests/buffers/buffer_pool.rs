@@ -2,9 +2,7 @@
 // Copyright, 2026, by Samuel Williams.
 
 use crate::support::TestPool;
-use base_scheduler::{
-    BufferPool, BufferPoolOptions, Cancellation, HeapBufferPool, IoBuf, ReceiveBuffer,
-};
+use base_scheduler::{BufferPool, BufferPoolOptions, Cancellation, HeapBufferPool, IoBuf};
 use futures_lite::future::{block_on, poll_once};
 use std::pin::pin;
 
@@ -14,7 +12,7 @@ fn pools_validate_capacity_and_recycle_stable_initialized_storage() {
         assert!(HeapBufferPool::new(count, size).is_err());
     }
     let pool = HeapBufferPool::new(1, 16).unwrap();
-    assert_eq!(pool.capacity(), 1);
+    assert_eq!(pool.buffer_count(), 1);
     assert_eq!(pool.buffer_size(), 16);
     let mut buffer = pool.try_acquire().unwrap();
     let pointer = buffer.as_ref().as_ptr();
@@ -27,16 +25,16 @@ fn pools_validate_capacity_and_recycle_stable_initialized_storage() {
 }
 
 #[test]
-fn frozen_views_hold_storage_until_the_final_cross_thread_return() {
+fn shared_buffers_hold_storage_until_the_final_cross_thread_return() {
     let pool = HeapBufferPool::new(1, 16).unwrap();
     let mut buffer = pool.try_acquire().unwrap();
     buffer.as_mut()[..6].copy_from_slice(b"abcdef");
     buffer.truncate(6);
     let pointer = buffer.as_ref().as_ptr() as usize;
-    let frozen = buffer.freeze();
-    let first = frozen.view(..3);
-    let last = frozen.view(3..);
-    assert!(format!("{frozen:?}").contains('6'));
+    let frozen = buffer.share();
+    let first = frozen.range(..3);
+    let last = frozen.range(3..);
+    assert!(format!("{frozen:?}").contains("[97, 98, 99, 100, 101, 102]"));
     drop(frozen);
     drop(first);
     assert!(pool.try_acquire().is_none());
@@ -53,15 +51,15 @@ fn frozen_views_hold_storage_until_the_final_cross_thread_return() {
 }
 
 #[test]
-fn leases_outlive_the_pool_handle_and_can_be_used_as_owned_ranges() {
+fn buffers_outlive_the_pool_handle_and_can_be_used_as_owned_ranges() {
     let pool = HeapBufferPool::new(1, 16).unwrap();
     let buffer = pool.try_acquire().unwrap();
     drop(pool);
     let range = buffer.slice(4..8);
     assert_eq!(range.as_ref(), [0; 4]);
     let buffer = range.into_inner();
-    assert!(format!("{buffer:?}").contains("16"));
-    let frozen = buffer.freeze();
+    assert!(format!("{buffer:?}").contains("tailroom: 0"));
+    let frozen = buffer.share();
     assert_eq!(frozen.as_ref(), [0; 16]);
 }
 
@@ -114,9 +112,9 @@ fn steady_state_acquire_freeze_views_and_return_allocate_nothing() {
             let mut lease = pool.try_acquire().unwrap();
             lease.as_mut().fill(42);
             lease.truncate(32);
-            let frozen = lease.freeze();
-            let first = frozen.view(..16);
-            let second = frozen.view(16..);
+            let frozen = lease.share();
+            let first = frozen.range(..16);
+            let second = frozen.range(16..);
             std::hint::black_box((first.as_ref(), second.as_ref()));
         }
     });
@@ -124,10 +122,13 @@ fn steady_state_acquire_freeze_views_and_return_allocate_nothing() {
 }
 
 #[test]
-#[should_panic(expected = "buffer length out of bounds")]
-fn leases_cannot_expose_bytes_outside_the_initialized_prefix() {
-    let mut lease = HeapBufferPool::new(1, 16).unwrap().try_acquire().unwrap();
-    lease.truncate(17);
+#[should_panic(expected = "split past the window")]
+fn buffers_cannot_expose_bytes_outside_their_window() {
+    let mut buffer = HeapBufferPool::new(1, 16).unwrap().try_acquire().unwrap();
+    // Truncating past the window changes nothing; splitting past it panics.
+    buffer.truncate(17);
+    assert_eq!(buffer.len(), 16);
+    let _ = buffer.split_to(17);
 }
 
 #[test]
@@ -135,7 +136,7 @@ fn many_readers_return_each_slot_once() {
     let pool = HeapBufferPool::new(4, 64).unwrap();
     for _ in 0..20 {
         let buffers: Vec<_> = (0..4)
-            .map(|_| pool.try_acquire().unwrap().freeze())
+            .map(|_| pool.try_acquire().unwrap().share())
             .collect();
         std::thread::scope(|scope| {
             for buffer in &buffers {
@@ -190,8 +191,8 @@ fn concurrent_checkouts_exclusively_own_their_slots() {
                     buffer.as_mut().fill(value);
                     std::thread::yield_now();
                     assert_eq!(buffer.as_ref(), [value; 64]);
-                    let frozen = buffer.freeze();
-                    assert_eq!(frozen.view(..8).as_ref(), [value; 8]);
+                    let frozen = buffer.share();
+                    assert_eq!(frozen.range(..8).as_ref(), [value; 8]);
                 }
             });
         }
@@ -224,14 +225,14 @@ fn each_return_wakes_a_distinct_waiter_before_either_is_polled() {
 #[test]
 fn pool_contract_preserves_alignment_prefixes_and_shared_capacity() {
     async fn check<P: BufferPool>(pool: P, alignment: usize) {
-        assert_eq!(pool.capacity(), 2);
+        assert_eq!(pool.buffer_count(), 2);
         assert_eq!(pool.buffer_size(), 257);
         assert_eq!(pool.alignment(), alignment);
         let mut first = pool.try_acquire().unwrap();
         assert_eq!(first.as_ref().as_ptr() as usize % alignment, 0);
         first.as_mut()[..6].copy_from_slice(b"abcdef");
-        ReceiveBuffer::truncate(&mut first, 6);
-        let frozen = first.freeze();
+        first.truncate(6);
+        let frozen = first.share();
         let view = frozen.clone().slice(1..5);
         drop(frozen);
         let other = pool.clone();
@@ -294,7 +295,7 @@ fn generic_pool_operations_allocate_nothing_after_setup() {
             let mut buffer = pool.try_acquire().unwrap();
             buffer.as_mut().fill(42);
             buffer.truncate(16);
-            let frozen = buffer.freeze();
+            let frozen = buffer.share();
             std::hint::black_box(frozen.clone().slice(2..8));
         }
     }
@@ -334,7 +335,7 @@ fn aligned_slots_share_one_slab_without_aliasing_other_live_slots() {
         first.as_mut().fill(1);
         second.as_mut().fill(2);
         third.as_mut().fill(3);
-        let retained = first.freeze();
+        let retained = first.share();
         let borrowed = retained.as_ref();
         let writable = second.as_mut();
         writable.fill(4);
@@ -342,7 +343,7 @@ fn aligned_slots_share_one_slab_without_aliasing_other_live_slots() {
         assert_eq!(third.as_ref(), [3; 257]);
         drop(pool);
         assert_eq!(writable, [4; 257]);
-        assert_eq!(retained.view(0..1).as_ref(), [1]);
+        assert_eq!(retained.range(0..1).as_ref(), [1]);
     }
 }
 
@@ -358,16 +359,16 @@ fn portable_pool_factories_need_only_the_ownership_contract() {
     }
     let portable = Portable;
     let options = BufferPoolOptions::new(2, 8);
-    assert_eq!(portable.buffer_pool(options).unwrap().capacity(), 2);
+    assert_eq!(portable.buffer_pool(options).unwrap().buffer_count(), 2);
 }
 
 #[test]
-fn leases_and_views_keep_their_send_and_sync_contracts() {
+fn buffers_keep_their_send_and_sync_contracts() {
     fn send_and_sync<T: Send + Sync>() {}
     fn send<T: Send>(_: T) {}
     send_and_sync::<HeapBufferPool>();
-    send_and_sync::<base_scheduler::BufferLease>();
-    send_and_sync::<base_scheduler::SharedLease>();
+    send_and_sync::<base_scheduler::OwnedBuffer>();
+    send_and_sync::<base_scheduler::SharedBuffer>();
     let pool = HeapBufferPool::new(1, 8).unwrap();
     send(pool.acquire(&Cancellation::never()));
 }
@@ -379,8 +380,8 @@ fn forgetting_a_frozen_view_never_recycles_its_slot() {
     let pool = HeapBufferPool::new(2, 8).unwrap();
     let mut lease = pool.try_acquire().unwrap();
     lease.as_mut().fill(42);
-    let frozen = lease.freeze();
-    std::mem::forget(frozen.view(..4));
+    let frozen = lease.share();
+    std::mem::forget(frozen.range(..4));
     let borrowed = frozen.as_ref();
     for value in 0..8 {
         let mut other = pool.try_acquire().unwrap();
@@ -407,7 +408,7 @@ fn the_pool_provides_its_slots() {
     // A stream buffer takes slots from the pool itself, without a call
     // through the provider.
     let slots = pool.slot_pool().unwrap();
-    assert_eq!((slots.capacity(), slots.buffer_size()), (1, 8));
+    assert_eq!((slots.buffer_count(), slots.buffer_size()), (1, 8));
     let lease = slots.try_acquire().unwrap();
     assert!(pool.try_acquire().is_none());
     drop(lease);
@@ -448,7 +449,7 @@ fn a_pool_wake_can_drop_another_pending_acquire_of_the_same_pool() {
     };
     type Pending = Pin<
         Box<
-            dyn Future<Output = Result<base_scheduler::BufferLease, base_scheduler::Cancelled>>
+            dyn Future<Output = Result<base_scheduler::OwnedBuffer, base_scheduler::Cancelled>>
                 + Send,
         >,
     >;

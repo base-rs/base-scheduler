@@ -4,7 +4,7 @@
 use crate::Interest;
 use crate::{NativeSocket, ReadinessSelector};
 use base_scheduler::{
-    BufferPool, BufferPoolOptions, BufferPooling, Cancellation, OperationResult,
+    BufferPoolOptions, BufferPooling, Cancellation, OperationResult,
     OwnedSocketReceiveMessage, SocketPacketReader, SocketReceiveFlags, SocketReceiveResult,
     SocketType,
 };
@@ -49,7 +49,7 @@ impl<'a> ReadinessSocketPacketReader<'a> {
 
 impl SocketPacketReader for ReadinessSocketPacketReader<'_> {
     type Message =
-        OwnedSocketReceiveMessage<<base_scheduler::HeapBufferPool as BufferPool>::Buffer>;
+        OwnedSocketReceiveMessage<base_scheduler::OwnedBuffer>;
 
     async fn read(
         &mut self,
@@ -81,6 +81,8 @@ impl SocketPacketReader for ReadinessSocketPacketReader<'_> {
             match result {
                 Poll::Ready(result) => {
                     return result.map(|result| {
+                        // The backend never reports more bytes than it was given room for.
+                        debug_assert!(result.bytes <= buffer.len());
                         buffer.truncate(result.bytes);
                         Some(OwnedSocketReceiveMessage::new(result, buffer))
                     });

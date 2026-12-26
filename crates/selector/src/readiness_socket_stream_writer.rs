@@ -5,7 +5,7 @@
 use crate::readiness_driver::Registration;
 use crate::{Interest, NativeSocket, ReadinessSelector, socket_io};
 use base_scheduler::{
-    BufferPool, Cancellation, IoBuf, OperationError, OperationResult, SocketSendFlags,
+    Cancellation, IoBuf, OperationError, OperationResult, SocketSendFlags,
     SocketStreamWriter, SocketStreamWriting,
 };
 #[cfg(unix)]
@@ -172,7 +172,7 @@ impl SocketStreamWriting for ReadinessSelector {
         &'scheduler self,
         socket: &NativeSocket,
     ) -> io::Result<
-        impl SocketStreamWriter<Buffer = <Self::Pool as BufferPool>::Buffer>
+        impl SocketStreamWriter<Buffer = base_scheduler::OwnedBuffer>
         + 'scheduler
         + use<'scheduler>,
     > {

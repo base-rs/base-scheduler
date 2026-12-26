@@ -10,7 +10,7 @@ pub(crate) mod pool;
 use pool::Pool;
 
 use crate::RecvMsgMultishotOptions;
-use crate::io_uring_receive_message::{IoUringReceiveMessage, MessageStorage};
+use crate::io_uring_receive_message::{IoUringReceiveMessage, MessageStorage, NativeStorage};
 
 /// Counters for verifying persistent submissions and pool pressure.
 #[derive(Clone, Copy, Debug, Default)]
@@ -42,6 +42,7 @@ impl MessageStorage for RecvMsgBuffer {
         }
     }
 }
+impl NativeStorage for RecvMsgBuffer {}
 // SAFETY: The lease exclusively retains this completed, initialized range at a stable allocation. Moving it cannot change its pointer or length.
 unsafe impl IoBuf for RecvMsgBuffer {}
 impl Drop for RecvMsgBuffer {

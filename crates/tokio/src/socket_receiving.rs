@@ -11,22 +11,14 @@ impl SocketStreamReading for TokioScheduler {
     fn socket_stream_reader<'scheduler>(
         &'scheduler self,
         socket: &Self::Socket,
-    ) -> io::Result<
-        impl SocketStreamReader<Buffer = <Self::Pool as BufferPool>::Buffer>
-        + 'scheduler
-        + use<'scheduler>,
-    > {
+    ) -> io::Result<impl SocketStreamReader + 'scheduler + use<'scheduler>> {
         TokioSocketStreamReader::<false>::new(self, socket)
     }
     fn socket_stream_reader_with_pool<'scheduler>(
         &'scheduler self,
         socket: &Self::Socket,
         pool: Self::Pool,
-    ) -> io::Result<
-        impl SocketStreamReader<Buffer = <Self::Pool as BufferPool>::Buffer>
-        + 'scheduler
-        + use<'scheduler>,
-    > {
+    ) -> io::Result<impl SocketStreamReader + 'scheduler + use<'scheduler>> {
         TokioSocketStreamReader::<false>::new(self, socket).map(|reader| reader.with_pool(pool))
     }
 }
@@ -35,9 +27,7 @@ impl SocketPacketReading for TokioScheduler {
         &'scheduler self,
         socket: &Self::Socket,
     ) -> io::Result<
-        impl SocketPacketReader<
-            Message: SocketReceiveMessageMut<Payload = <Self::Pool as BufferPool>::Buffer>,
-        >
+        impl SocketPacketReader<Message: SocketReceiveMessageMut<Payload = base_scheduler::OwnedBuffer>>
         + 'scheduler
         + use<'scheduler>,
     > {
@@ -48,9 +38,7 @@ impl SocketPacketReading for TokioScheduler {
         socket: &Self::Socket,
         pool: Self::Pool,
     ) -> io::Result<
-        impl SocketPacketReader<
-            Message: SocketReceiveMessageMut<Payload = <Self::Pool as BufferPool>::Buffer>,
-        >
+        impl SocketPacketReader<Message: SocketReceiveMessageMut<Payload = base_scheduler::OwnedBuffer>>
         + 'scheduler
         + use<'scheduler>,
     > {

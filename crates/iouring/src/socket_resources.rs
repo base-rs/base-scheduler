@@ -8,22 +8,14 @@ impl SocketStreamReading for IoUringSelector {
     fn socket_stream_reader<'scheduler>(
         &'scheduler self,
         socket: &Self::Socket,
-    ) -> io::Result<
-        impl SocketStreamReader<Buffer = <Self::Pool as BufferPool>::Buffer>
-        + 'scheduler
-        + use<'scheduler>,
-    > {
+    ) -> io::Result<impl SocketStreamReader + 'scheduler + use<'scheduler>> {
         crate::io_uring_socket_stream_reader::IoUringSocketStreamReader::<false>::new(self, socket)
     }
     fn socket_stream_reader_with_pool<'scheduler>(
         &'scheduler self,
         socket: &Self::Socket,
         pool: Self::Pool,
-    ) -> io::Result<
-        impl SocketStreamReader<Buffer = <Self::Pool as BufferPool>::Buffer>
-        + 'scheduler
-        + use<'scheduler>,
-    > {
+    ) -> io::Result<impl SocketStreamReader + 'scheduler + use<'scheduler>> {
         crate::io_uring_socket_stream_reader::IoUringSocketStreamReader::<false>::new(self, socket)
             .map(|reader| reader.with_pool(pool))
     }
@@ -33,9 +25,7 @@ impl SocketPacketReading for IoUringSelector {
         &'scheduler self,
         socket: &Self::Socket,
     ) -> io::Result<
-        impl SocketPacketReader<
-            Message: SocketReceiveMessageMut<Payload = <Self::Pool as BufferPool>::Buffer>,
-        >
+        impl SocketPacketReader<Message: SocketReceiveMessageMut<Payload = base_scheduler::OwnedBuffer>>
         + 'scheduler
         + use<'scheduler>,
     > {
@@ -46,9 +36,7 @@ impl SocketPacketReading for IoUringSelector {
         socket: &Self::Socket,
         pool: Self::Pool,
     ) -> io::Result<
-        impl SocketPacketReader<
-            Message: SocketReceiveMessageMut<Payload = <Self::Pool as BufferPool>::Buffer>,
-        >
+        impl SocketPacketReader<Message: SocketReceiveMessageMut<Payload = base_scheduler::OwnedBuffer>>
         + 'scheduler
         + use<'scheduler>,
     > {
@@ -69,9 +57,7 @@ impl SocketStreamWriting for IoUringSelector {
         &'scheduler self,
         socket: &Self::Socket,
     ) -> io::Result<
-        impl SocketStreamWriter<Buffer = <Self::Pool as BufferPool>::Buffer>
-        + 'scheduler
-        + use<'scheduler>,
+        impl SocketStreamWriter<Buffer = base_scheduler::OwnedBuffer> + 'scheduler + use<'scheduler>,
     > {
         crate::io_uring_socket_stream_writer::IoUringSocketStreamWriter::new(self, socket)
     }

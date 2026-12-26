@@ -68,9 +68,9 @@ where
         token.cancel();
         assert!(waiting.await.is_err());
     }
-    let frozen = first.freeze();
-    let view = frozen.clone().slice(1..);
-    drop((frozen, second));
+    let shared = first.share();
+    let view = shared.range(1..);
+    drop((shared, second));
     writer.close().await.unwrap();
     scheduler
         .socket_shutdown(sender, Shutdown::Write)

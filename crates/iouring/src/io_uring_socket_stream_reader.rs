@@ -4,7 +4,7 @@
 use crate::Interest;
 use crate::{IoUringBufferPool, IoUringSelector, MonitorStorage};
 use base_scheduler::{
-    BufferPool, BufferPoolOptions, BufferPooling, Cancellation, OperationResult, ReceiveBuffer,
+    BufferPool, BufferPoolOptions, BufferPooling, Cancellation, OperationResult,
     SocketReceiveFlags, SocketReceiveResult, SocketStreamReader,
 };
 use base_scheduler_selector::NativeSocket;
@@ -83,9 +83,7 @@ impl<'a, const SUPPORT_OOB: bool> IoUringSocketStreamReader<'a, SUPPORT_OOB> {
 }
 
 impl<const SUPPORT_OOB: bool> SocketStreamReader for IoUringSocketStreamReader<'_, SUPPORT_OOB> {
-    type Buffer = <IoUringBufferPool as BufferPool>::Buffer;
-
-    fn with_oob_support<const OOB: bool>(self) -> impl SocketStreamReader<Buffer = Self::Buffer> {
+    fn with_oob_support<const OOB: bool>(self) -> impl SocketStreamReader {
         IoUringSocketStreamReader::<OOB> {
             scheduler: self.scheduler,
             operations: self.operations,
@@ -98,7 +96,10 @@ impl<const SUPPORT_OOB: bool> SocketStreamReader for IoUringSocketStreamReader<'
         }
     }
 
-    async fn read(&mut self, cancellation: &Cancellation) -> OperationResult<Option<Self::Buffer>> {
+    async fn read(
+        &mut self,
+        cancellation: &Cancellation,
+    ) -> OperationResult<Option<base_scheduler::OwnedBuffer>> {
         cancellation.check()?;
         if self.closed || self.eof {
             return Ok(None);
@@ -149,6 +150,8 @@ impl<const SUPPORT_OOB: bool> SocketStreamReader for IoUringSocketStreamReader<'
                         self.eof = true;
                         return Ok(None);
                     }
+                    // The backend never reports more bytes than it was given room for.
+                    debug_assert!(count <= buffer.len());
                     buffer.truncate(count);
                     return Ok(Some(buffer));
                 }

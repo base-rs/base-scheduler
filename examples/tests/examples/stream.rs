@@ -23,8 +23,7 @@ impl BufferPooling for FailedReaderFactory {
 }
 struct EmptyReader;
 impl SocketStreamReader for EmptyReader {
-    type Buffer = BufferLease;
-    async fn read(&mut self, _: &Cancellation) -> OperationResult<Option<Self::Buffer>> {
+    async fn read(&mut self, _: &Cancellation) -> OperationResult<Option<OwnedBuffer>> {
         Ok(None)
     }
     async fn read_into(&mut self, _: &mut [u8], _: &Cancellation) -> OperationResult<usize> {
@@ -147,10 +146,7 @@ fn stream_cleanup_allows_exclusive_close_after_cancellation_and_consumer_errors(
 }
 
 impl SocketStreamReading for FailedReaderFactory {
-    fn socket_stream_reader(
-        &self,
-        _: &(),
-    ) -> io::Result<impl SocketStreamReader<Buffer = BufferLease> + '_ + use<'_>> {
+    fn socket_stream_reader(&self, _: &()) -> io::Result<impl SocketStreamReader + '_ + use<'_>> {
         if self.0 {
             Err(io::ErrorKind::PermissionDenied.into())
         } else {
@@ -161,7 +157,7 @@ impl SocketStreamReading for FailedReaderFactory {
         &self,
         socket: &(),
         _: HeapBufferPool,
-    ) -> io::Result<impl SocketStreamReader<Buffer = BufferLease> + '_ + use<'_>> {
+    ) -> io::Result<impl SocketStreamReader + '_ + use<'_>> {
         self.socket_stream_reader(socket)
     }
 }
