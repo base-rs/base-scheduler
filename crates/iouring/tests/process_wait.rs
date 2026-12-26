@@ -3,33 +3,11 @@
 
 #![cfg(target_os = "linux")]
 
-use base_scheduler_iouring::{IoUringOptions, IoUringSelector};
+// A separate target rather than part of the `iouring` suite: the process-wait conformance cases re-run this test binary with `--exact process_child_fixture`, which matches only a test at the root of the binary.
 
-fn run(test: impl AsyncFnOnce(&IoUringSelector) + Send + 'static) {
-    let (done, completion) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = done.send(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-            || {
-                let (scheduler, driver) = IoUringSelector::new(IoUringOptions::default()).unwrap();
-                let driver = std::thread::spawn(move || driver.run());
-                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    futures_lite::future::block_on(test(&scheduler))
-                }));
-                futures_lite::future::block_on(scheduler.shutdown());
-                driver.join().unwrap().unwrap();
-                if let Err(payload) = outcome {
-                    std::panic::resume_unwind(payload);
-                }
-            },
-        )));
-    });
-    if let Err(payload) = completion
-        .recv_timeout(std::time::Duration::from_secs(20))
-        .expect("process-wait conformance deadline exceeded")
-    {
-        std::panic::resume_unwind(payload);
-    }
-}
+mod support;
+use support::run;
+
 base_scheduler_conformance::process_wait_tests!(run: run);
 
 #[test]

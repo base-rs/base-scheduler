@@ -1,6 +1,8 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
+// A target of its own rather than part of the `native` suite: these tests bound how late a timer fires while workers are blocked, so they run without the suite's other tests competing for the CPUs. They run in CI, so they cannot be gated with `#[ignore]` to share the suite.
+
 // Timers registered outside a worker must not depend on one particular worker returning from a long poll. Stall rescue fires them within about two milliseconds; `LATE` only distinguishes rescue from waiting for the hold, so loaded runners do not make these tests flaky.
 use base_scheduler::{Cancellation, Clock, Spawn, Timers};
 use base_scheduler_native::{NativeOptions, NativeScheduler, NativeTask};

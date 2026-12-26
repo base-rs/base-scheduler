@@ -1,7 +1,7 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-// Packet ECN on the multishot experiment: its reporting and payload capacity, over loopback. `tests/packet_ecn.rs` runs the conformance suite.
+// Packet ECN on the multishot experiment: its reporting and payload capacity, over loopback. `tests/iouring/packet_ecn.rs` runs the conformance suite.
 
 use crate::{IoUringOptions, IoUringSelector, RecvMsgMultishotOptions};
 use base_scheduler::{

@@ -1,6 +1,8 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
+// A separate target rather than part of the conformance suite: the process-wait assertions re-run this test binary with `--exact process_child_fixture`, which matches only a test at the root of the binary.
+
 mod support;
 
 use base_scheduler::{
