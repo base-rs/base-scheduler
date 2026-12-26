@@ -50,3 +50,6 @@ futures-lite = "2.6.1"
 
 [target."cfg(unix)".dev-dependencies]
 libc = "0.2"
+
+[patch.crates-io]
+base-buffer = { path = "../base-buffer-step3-impl" }

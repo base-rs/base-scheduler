@@ -17,7 +17,12 @@ impl IoUringBufferPool {
 // The slots behind the pool, for base-buffer's stream buffers and lists.
 impl Provider for IoUringBufferPool {
     #[inline]
-    fn slot_pool(&self) -> &SlotPool {
+    fn allocate(&self, payload: usize) -> Option<OwnedBuffer> {
+        self.0.allocate(payload)
+    }
+
+    #[inline]
+    fn slot_pool(&self) -> Option<&SlotPool> {
         self.0.slot_pool()
     }
 }
@@ -55,9 +60,9 @@ mod tests {
     #[test]
     fn the_pool_provides_its_slots() {
         let pool = IoUringBufferPool::new(BufferPoolOptions::new(1, 8)).unwrap();
-        let lease = pool.slot_pool().try_acquire().unwrap();
+        let segment = pool.allocate(8).unwrap();
         assert!(pool.try_acquire().is_none());
-        drop(lease);
+        drop(segment);
         assert!(pool.try_acquire().is_some());
     }
 }

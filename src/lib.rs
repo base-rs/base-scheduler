@@ -162,7 +162,8 @@ pub use allocation_mode::AllocationMode;
 // The owned-I/O traits and pool storage, defined in base-buffer.
 pub use base_buffer::{
     BufferLease, BufferPoolOptions, BufferPoolOptionsError, BufferSlice, IoBuf, IoBufMut,
-    IoBufSequence, IoBufSequenceMut, Provider, ReceiveBuffer, SharedLease, SlotPool,
+    IoBufSequence, IoBufSequenceMut, OwnedBuffer, Provider, ReceiveBuffer, Reserve, SharedLease,
+    SlotPool,
 };
 pub use blocking::Blocking;
 pub use blocking_error::BlockingError;

@@ -398,11 +398,11 @@ fn forgetting_a_frozen_view_never_recycles_its_slot() {
 fn the_pool_provides_its_slots() {
     use base_scheduler::Provider;
     let pool = HeapBufferPool::new(1, 8).unwrap();
-    let slots = pool.slot_pool();
-    assert_eq!((slots.capacity(), slots.buffer_size()), (1, 8));
-    let lease = slots.try_acquire().unwrap();
-    assert!(pool.try_acquire().is_none());
-    drop(lease);
+    assert!(pool.allocate(9).is_none());
+    let segment = pool.allocate(8).unwrap();
+    assert_eq!((segment.len(), segment.tailroom()), (0, 8));
+    assert!(pool.try_acquire().is_none() && pool.allocate(1).is_none());
+    drop(segment);
     assert!(pool.try_acquire().is_some());
 }
 

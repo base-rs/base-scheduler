@@ -1,7 +1,9 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-use crate::{BufferLease, BufferPoolOptions, Cancellation, Cancelled, Provider, SlotPool};
+use crate::{
+    BufferLease, BufferPoolOptions, Cancellation, Cancelled, OwnedBuffer, Provider, SlotPool,
+};
 use std::{
     future::{Future, poll_fn},
     io,
@@ -73,9 +75,15 @@ impl HeapBufferPool {
 }
 
 impl Provider for HeapBufferPool {
+    /// A free slot, as [`SlotPool`] provides one: when the payload fits, without waiting.
     #[inline]
-    fn slot_pool(&self) -> &SlotPool {
-        &self.0
+    fn allocate(&self, payload: usize) -> Option<OwnedBuffer> {
+        self.0.allocate(payload)
+    }
+
+    #[inline]
+    fn slot_pool(&self) -> Option<&SlotPool> {
+        Some(&self.0)
     }
 }
 
