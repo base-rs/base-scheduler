@@ -481,14 +481,13 @@ fn a_pool_wake_can_drop_another_pending_acquire_of_the_same_pool() {
         let woken = pending(&pool, &cancellation, &waker);
         *other.lock().unwrap() = Some(pending(&pool, &cancellation, Waker::noop()));
         drop(held);
-        assert!(
-            other.lock().unwrap().is_none(),
-            "the pool's wake ran within the return and dropped the other acquire"
-        );
-        sender.send(block_on(woken).is_ok()).unwrap();
+        // The wake ran within the return, dropping the other acquisition.
+        let dropped = other.lock().unwrap().is_none();
+        sender.send((dropped, block_on(woken).is_ok())).unwrap();
     });
-    let acquired = receiver
+    let (dropped, acquired) = receiver
         .recv_timeout(Duration::from_secs(60))
         .expect("the pool's wake hung");
+    assert!(dropped, "the pool's wake did not run within the return");
     assert!(acquired);
 }
