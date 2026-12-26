@@ -26,10 +26,10 @@ fn wakes(counting: &Counting) -> usize {
     counting.0.load(Ordering::Relaxed)
 }
 
-type Waiting<'a> = Pin<Box<Wait<'a, (), Box<dyn Fn() -> bool + Send + Sync + 'a>>>>;
+type Waiting<'a> = Pin<Box<Wait<'a, Box<dyn Fn() -> bool + Send + Sync + 'a>>>>;
 
 // A wait on `event` for `holds`.
-fn wait<'a>(event: &'a Event<()>, holds: &'a AtomicBool) -> Waiting<'a> {
+fn wait<'a>(event: &'a Event, holds: &'a AtomicBool) -> Waiting<'a> {
     Box::pin(event.wait(Box::new(|| holds.load(Ordering::SeqCst))))
 }
 
@@ -38,9 +38,9 @@ fn poll(wait: &mut Waiting<'_>, waker: &Waker) -> Poll<()> {
 }
 
 // Make the condition hold, then notify, as a signal's transition does.
-fn hold(event: &Event<()>, holds: &AtomicBool) {
+fn hold(event: &Event, holds: &AtomicBool) {
     holds.store(true, Ordering::SeqCst);
-    event.notify(|_| ());
+    event.notify();
 }
 
 fn node(wait: &Waiting<'_>) -> *mut Node {
@@ -48,11 +48,11 @@ fn node(wait: &Waiting<'_>) -> *mut Node {
 }
 
 // The listed nodes, front to back, by their places in `nodes`.
-fn order(event: &Event<()>, nodes: &[*mut Node]) -> Vec<usize> {
-    let inner = event.lock();
+fn order(event: &Event, nodes: &[*mut Node]) -> Vec<usize> {
+    let waits = event.lock();
     let mut order = Vec::new();
     let mut previous = None;
-    let mut next = inner.waits.head;
+    let mut next = waits.head;
     while let Some(node) = next {
         // SAFETY: The lock is held and listed nodes are alive.
         unsafe {
@@ -62,21 +62,31 @@ fn order(event: &Event<()>, nodes: &[*mut Node]) -> Vec<usize> {
             next = (*node.as_ptr()).next;
         }
     }
+    assert_eq!(waits.tail, previous);
     order
 }
 
+// Counts its wakes, recording each in a shared order.
+struct Ordered(usize, Arc<std::sync::Mutex<Vec<usize>>>);
+
+impl Wake for Ordered {
+    fn wake(self: Arc<Self>) {
+        self.1.lock().unwrap().push(self.0);
+    }
+}
+
 #[test]
-fn waits_join_at_the_front_and_leave_from_any_place() {
+fn waits_join_at_the_back_and_leave_from_any_place() {
     let (event, holds) = (Event::default(), AtomicBool::new(false));
     let mut waits: Vec<_> = (0..4).map(|_| wait(&event, &holds)).collect();
     let nodes: Vec<_> = waits.iter().map(node).collect();
     for waiting in &mut waits {
         assert!(poll(waiting, Waker::noop()).is_pending());
     }
-    assert_eq!(order(&event, &nodes), [3, 2, 1, 0]);
+    assert_eq!(order(&event, &nodes), [0, 1, 2, 3]);
     let mut waits: Vec<_> = waits.into_iter().map(Some).collect();
     // The middle, the back, the front, then the only one.
-    for (leaving, left) in [(1, [3, 2, 0].as_slice()), (0, &[3, 2]), (3, &[2]), (2, &[])] {
+    for (leaving, left) in [(1, [0, 2, 3].as_slice()), (3, &[0, 2]), (0, &[2]), (2, &[])] {
         drop(waits[leaving].take());
         assert_eq!(order(&event, &nodes), left);
     }
@@ -94,7 +104,7 @@ fn a_notification_wakes_every_wait_a_batch_at_a_time_and_each_sees_it() {
     }
     // A notification before the condition holds, which a signal never makes,
     // wakes each wait, which waits again when polled.
-    assert_eq!(event.notify(|()| 7), 7);
+    event.notify();
     assert!(wakers.iter().all(|(counting, _)| wakes(counting) == 1));
     assert!(event.is_empty());
     for (waiting, (_, waker)) in waits.iter_mut().zip(&wakers) {
@@ -133,38 +143,41 @@ fn a_wake_can_drop_waits_taken_with_it_and_waits_still_listed() {
         let mut waits = waits.lock().unwrap();
         assert!(poll(waits[index].as_mut().unwrap(), waker).is_pending());
     }
-    // The list is newest first, so the first batch is the newer half. Its
-    // first wake, of the oldest of them, drops the newest wait, woken
-    // with it, and the oldest wait, still listed behind it.
+    // The first batch is the older half. Its first wake, of the oldest wait,
+    // drops the newest of the batch, taken with it but not yet woken, and the
+    // newest wait, still listed behind it.
     let dropping = Waker::from(Arc::new(Dropping(&waits as *const _ as usize)));
     struct Dropping(usize);
     impl Wake for Dropping {
         fn wake(self: Arc<Self>) {
             // SAFETY: The waits outlive the notification that wakes this.
             let waits = unsafe { &*(self.0 as *const std::sync::Mutex<Vec<Option<Waiting<'_>>>>) };
-            let (newest, oldest) = {
+            let (taken, listed) = {
                 let mut waits = waits.lock().unwrap();
                 let count = waits.len();
-                (waits[count - 1].take(), waits[0].take())
+                (waits[BATCH - 1].take(), waits[count - 1].take())
             };
-            drop((newest, oldest));
+            drop((taken, listed));
         }
     }
     {
         let mut waits = waits.lock().unwrap();
-        assert!(poll(waits[BATCH].as_mut().unwrap(), &dropping).is_pending());
+        assert!(poll(waits[0].as_mut().unwrap(), &dropping).is_pending());
     }
     hold(&event, &holds);
     assert!(event.is_empty());
     for (index, (counting, _)) in wakers.iter().enumerate() {
         let expected = match index {
-            0 | BATCH => 0,
+            // The taken wait's waker is still woken, with its batch.
+            0 => 0,
+            index if index == count - 1 => 0,
             _ => 1,
         };
         assert_eq!(wakes(counting), expected, "wait {index}");
     }
-    // The dropped waits released their wakers.
-    assert_eq!(Arc::strong_count(&wakers[0].0), 2);
+    // The dropped waits released their wakers: the taken one's when its batch
+    // was woken, the listed one's when it was dropped.
+    assert_eq!(Arc::strong_count(&wakers[BATCH - 1].0), 2);
     assert_eq!(Arc::strong_count(&wakers[count - 1].0), 2);
 }
 
@@ -185,7 +198,7 @@ fn a_wait_polled_through_another_waker_wakes_that_one() {
     assert_eq!(Arc::strong_count(&first), 3);
     assert!(poll(&mut waiting, &second_waker).is_pending());
     assert_eq!(Arc::strong_count(&first), 2);
-    assert_eq!(order(&event, &nodes), [1, 0]);
+    assert_eq!(order(&event, &nodes), [0, 1]);
     hold(&event, &holds);
     assert_eq!((wakes(&first), wakes(&second)), (0, 1));
     assert!(poll(&mut waiting, &second_waker).is_ready());
@@ -208,7 +221,7 @@ fn dropping_a_listed_wait_releases_its_waker() {
 // What a waker's clone does, standing in for a transition on another thread
 // while a wait clones the waker outside the lock.
 struct Cloning<'a> {
-    event: &'a Event<()>,
+    event: &'a Event,
     holds: &'a AtomicBool,
     // Whether the transition is notified, or only made.
     notify: bool,
@@ -222,7 +235,7 @@ fn cloning(cloning: &Cloning<'_>) -> Waker {
         let cloning = unsafe { &*data.cast::<Cloning<'_>>() };
         cloning.holds.store(true, Ordering::SeqCst);
         if cloning.notify {
-            cloning.event.notify(|_| ());
+            cloning.event.notify();
         }
         let vtable = if cloning.panicking {
             &PANICKING
@@ -334,9 +347,10 @@ fn a_waker_panicking_when_replaced_leaves_the_wait_listed_with_its_new_one() {
     assert!(poll(&mut waiting, &waker).is_ready());
 }
 
-// A waker that panics during a notification drops the rest of its batch
-// unwoken and leaves the waits behind it listed; every wait can still be
-// dropped, and the list ends empty.
+// A waker that panics during a notification still has the rest of its batch
+// woken, as is a second that panics with it, and leaves the waits behind it
+// listed for the next notification; every wait can still be dropped, and the
+// list ends empty.
 #[test]
 fn a_waker_panicking_during_a_notification_leaves_the_list_intact() {
     struct Panicking;
@@ -352,17 +366,23 @@ fn a_waker_panicking_during_a_notification_leaves_the_list_intact() {
     for (waiting, (_, waker)) in waits.iter_mut().zip(&wakers) {
         assert!(poll(waiting, waker).is_pending());
     }
-    // The first batch is the newer half; this one is woken in its middle.
+    // The first batch is the older half; these are woken in its middle.
     let panicking = Waker::from(Arc::new(Panicking));
-    assert!(poll(&mut waits[BATCH + BATCH / 2], &panicking).is_pending());
+    for index in [BATCH / 2, BATCH / 2 + 2] {
+        assert!(poll(&mut waits[index], &panicking).is_pending());
+    }
     let panic = catch_unwind(AssertUnwindSafe(|| hold(&event, &holds)));
     assert!(panic.is_err());
-    assert_eq!(
-        order(&event, &waits.iter().map(node).collect::<Vec<_>>()).len(),
-        BATCH
-    );
+    let nodes: Vec<_> = waits.iter().map(node).collect();
+    assert_eq!(order(&event, &nodes), (BATCH..count).collect::<Vec<_>>());
+    for (index, (counting, _)) in wakers.iter().enumerate() {
+        let expected = usize::from(index < BATCH && index != BATCH / 2 && index != BATCH / 2 + 2);
+        assert_eq!(wakes(counting), expected, "wait {index}");
+    }
+    // The waits behind it are woken by the next notification.
+    event.notify();
     let woken = wakers.iter().filter(|(counting, _)| wakes(counting) == 1);
-    assert_eq!(woken.count(), BATCH / 2);
+    assert_eq!(woken.count(), count - 2);
     drop(waits);
     assert!(event.is_empty());
     // Every waker the notification took and did not wake was dropped.
@@ -376,6 +396,21 @@ fn a_waker_panicking_during_a_notification_leaves_the_list_intact() {
 #[test]
 fn waits_are_send_and_sync() {
     fn send_and_sync<T: Send + Sync>(_: &T) {}
-    let (event, holds) = (Event::<()>::default(), AtomicBool::new(false));
+    let (event, holds) = (Event::default(), AtomicBool::new(false));
     send_and_sync(&event.wait(|| holds.load(Ordering::SeqCst)));
+}
+
+// A notification wakes the waits in the order they joined, across batches.
+#[test]
+fn a_notification_wakes_waits_in_the_order_they_joined() {
+    let (event, holds) = (Event::default(), AtomicBool::new(false));
+    let count = BATCH * 2 + 3;
+    let woken = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut waits: Vec<_> = (0..count).map(|_| wait(&event, &holds)).collect();
+    for (index, waiting) in waits.iter_mut().enumerate() {
+        let waker = Waker::from(Arc::new(Ordered(index, woken.clone())));
+        assert!(poll(waiting, &waker).is_pending());
+    }
+    hold(&event, &holds);
+    assert_eq!(*woken.lock().unwrap(), (0..count).collect::<Vec<_>>());
 }

@@ -180,7 +180,7 @@ Files are opened only through `FileOpen`. Importing native file descriptors or h
 | `deadline` | `() → Option<Instant>` | The deadline of the stop this signal follows, if any. A deferred child reports only a stop requested of itself. |
 | `is_cancelled`, `check` | `() → bool` / `Result<(), Cancelled>` | Observe the persistent request. Dropping a token never requests cancellation. |
 | `is_never` | `() → bool` | Whether this signal can never be cancelled, allowing backends to omit cancellation registration. Children of `never` are independently cancellable. |
-| `cancelled` | `() → ()` asynchronously | Wait for notification, including a stop the signal follows; dropping the wait removes its listener only. A watched signal's wait uses its watch. |
+| `cancelled` | `() → ()` asynchronously | Wait for notification, including a stop the signal follows; dropping the wait removes its registration only. A watched signal's wait uses its watch. |
 | `stop_requested` | `() → ()` asynchronously | `cancelled`, except on a deferred child, where it is ready once the child or an ancestor it defers is asked to stop, while the child stays uncancelled. |
 | `enforce_deadline` | `(&impl Clock) → ()` asynchronously | Force the signal at its stop's deadline on the owner's clock, following earlier deadlines, and return once it is cancelled by anyone. |
 | `watch` | `&Cancellation → Cancellation` | The same signal, whose waits share one registration with the first task that waits; that task's later waits take no lock and allocate nothing, and other tasks' waits are still woken. Clones and children are plain; a watch of `never` is `never`. Call it once in the task that waits. |

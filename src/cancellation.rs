@@ -22,9 +22,8 @@ struct Node {
     state: AtomicU8,
     // Whether this node ignores its ancestors' stop requests, following only forcing.
     deferred: bool,
-    // The waits for this node to stop or be forced, which a stop or forcing
-    // wakes, sharing their lock with the watches made from this node's signals.
-    event: Event<Slots<Arc<Watch>>>,
+    // The waits for this node to stop or be forced, which a stop or forcing wakes.
+    event: Event,
     // What only a stop needs, allocated when the node first stops or deferred
     // work first waits for one, so that signals never stopped stay small.
     stop: OnceLock<Box<Stop>>,
@@ -35,6 +34,8 @@ struct Node {
     // This node's slot in its parent's children.
     index: usize,
     children: Mutex<Children>,
+    // The watches made from this node's signals, which cancelling wakes.
+    watches: Mutex<Slots<Arc<Watch>>>,
 }
 
 // Weak child registrations, addressed by a slot each child records.
@@ -73,18 +74,21 @@ struct Stop {
     // The deadline of the stop this node was asked for, changed under the family lock.
     deadline: Mutex<Option<Instant>>,
     // The `stop_requested` waits of a deferred node, woken when a stop reaches
-    // it, its own or an ancestor's, and when it is forced. They share their lock
-    // with the wakers of `enforce_deadline` calls, woken outside every lock when
-    // the node stops, its deadline moves earlier, or it is forced, which are not
+    // it, its own or an ancestor's, and when it is forced.
+    event: Event,
+    // The wakers of `enforce_deadline` calls, woken outside every lock when the
+    // node stops, its deadline moves earlier, or it is forced. They are not
     // listed waits, since a deadline moving earlier wakes them again.
     // Each call keeps a slot, which it removes when its future is dropped; a woken
     // slot is empty until the call registers again.
-    event: Event<Slots<Option<Waker>>>,
+    enforcers: Mutex<Slots<Option<Waker>>>,
 }
 
 impl Stop {
-    fn enforcers(&self) -> event::Registrations<'_, Slots<Option<Waker>>> {
-        self.event.registrations()
+    fn enforcers(&self) -> MutexGuard<'_, Slots<Option<Waker>>> {
+        self.enforcers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -153,6 +157,7 @@ impl Node {
             parent,
             index,
             children: Mutex::new(Children::default()),
+            watches: Mutex::new(Slots::default()),
         }
     }
 
@@ -238,7 +243,7 @@ impl Node {
     // Wake deferred work waiting for a stop to reach this node, if any waits.
     fn notify_stop(&self) {
         if let Some(stop) = self.stop.get() {
-            stop.event.notify(|_| ());
+            stop.event.notify();
         }
     }
 
@@ -268,17 +273,19 @@ impl Node {
 
     // Wake every wait for this node's cancellation, and its watches.
     fn notify(&self) {
-        let watches: Vec<Waker> = self.event.notify(|watches| {
-            watches
-                .slots
-                .iter()
-                .flatten()
-                .flat_map(|watch| watch.take())
-                .collect()
-        });
+        self.event.notify();
         self.notify_stop();
         self.wake_enforcers();
-        watches.into_iter().for_each(Waker::wake);
+        let wakers: Vec<Waker> = self
+            .watches
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .slots
+            .iter()
+            .flatten()
+            .flat_map(|watch| watch.take())
+            .collect();
+        wakers.into_iter().for_each(Waker::wake);
     }
 }
 
@@ -307,8 +314,9 @@ thread_local! {
 // that notifies again, as by forcing the stop that woke it, has its notifications
 // queued on this thread and delivered after the delivery in progress, so that
 // delivery never nests however wakes chain, and a call made within a wake returns
-// before its own waiters are woken. A waker that panics during delivery loses the
-// wakes its event had not yet made, and the notifications queued behind it. Once
+// before its own waiters are woken. A waker that panics during delivery leaves the
+// waits its event had not yet taken listed, for its next notification, and loses
+// the notifications queued behind it. Once
 // this thread's queue has been destroyed, as when a thread-local destructor
 // cancels a signal at thread exit, notifications are delivered directly, nested in
 // the delivery that made them.
@@ -423,7 +431,10 @@ impl Clone for Cancellation {
 impl Drop for Cancellation {
     fn drop(&mut self) {
         if let (Some(node), Some(watch)) = (&self.node, &self.watch) {
-            node.event.registrations().remove(watch.slot);
+            node.watches
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(watch.slot);
         }
     }
 }
@@ -538,7 +549,7 @@ impl Cancellation {
         let Some(node) = &self.node else {
             return Self::never();
         };
-        let mut watches = node.event.registrations();
+        let mut watches = node.watches.lock().unwrap_or_else(PoisonError::into_inner);
         let mut watch = None;
         watches.insert(|slot| {
             let created = Arc::new(Watch {
@@ -707,7 +718,7 @@ impl Cancellation {
         node.event.wait(|| !node.is_active()).await;
     }
 
-    /// Wait until a stop is requested of this signal or, for a [deferred child](Self::deferred_child), of an ancestor it defers, or until it is cancelled. On any other signal this is [`cancelled`](Self::cancelled). On a deferred child it lets work that must finish, but never does by itself, wind down when asked, while the child stays uncancelled until the stop is forced. A deferred child's wait registers its own listener, even when watched, and its first wait allocates the child's stop state.
+    /// Wait until a stop is requested of this signal or, for a [deferred child](Self::deferred_child), of an ancestor it defers, or until it is cancelled. On any other signal this is [`cancelled`](Self::cancelled). On a deferred child it lets work that must finish, but never does by itself, wind down when asked, while the child stays uncancelled until the stop is forced. A deferred child's wait registers on the child's own list, even when watched, and its first wait allocates the child's stop state.
     ///
     /// ```
     /// use base_scheduler::Cancellation;

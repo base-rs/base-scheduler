@@ -6,14 +6,14 @@
 // runs on a thread with a deadline, so a wake that takes a lock still held by
 // the delivery, and hangs, fails the test.
 
-use base_scheduler::{Cancellation, HeapBufferPool};
+use base_scheduler::{Cancellation, Clock, HeapBufferPool, OperationResult};
 use futures_lite::future::block_on;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Mutex, mpsc};
-use std::task::{Context, Wake, Waker};
-use std::time::Duration;
+use std::task::{Context, RawWaker, RawWakerVTable, Wake, Waker};
+use std::time::{Duration, Instant};
 
 type Waiting<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 
@@ -229,4 +229,176 @@ fn two_threads_delivering_two_signals_can_each_drop_a_wait_on_the_other() {
         assert!(others.iter().all(|other| other.lock().unwrap().is_none()));
         woken.into_iter().for_each(block_on);
     });
+}
+
+// A clock whose sleeps never end; `enforce_deadline` sleeps only with a deadline.
+struct Unused;
+
+impl Clock for Unused {
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+
+    fn sleep_until(
+        &self,
+        _: Instant,
+        _: &Cancellation,
+    ) -> impl Future<Output = OperationResult<()>> + Send {
+        std::future::pending()
+    }
+}
+
+// A waker that drops a pending future when woken or when its last clone is dropped.
+struct DropsWhenDropped(Mutex<Option<Waiting<()>>>);
+
+impl Wake for DropsWhenDropped {
+    fn wake(self: Arc<Self>) {
+        drop(self.0.lock().unwrap().take());
+    }
+}
+
+impl Drop for DropsWhenDropped {
+    fn drop(&mut self) {
+        drop(self.0.lock().unwrap().take());
+    }
+}
+
+// An `enforce_deadline` call polled through another waker drops the waker it
+// replaces, which drops a deferred child's `stop_requested` wait: the call's
+// registration and the wait's list have separate locks.
+#[test]
+fn an_enforcer_waker_dropped_when_replaced_can_drop_a_stop_wait() {
+    within_a_minute(|| {
+        let root = Cancellation::new();
+        let deferred = root.deferred_child();
+        let waiting = pending(stop_requested(&deferred), Waker::noop());
+        let mut enforcing: Waiting<()> = {
+            let deferred = deferred.clone();
+            Box::pin(async move { deferred.enforce_deadline(&Unused).await })
+        };
+        let dropping = Waker::from(Arc::new(DropsWhenDropped(Mutex::new(Some(waiting)))));
+        enforcing = pending(enforcing, &dropping);
+        drop(dropping);
+        drop(pending(enforcing, Waker::noop()));
+    });
+}
+
+// A waker cloned under a watch's lock, as its first wait registers, lets another
+// thread cancel the signal, then drops a plain wait on it: the cancelling thread
+// releases the signal's list before it takes the watch's wakers.
+#[test]
+fn a_watch_waker_clone_can_drop_a_wait_while_another_thread_cancels() {
+    struct Hook {
+        cancel: Mutex<Option<mpsc::Sender<()>>>,
+        waiting: Mutex<Option<Waiting<()>>>,
+    }
+    static HOOK: Mutex<Option<Arc<Hook>>> = Mutex::new(None);
+    unsafe fn clone(_: *const ()) -> RawWaker {
+        let hook = HOOK.lock().unwrap().clone().unwrap();
+        if let Some(cancel) = hook.cancel.lock().unwrap().take() {
+            cancel.send(()).unwrap();
+            // Long enough for the cancel to reach the watch's lock, if the test
+            // is to show anything; never long enough to fail it.
+            std::thread::sleep(Duration::from_millis(100));
+            drop(hook.waiting.lock().unwrap().take());
+        }
+        RawWaker::new(std::ptr::null(), &VTABLE)
+    }
+    unsafe fn ignore(_: *const ()) {}
+    static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, ignore, ignore, ignore);
+    within_a_minute(|| {
+        let signal = Cancellation::new();
+        let (cancel, cancelling) = mpsc::channel();
+        *HOOK.lock().unwrap() = Some(Arc::new(Hook {
+            cancel: Mutex::new(Some(cancel)),
+            waiting: Mutex::new(Some(pending(cancelled(&signal), Waker::noop()))),
+        }));
+        let watched = signal.watch();
+        let canceller = std::thread::spawn(move || {
+            cancelling.recv().unwrap();
+            signal.cancel();
+        });
+        // SAFETY: The vtable's functions ignore the data.
+        let waker = unsafe { Waker::new(std::ptr::null(), &VTABLE) };
+        let _ = watched.poll_watched(&mut Context::from_waker(&waker));
+        canceller.join().unwrap();
+        assert!(
+            HOOK.lock()
+                .unwrap()
+                .take()
+                .unwrap()
+                .waiting
+                .lock()
+                .unwrap()
+                .is_none()
+        );
+    });
+}
+
+// Counts its wakes.
+struct Counting(AtomicUsize);
+
+impl Wake for Counting {
+    fn wake(self: Arc<Self>) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+struct Panicking;
+
+impl Wake for Panicking {
+    fn wake(self: Arc<Self>) {
+        panic!("the waker woke");
+    }
+}
+
+// A waker that panics while a stop is delivered still has the waits taken with
+// it woken, and forcing the signal then wakes its watch, which the panic left.
+#[test]
+fn a_waker_panicking_during_a_stop_leaves_the_rest_woken_or_listed() {
+    let root = Cancellation::new();
+    let counts: Vec<_> = (0..3)
+        .map(|_| Arc::new(Counting(AtomicUsize::new(0))))
+        .collect();
+    let mut waits = vec![pending(cancelled(&root), &Waker::from(Arc::new(Panicking)))];
+    for count in &counts[1..] {
+        waits.push(pending(cancelled(&root), &Waker::from(count.clone())));
+    }
+    let watched = root.watch();
+    let watch = Arc::new(Counting(AtomicUsize::new(0)));
+    let watching: Waiting<()> = Box::pin(async move { watched.cancelled().await });
+    let _watching = pending(watching, &Waker::from(watch.clone()));
+    let stop = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| root.cancel_by(None)));
+    assert!(stop.is_err());
+    let wakes = |count: &Counting| count.0.load(Ordering::SeqCst);
+    assert!(counts[1..].iter().all(|count| wakes(count) == 1));
+    assert_eq!(wakes(&watch), 0);
+    root.cancel();
+    assert!(counts[1..].iter().all(|count| wakes(count) == 1));
+    assert_eq!(wakes(&watch), 1);
+}
+
+// Records the order of its wakes.
+struct Ordered(usize, Arc<Mutex<Vec<usize>>>);
+
+impl Wake for Ordered {
+    fn wake(self: Arc<Self>) {
+        self.1.lock().unwrap().push(self.0);
+    }
+}
+
+// A signal wakes its waits in the order they started waiting, however many.
+#[test]
+fn a_signal_wakes_its_waits_in_the_order_they_waited() {
+    let root = Cancellation::new();
+    let woken = Arc::new(Mutex::new(Vec::new()));
+    let waits: Vec<_> = (0..100)
+        .map(|index| {
+            let waker = Waker::from(Arc::new(Ordered(index, woken.clone())));
+            pending(cancelled(&root), &waker)
+        })
+        .collect();
+    root.cancel();
+    assert_eq!(*woken.lock().unwrap(), (0..100).collect::<Vec<_>>());
+    drop(waits);
 }
