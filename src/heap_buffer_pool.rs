@@ -13,7 +13,7 @@ use std::{
 ///
 /// Pools may be shared across connections and file pipelines. Exhaustion waits with cancellation instead of growing the pool. Retained views count against capacity. This portable implementation of `BufferPool` uses a heap allocation. Backends may supply another pool implementation with the same ownership contract.
 ///
-/// Pool waiters are woken while the pool holds their list, so a waker the pool wakes only schedules its task: within `wake`, it returns no slot of the same pool and neither polls nor drops a pending `acquire` of it, any of which would take the list again and never return. Leases are dropped in task context, never in an interrupt handler, as base-buffer's [`SlotPool`] states.
+/// The pool wakes its waiters after releasing their list, as base-buffer's [`SlotPool`] does, so a waker the pool wakes may return a slot of the same pool, or poll or drop a pending `acquire` of it, within `wake`. A waker a [`Cancellation`] wakes may not do all of that: a signal wakes its waiters while holding their list, so within that `wake` it neither polls nor drops a pending `acquire`, or any other wait, on the same signal, either of which would take the list again and never return; operations on signals, such as `cancel`, are queued and stay free to call. Leases are dropped in task context, never in an interrupt handler, as base-buffer's [`SlotPool`] states.
 #[derive(Clone)]
 pub struct HeapBufferPool(SlotPool);
 

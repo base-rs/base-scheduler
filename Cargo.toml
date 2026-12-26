@@ -38,7 +38,7 @@ notes-exclude = ["benchmarks", "design", "performance", "results.md"]
 reviewers = ["base-rs/maintainers"]
 
 [dependencies]
-base-buffer = "0.4"
+base-buffer = "0.4.1"
 event-listener = "5.4.2"
 
 [lints.rust]
