@@ -40,6 +40,15 @@ Prepare a release from a clean checkout of `main` with `cargo bake cargo:release
 
 See [releases.md](releases.md) for the full release history.
 
+### v0.8.1
+
+- Require base-buffer 0.4.1, whose pool wakes its waiters after releasing their list, and narrow the waker rule to waits on a cancellation signal's event. ([#187](https://github.com/base-rs/base-scheduler/pull/187))
+- Spare an affine Native worker's wakes for a watcher while an idle worker watches it, bounding each watcher's park by half the stall threshold. ([#186](https://github.com/base-rs/base-scheduler/pull/186))
+- Find Native's idle workers by their sleeping flags rather than keeping a shared count of them. ([#185](https://github.com/base-rs/base-scheduler/pull/185))
+- Keep each Native worker's sleeping flag apart from the flags other workers search, and wake only workers that are sleeping. ([#184](https://github.com/base-rs/base-scheduler/pull/184))
+- Let a selector worker declare itself affine, so that Native keeps the tasks its turns wake on its worker unless that worker stalls. ([#183](https://github.com/base-rs/base-scheduler/pull/183))
+- Build Native and the selector lifecycle traits without the readiness selector, so that a selector from another crate can drive Native on targets such as Hermit. ([#182](https://github.com/base-rs/base-scheduler/pull/182))
+
 ### v0.8.0
 
 **Breaking changes**
@@ -73,12 +82,6 @@ See [releases.md](releases.md) for the full release history.
 **Changes**
 
 - Rename numeric bounds and abbreviated names for 0.7, configure the blocking pools by blocking_operation_thread_count and blocking_operation_queue_length_limit with first-in-first-out admission, and remove the Placement alias. ([#171](https://github.com/base-rs/base-scheduler/pull/171))
-
-### v0.6.8
-
-- Let a pool lease freeze the front of its range as a view and keep writing after it, so that a reader can hand out pool data without copying while it reuses the rest of the slot. ([#168](https://github.com/base-rs/base-scheduler/pull/168))
-- Update bake to 0.30 and bake-cargo to 0.14. ([#166](https://github.com/base-rs/base-scheduler/pull/166))
-- Update the lockfile away from the yanked serde 1.0.229 and pin-project-lite 0.2.17 releases. ([#165](https://github.com/base-rs/base-scheduler/pull/165))
 
 <!-- bake-readme:releases:end -->
 
