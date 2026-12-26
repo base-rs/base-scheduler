@@ -414,3 +414,37 @@ fn a_notification_wakes_waits_in_the_order_they_joined() {
     hold(&event, &holds);
     assert_eq!(*woken.lock().unwrap(), (0..count).collect::<Vec<_>>());
 }
+
+// A waker that panics, during the unwind of another's panic, with a payload
+// whose drop panics too: the batch drops both payloads, and wakes the rest.
+#[test]
+fn a_panic_payload_whose_drop_panics_neither_aborts_nor_leaks() {
+    struct Bomb;
+    impl Drop for Bomb {
+        fn drop(&mut self) {
+            panic!("the payload dropped");
+        }
+    }
+    struct Throws;
+    impl Wake for Throws {
+        fn wake(self: Arc<Self>) {
+            std::panic::panic_any(Bomb);
+        }
+    }
+    struct Panicking;
+    impl Wake for Panicking {
+        fn wake(self: Arc<Self>) {
+            panic!("the waker woke");
+        }
+    }
+    let (event, holds) = (Event::default(), AtomicBool::new(false));
+    let (counting, waker) = counting();
+    let mut waits: Vec<_> = (0..3).map(|_| wait(&event, &holds)).collect();
+    assert!(poll(&mut waits[0], &Waker::from(Arc::new(Panicking))).is_pending());
+    assert!(poll(&mut waits[1], &Waker::from(Arc::new(Throws))).is_pending());
+    assert!(poll(&mut waits[2], &waker).is_pending());
+    let panic = catch_unwind(AssertUnwindSafe(|| hold(&event, &holds)));
+    assert!(panic.is_err());
+    assert_eq!(wakes(&counting), 1);
+    assert_eq!(Arc::strong_count(&counting), 2);
+}
