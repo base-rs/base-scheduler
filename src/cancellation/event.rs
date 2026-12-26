@@ -24,9 +24,21 @@ use std::ptr::NonNull;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll, Waker};
 
-#[derive(Default)]
 pub(super) struct Event {
     waits: Mutex<List>,
+}
+
+impl Default for Event {
+    // Locked once during setup, rather than by the first wait: on some
+    // platforms, such as macOS, a mutex allocates its storage when first
+    // locked, and a wait allocates nothing.
+    fn default() -> Self {
+        let event = Self {
+            waits: Mutex::default(),
+        };
+        drop(event.lock());
+        event
+    }
 }
 
 // The listed waits, oldest first, woken in the order they joined.
