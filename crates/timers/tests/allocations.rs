@@ -1,6 +1,8 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
+// A target of its own: it installs a counting `#[global_allocator]`, which would apply to every test in a shared binary.
+
 use base_scheduler_timers::Timers;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;

@@ -3,6 +3,8 @@
 
 #![cfg(target_os = "linux")]
 
+// A target of its own rather than part of the `iouring` suite: this test bounds how late a timer fires while the only worker is blocked, so it runs without the suite's other tests competing for the CPUs. It runs in CI, so it cannot be gated with `#[ignore]` to share the suite.
+
 // Native stall rescue does not yet reach in-flight io_uring operations. Under single-issuer deferred task running only the owning worker may reap its ring, so they wait for it (option 1 in `design/stall-rescue.md`). Timers on that worker are still rescued.
 
 use base_scheduler::*;

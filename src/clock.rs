@@ -108,7 +108,7 @@ pub trait Clock: Send + Sync {
 }
 
 // Shared by `Clock::timeout` and `Clock::timeout_local`; the result is `Send` exactly when the operation is, since `Clock` is `Sync` and its sleep future is `Send`.
-// An `async move` block, rather than an `async fn`, avoids keeping both the argument and a copy of `duration` in the future; `tests/timeouts.rs` checks the size.
+// An `async move` block, rather than an `async fn`, avoids keeping both the argument and a copy of `duration` in the future; `tests/cancellation/timeouts.rs` checks the size.
 #[allow(clippy::manual_async_fn)]
 fn race<ClockType, FutureType>(
     clock: &ClockType,

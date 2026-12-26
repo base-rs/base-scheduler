@@ -109,9 +109,9 @@ jobs:
         env:
           MIRIFLAGS: ${{ matrix.model.flags }}
         run: |
-          cargo miri test --locked -p base-scheduler --test buffer_lease --test buffer_pool
+          cargo miri test --locked -p base-scheduler --test buffers -- buffer_lease:: buffer_pool::
           for seed in 2 3; do
-            MIRI_SEED=$seed cargo miri test --locked -p base-scheduler --test buffer_lease -- random_splits
+            MIRI_SEED=$seed cargo miri test --locked -p base-scheduler --test buffers -- buffer_lease::random_splits
           done
 
   license:
