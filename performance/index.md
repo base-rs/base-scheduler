@@ -25,7 +25,6 @@ Unless stated, measurements are screens on [hana](https://github.com/base-rs/bas
 Untested; each would need its own investigation.
 
 - **Steal single queued tasks only from stalled workers.** The driver-wakes screen suggests about 1%.
-- **Pad `Shared::idle_workers`,** which every park and unpark writes, onto its own cache line. Expected under 1%.
 - **Packet and pipe transfers on the readiness selector** still use the generic path, and the packet reader's pooled `read` still makes the extra `poll(2)` calls.
 - **A pooled `read` that would block registers two readiness listeners:** `Receive` clears readiness and calls `poll_wait`, the future is dropped, then `wait_readable` registers another. A receive could return `Pending` straight after the `WouldBlock` clear when the caller waits separately.
 - **Owned vectored transfers whose buffers lack prepared I/O vectors,** such as plain arrays, allocate scratch per call. This may explain why owned vectored costs about 0.5 µs more per request than borrowed vectored.

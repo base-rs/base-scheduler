@@ -408,7 +408,6 @@ fn yield_on_retry(result: Steal<Runnable>) -> Steal<Runnable> {
 
 fn finish_idle_search(
     worker: &WorkerState,
-    idle_workers: &std::sync::atomic::AtomicUsize,
     result: Steal<Runnable>,
     should_park: impl FnOnce() -> bool,
     park: impl FnOnce(),
@@ -424,7 +423,6 @@ fn finish_idle_search(
         }
     };
     worker.sleeping.store(false, Ordering::SeqCst);
-    idle_workers.fetch_sub(1, Ordering::SeqCst);
     runnable
 }
 
@@ -540,8 +538,7 @@ fn run_loop(
                 #[cfg(any(test, feature = "diagnostics"))]
                 worker.heartbeat.idle.store(true, Ordering::Relaxed);
                 worker.sleeping.store(true, Ordering::SeqCst);
-                shared.idle_workers.fetch_add(1, Ordering::SeqCst);
-                // Pair with the enqueuer's fence: either this search observes its queued work, or the enqueuer observes an idle worker.
+                // Pair with the enqueuer's fence: either this search observes its queued work, or the enqueuer observes this worker's flag. No count of idle workers is kept besides: keeping one cost every idle transition two locked writes to a line all the workers share, to spare a wake the loads of each worker's flag.
                 std::sync::atomic::fence(Ordering::SeqCst);
                 let rescued = crate::monitor::assist(&shared, identifier, &mut expired);
                 // An affine worker holding tasks without reaching a turn boundary is watched, and stolen from once judged stuck.
@@ -550,7 +547,6 @@ fn run_loop(
                 // Recheck after publishing the sleeping flag. An unpark token remains available if work arrives immediately before park().
                 let runnable = finish_idle_search(
                     worker,
-                    &shared.idle_workers,
                     retry_after_rescue(rescued, find_work(&shared, iteration, stuck)),
                     || !shared.finished(),
                     || {
