@@ -85,8 +85,9 @@ jobs:
   # The pool's leases, split leases and shared leases share slots through
   # unsafe ownership code in base-buffer, whose own CI checks it; here Miri
   # runs the lease tests through base-scheduler's re-exports and the pool
-  # with cancellation built over it, under both aliasing models, on a
-  # pinned nightly so that a Miri change cannot fail unrelated pull requests.
+  # with cancellation built over it, and the cancellation signal's own list
+  # of waiters, under both aliasing models, on a pinned nightly so that a
+  # Miri change cannot fail unrelated pull requests.
   miri:
     name: miri (${{ matrix.model.name }})
     runs-on: ubuntu-latest
@@ -110,6 +111,8 @@ jobs:
           MIRIFLAGS: ${{ matrix.model.flags }}
         run: |
           cargo miri test --locked -p base-scheduler --test buffers -- buffer_lease:: buffer_pool::
+          cargo miri test --locked -p base-scheduler --test cancellation -- cancellation_wakes::
+          cargo miri test --locked -p base-scheduler --lib -- cancellation::
           for seed in 2 3; do
             MIRI_SEED=$seed cargo miri test --locked -p base-scheduler --test buffers -- buffer_lease::random_splits
           done
