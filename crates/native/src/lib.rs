@@ -6,6 +6,7 @@
 
 mod monitor;
 mod native_executor_options;
+#[cfg(feature = "readiness")]
 mod native_options;
 mod native_scheduler;
 mod native_task;
@@ -21,13 +22,16 @@ mod thread;
 mod worker;
 mod worker_timers;
 
-#[cfg(unix)]
+#[cfg(all(feature = "readiness", unix))]
 pub use base_scheduler_selector::NativeSubscription;
+#[cfg(feature = "readiness")]
 pub use base_scheduler_selector::{
-    BlockingTask, NativeFile, NativeSocket, ReadinessSelector, Selector, SelectorOptions,
-    SystemAddressInfo, SystemAddresses, SystemFileMetadata,
+    BlockingTask, NativeFile, NativeSocket, ReadinessSelector, SelectorOptions, SystemAddressInfo,
+    SystemAddresses, SystemFileMetadata,
 };
+pub use base_scheduler_selector::{Selector, SelectorDriver, SelectorWorker};
 pub use native_executor_options::NativeExecutorOptions;
+#[cfg(feature = "readiness")]
 pub use native_options::NativeOptions;
 pub use native_scheduler::NativeScheduler;
 pub use native_task::{NativeScopedTask, NativeTask};

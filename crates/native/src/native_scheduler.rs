@@ -2,19 +2,36 @@
 // Copyright, 2026, by Samuel Williams.
 
 use crate::NativeScopedTask;
-use crate::{NativeExecutorOptions, NativeOptions, NativeTask, ReadinessSelector};
+use crate::{NativeExecutorOptions, NativeTask};
+#[cfg(feature = "readiness")]
+use crate::{NativeOptions, ReadinessSelector};
 use base_scheduler::{ScopeToken, Spawn, SpawnError, SpawnScoped};
-use base_scheduler_selector::{Selector, SelectorOptions};
+use base_scheduler_selector::Selector;
+#[cfg(feature = "readiness")]
+use base_scheduler_selector::SelectorOptions;
 use std::{future::Future, io};
+
+// A default type parameter cannot be conditional, so the declaration is repeated: only the `readiness` feature supplies a default selector. Keep the two declarations identical otherwise.
 
 /// Native task execution and timers composed with explicitly selected I/O capabilities.
 ///
 /// The default selector uses readiness sockets and bounded synchronous I/O. Other selectors retain their own resource types and progress requirements. Only capabilities implemented by the selected type are forwarded.
+#[cfg(feature = "readiness")]
 pub struct NativeScheduler<S: Selector = ReadinessSelector> {
     selector: S,
     pub(crate) tasks: crate::task_service::TaskService,
 }
 
+/// Native task execution and timers composed with explicitly selected I/O capabilities.
+///
+/// Without the `readiness` feature there is no default selector: compose one through `with_selector` or `with_drivers`. Selectors retain their own resource types and progress requirements. Only capabilities implemented by the selected type are forwarded.
+#[cfg(not(feature = "readiness"))]
+pub struct NativeScheduler<S: Selector> {
+    selector: S,
+    pub(crate) tasks: crate::task_service::TaskService,
+}
+
+#[cfg(feature = "readiness")]
 impl NativeScheduler {
     /// Create native task workers and the default readiness selector.
     pub fn new() -> io::Result<Self> {
