@@ -368,11 +368,17 @@ pub(crate) fn schedule(shared: &Arc<Shared>, runnable: Runnable) {
     }
 }
 
-/// After worker `identifier` pushed tasks into its own local queues: wake an idle worker, `preferred` first, as `wake_idle` does, to take them; or, for an affine worker, which keeps them while it reaches turn boundaries, to watch it, unless an idle worker already watches it (`spared`). The fence pairs with a watcher's, before its look or its hand-off (`Watching::end`): either it sees these tasks, or this sees it gone.
+/// After worker `identifier` pushed tasks into its own local queues: wake an idle worker, `preferred` first, as `wake_idle` does, to take them; or, for an affine worker, which keeps them while it reaches turn boundaries, to watch it, unless an idle worker already watches it (`spared`), or rescue is off, when no idle worker watches it or takes them. The fence pairs with a watcher's, before its look or its hand-off (`Watching::end`): either it sees these tasks, or this sees it gone.
 fn wake_for_local(shared: &Shared, identifier: usize, preferred: usize) {
-    std::sync::atomic::fence(Ordering::SeqCst);
     let worker = &shared.workers[identifier];
-    if worker.affine.load(Ordering::Relaxed) && spared(worker) {
+    let affine = worker.affine.load(Ordering::Relaxed);
+    if affine && !shared.rescue {
+        // No watcher to pair a fence with. Its own flag is cleared, as a wake would have, so that a remote wake looks for a worker that is idle instead.
+        worker.wake_if_sleeping();
+        return;
+    }
+    std::sync::atomic::fence(Ordering::SeqCst);
+    if affine && spared(worker) {
         return;
     }
     shared.wake_sleeping(preferred);

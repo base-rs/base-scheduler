@@ -632,12 +632,25 @@ fn workers(
     super::LocalWorker,
     Vec<[Worker<Runnable>; 2]>,
 ) {
+    workers_rescuing(count, true)
+}
+
+/// As `workers`, with stall rescue on or off.
+fn workers_rescuing(
+    count: usize,
+    rescue: bool,
+) -> (
+    std::sync::Arc<crate::task_service::Shared>,
+    crate::task_service::TaskService,
+    super::LocalWorker,
+    Vec<[Worker<Runnable>; 2]>,
+) {
     use crate::task_service::{Shared, TaskService};
     use std::sync::Arc;
     let mut queues: Vec<[Worker<Runnable>; 2]> = (0..count)
         .map(|_| std::array::from_fn(|_| Worker::new_fifo()))
         .collect();
-    let shared = Arc::new(Shared::new(&queues, 8, true));
+    let shared = Arc::new(Shared::new(&queues, 8, rescue));
     let service = TaskService {
         shared: Arc::clone(&shared),
     };
@@ -972,6 +985,37 @@ fn a_worker_that_keeps_its_tasks_wakes_a_watcher_only_when_none_watches() {
     assert!(wakes(), "stuck");
     shared.workers[1].set_stuck(None);
     watched_by(&shared, 1, 0);
+}
+
+#[test]
+fn an_affine_worker_without_rescue_wakes_no_watcher() {
+    use super::wake_for_local;
+    let (shared, _service, _local, _victims) = workers_rescuing(3, false);
+    shared.workers[2]
+        .thread
+        .set(std::thread::current())
+        .unwrap();
+    let wakes = || {
+        shared.workers[2].set_sleeping(true);
+        wake_for_local(&shared, 1, 1);
+        let woke = !shared.workers[2].is_sleeping();
+        shared.workers[2].set_sleeping(false);
+        woke
+    };
+    // Not affine, it wakes one to take its tasks, as with rescue.
+    assert!(wakes(), "not affine");
+    // Affine, its tasks are never taken from it, and nothing watches it: unwatched, it wakes none.
+    shared.affine.store(true, Ordering::Relaxed);
+    shared.workers[1].affine.store(true, Ordering::Relaxed);
+    assert!(!wakes(), "affine without rescue");
+    // But it clears its own sleeping flag, as in an idle turn that wakes its own tasks, so that remote wakes pass it by.
+    shared.workers[1]
+        .thread
+        .set(std::thread::current())
+        .unwrap();
+    shared.workers[1].set_sleeping(true);
+    wake_for_local(&shared, 1, 1);
+    assert!(!shared.workers[1].is_sleeping());
 }
 
 #[test]
