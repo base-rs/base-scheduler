@@ -655,7 +655,8 @@ fn a_busy_owner_fires_a_timer_registered_by_another_thread_on_its_next_turn() {
         });
         let waker = Waker::from(Arc::clone(&probe));
         let never = Cancellation::never();
-        let mut sleep = Box::pin(scheduler.sleep_until(start + Duration::from_secs(1), &never));
+        let mut sleep =
+            std::pin::pin!(scheduler.sleep_until(start + Duration::from_secs(1), &never));
         assert!(
             sleep
                 .as_mut()
