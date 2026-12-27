@@ -1,5 +1,11 @@
 # Releases
 
+## v0.9.1
+
+- Spend less on each worker wake: poll a registered readiness listener with the waker it registered without cloning it, inline the turn's expired-timer check, and hold the worker's local context for its whole loop. ([#193](https://github.com/base-rs/base-scheduler/pull/193))
+- Let a selector's drivers offer a host for Native's stall monitor, so that a platform whose threads stay on their processor runs its passes on an idle one. ([#195](https://github.com/base-rs/base-scheduler/pull/195))
+- Wake no idle worker for an affine Native worker's own tasks while stall rescue is off, since none may take or watch them. ([#194](https://github.com/base-rs/base-scheduler/pull/194))
+
 ## v0.9.0
 
 **Breaking changes**
