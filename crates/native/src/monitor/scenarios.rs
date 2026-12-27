@@ -407,13 +407,13 @@ fn runnable_tasks_queued_behind_a_long_poll_run_on_another_worker() {
     queued_behind_a_long_poll(scheduler);
 }
 
-// With an affine selector, other workers leave tasks queued on worker 0 until watching finds it stuck (`design/selector-affinity.md`).
+// With an affine selector, other workers leave tasks queued on worker 0 until the monitor, watching it, marks it stuck (`design/selector-affinity.md`).
 #[test]
 fn runnable_tasks_queued_on_an_affine_worker_behind_a_long_poll_run_on_another_worker() {
     queued_behind_a_long_poll(affine_scheduler);
 }
 
-// An affine worker that goes on waking its own tasks in a long poll, after a watcher may have seen it holding one, may spare its wakes for a watcher (`design/selector-affinity.md`); it is still judged stuck, and the tasks run elsewhere.
+// An affine worker that goes on waking its own tasks in a long poll, after the monitor may have started watching it, is still marked stuck, and the tasks run elsewhere (`design/selector-affinity.md`). This shows rescue holds while the monitor watches, not which wakes it took to get there: the unit tests count those.
 #[test]
 fn tasks_an_affine_worker_wakes_while_watched_in_a_long_poll_run_on_another_worker() {
     test_support::run(|| {
@@ -426,7 +426,7 @@ fn tasks_an_affine_worker_wakes_while_watched_in_a_long_poll_run_on_another_work
                 let wakers = wakers.clone();
                 let released = Arc::clone(&released);
                 async move {
-                    // The first wake lets a watcher see worker 0 holding a task; the later ones come while it watches.
+                    // The first wake has the monitor watch worker 0; the later ones come while it watches.
                     for waker in wakers {
                         waker.wake();
                         std::thread::sleep(Duration::from_nanos(crate::monitor::STALL / 4));
@@ -545,70 +545,10 @@ fn tasks_woken_on_an_affine_worker_stay_there() {
             let (_, ran_on) = block_on(waiter.task).unwrap().unwrap();
             assert_eq!(ran_on, Some(0));
         }
-        step("shutting down");
-        block_on(scheduler.shutdown());
-    });
-}
-
-// The idle worker that an affine worker's push woke turns to work of its own: it hands the watch on, so the affine worker's task, queued behind a held poll, still runs elsewhere while another worker idles.
-#[test]
-fn a_watcher_that_turns_to_other_work_hands_the_watch_on() {
-    test_support::run(|| {
-        let scheduler = affine_scheduler(3);
-        let shared = Arc::clone(&scheduler.tasks.shared);
-        let waiter = wait_on(&scheduler, 0);
-        let released = Arc::new(AtomicBool::new(false));
-        // A task on worker 1 that reports its waker, then holds worker 1 once woken.
-        let (report, reported) = mpsc::channel();
-        let holder = spawn_on(&scheduler, 1, || {
-            let report = report.clone();
-            let released = Arc::clone(&released);
-            async move {
-                let mut pending = true;
-                poll_fn(|context| {
-                    if std::mem::take(&mut pending) {
-                        report.send(context.waker().clone()).unwrap();
-                        return Poll::Pending;
-                    }
-                    Poll::Ready(())
-                })
-                .await;
-                block(&released);
-            }
-        });
-        step("waiting for the task on worker 1 to wait");
-        let holder_waker: Waker = reported.recv().unwrap();
-        let (send, started) = mpsc::channel();
-        let waiter_waker = waiter.waker.clone();
-        let blocker = spawn_on(&scheduler, 0, || {
-            let (send, released, shared) =
-                (send.clone(), Arc::clone(&released), Arc::clone(&shared));
-            let (waiter_waker, holder_waker) = (waiter_waker.clone(), holder_waker.clone());
-            async move {
-                // Queue the waiter locally, which wakes an idle worker to watch; once worker 1 has looked and parked again, give it work of its own, then hold worker 0.
-                let turns = shared.workers[1].heartbeat.turns.load(Ordering::Relaxed);
-                waiter_waker.wake_by_ref();
-                let start = Instant::now();
-                // Spin before each look, however soon worker 1 has parked again: the iterator, rather than a loop here, repeats the look, so that which of its paths a run takes is up to timing, not coverage.
-                let _ = std::iter::repeat_with(std::hint::spin_loop).find(|()| {
-                    start.elapsed() >= DELAY
-                        || shared.workers[1].heartbeat.turns.load(Ordering::Relaxed) != turns
-                            && shared.workers[1].is_sleeping()
-                });
-                holder_waker.wake_by_ref();
-                send.send(()).unwrap();
-                block(&released);
-            }
-        });
-        step("waiting for worker 0 to queue the waiter and hold");
-        started.recv().unwrap();
-        step("waiting for the waiter, queued behind worker 0's held poll");
-        let (_, ran_on) = block_on(waiter.task).unwrap().unwrap();
-        assert!(ran_on.is_some_and(|worker| worker != 0), "{ran_on:?}");
-        released.store(true, Ordering::Release);
-        step("joining the held tasks");
-        block_on(blocker).unwrap();
-        block_on(holder).unwrap();
+        // A sleeping task on an affine worker completes, with rescue off.
+        step("waiting for a sleep on worker 1");
+        let sleeper = spawn_on(&scheduler, 1, || sleep(&scheduler, DELAY));
+        assert!(matches!(block_on(sleeper).unwrap(), Some(Ok(()))));
         step("shutting down");
         block_on(scheduler.shutdown());
     });

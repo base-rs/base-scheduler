@@ -1,7 +1,7 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-// Stall detection and rescue, described in `design/stall-rescue.md`. A stall strands a timer only if the timer becomes due while its worker stays inside one poll or batch, so the monitor sleeps until the earliest published deadline plus `STALL`. A deadline still published that long after it fell due, on a worker that is not sleeping, means the worker is stuck: the monitor and idle workers then fire its expired timers from their own threads. Rescue moves wakeups, not timer ownership: keys stay in their original queue. With no pending deadlines the monitor does not wake at all.
+// Stall detection and rescue, described in `design/stall-rescue.md`. A stall strands a timer only if the timer becomes due while its worker stays inside one poll or batch, so the monitor sleeps until the earliest published deadline plus `STALL`. A deadline still published that long after it fell due, on a worker that is not sleeping, means the worker is stuck: the monitor and idle workers then fire its expired timers from their own threads. Rescue moves wakeups, not timer ownership: keys stay in their original queue. The monitor also watches affine workers while any is awake, since one may hold tasks in its local queues, which no other worker takes from it until the monitor marks it stuck (`design/selector-affinity.md`): it looks at them every `LOOK`, and a pass whose look marks no worker skips the timer pass unless that is due or the monitor was woken for timers. With no pending deadlines, once two looks in a row have found every affine worker asleep without tasks, the monitor does not wake at all.
 
 use crate::{
     task_service::Shared,
@@ -13,7 +13,7 @@ use std::{
     io,
     sync::{
         Arc, OnceLock, Weak,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     task::Waker,
     thread,
@@ -22,16 +22,22 @@ use std::{
 
 /// How long a timer may stay due and uncollected on a worker that is not sleeping before that worker is stuck. Rescue follows the deadline by about this much.
 pub(crate) const STALL: u64 = Duration::from_millis(1).as_nanos() as u64;
-/// The monitor's shortest interval between passes, which bounds its wake rate while deadlines keep falling due on busy workers. It also samples a stuck worker this often, and a deadline less than this much earlier than its plan does not wake it, so rescue can be this much later.
+/// The monitor's shortest interval between timer passes, which bounds its wake rate while deadlines keep falling due on busy workers. It also samples a stuck worker this often, and a deadline less than this much earlier than its plan does not wake it, so rescue can be this much later.
 const PERIOD: u64 = Duration::from_millis(1).as_nanos() as u64;
+/// How often the monitor looks at affine workers while any is awake or holds tasks in its local queues (`design/selector-affinity.md`): half the stall threshold, so that one that turns and then stalls holding tasks is first seen at its new heartbeat within this of the later of the turn and its first task queued since, and marked stuck within `STALL` more.
+pub(crate) const LOOK: u64 = STALL / 2;
 
-// Keep the monitor's planned deadline, which every lowering registration reads, off cache lines that workers write.
+// Keep the monitor's planned deadline, which every lowering registration reads, off cache lines that workers write often: workers write this one only as they wake the monitor (`unpark`, `watch`).
 #[repr(align(128))]
 pub(crate) struct Monitor {
     // Brings the monitor's next pass sooner, from its host (`MonitorHost`), or from its own thread by default.
     waker: OnceLock<Waker>,
     // The earliest future deadline that the monitor's current sleep covers, in clock nanoseconds. Publishing an earlier deadline wakes it. Zero when rescue is disabled, so nothing does.
     next: AtomicU64,
+    // Set while the monitor watches affine workers, when it looks again within `LOOK`: an affine worker that keeps its first task since it last entered its idle path while it is clear sets it and wakes the monitor (`watch`). Read on each such task, and written only as watching starts and stops, as `next` beside it is only as it changes, and `timers_woken` only as a worker wakes the monitor.
+    watching: AtomicBool,
+    // Set before a wake for anything but a look (`unpark`), so that the pass it brings runs the timer pass, which a pass for a look alone skips.
+    timers_woken: AtomicBool,
     #[cfg(any(test, feature = "diagnostics"))]
     pub(crate) counters: Counters,
 }
@@ -41,6 +47,8 @@ impl Monitor {
         Self {
             waker: OnceLock::new(),
             next: AtomicU64::new(if rescue { NO_DEADLINE } else { 0 }),
+            watching: AtomicBool::new(false),
+            timers_woken: AtomicBool::new(false),
             #[cfg(any(test, feature = "diagnostics"))]
             counters: Counters::default(),
         }
@@ -61,8 +69,36 @@ impl Monitor {
         self.waker.get().is_some()
     }
 
-    /// Interrupt the monitor's current sleep.
+    /// For an affine worker that has pushed its first task into its local queues since it slept, and then issued a SeqCst fence: have the monitor watch it, waking the monitor unless it watches already. The fence pairs with the monitor's when it stops watching (`State::look`): either its look then sees the task, or this sees it stopped. Of the workers that see it stopped, one wakes it.
+    pub(crate) fn watch(&self) {
+        if !self.watching.load(Ordering::Relaxed) && !self.watching.swap(true, Ordering::Relaxed) {
+            self.wake();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn forget_wake_for_timers(&self) {
+        self.timers_woken.store(false, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn forget_watching(&self) {
+        self.watching.store(false, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_watching(&self) -> bool {
+        self.watching.load(Ordering::Relaxed)
+    }
+
+    /// Interrupt the monitor's current sleep, for a pass that runs its timer pass too.
     pub(crate) fn unpark(&self) {
+        self.timers_woken.store(true, Ordering::Relaxed);
+        self.wake();
+    }
+
+    // Interrupt the monitor's current sleep, for a pass that only looks, unless it finds the timer pass due.
+    fn wake(&self) {
         if let Some(waker) = self.waker.get() {
             waker.wake_by_ref();
         }
@@ -144,11 +180,13 @@ struct Marked {
     turns: usize,
 }
 
-#[derive(Default)]
 struct Observation {
     // The published deadline as this pass read it, for the locked recheck.
     deadline: u64,
     marked: Option<Marked>,
+    // For an affine worker, the heartbeat at which a look first saw it holding queued tasks, and when (`NOT_SEEN` for never).
+    held_turns: usize,
+    held_since: u64,
     // When the worker was marked, and its completed polls then: a period later, a long batch has completed more, and a stuck poll has not.
     #[cfg(any(test, feature = "diagnostics"))]
     marked_at: u64,
@@ -156,9 +194,31 @@ struct Observation {
     polls: usize,
 }
 
+impl Default for Observation {
+    fn default() -> Self {
+        Self {
+            deadline: 0,
+            marked: None,
+            held_turns: 0,
+            held_since: NOT_SEEN,
+            #[cfg(any(test, feature = "diagnostics"))]
+            marked_at: 0,
+            #[cfg(any(test, feature = "diagnostics"))]
+            polls: 0,
+        }
+    }
+}
+
+/// `Observation::held_since` before a look has seen the worker hold queued tasks.
+const NOT_SEEN: u64 = u64::MAX;
+
 pub(crate) struct State {
     observations: Vec<Observation>,
     expired: Vec<Waker>,
+    // The last look, while watching, found no affine worker awake: the next stops watching unless it finds one.
+    quiet: bool,
+    // When the timer pass is next due, which a pass for a look alone, sooner, skips.
+    timers_at: u64,
 }
 
 impl State {
@@ -170,25 +230,127 @@ impl State {
                 .map(|_| Observation::default())
                 .collect(),
             expired: worker_timers::buffer(),
+            quiet: false,
+            timers_at: 0,
         }
     }
 
     /// Mark and rescue stuck workers, and return when the monitor should next run, or `NO_DEADLINE` to sleep until woken.
     pub(crate) fn pass(&mut self, shared: &Arc<Shared>, now: u64) -> u64 {
-        let (wake, covered) = self.watch(shared, now);
-        shared.monitor.next.store(covered, Ordering::Relaxed);
-        let wake = self.confirm(now, wake, shared);
-        if wake == NO_DEADLINE {
-            wake
-        } else {
-            wake.max(now + PERIOD)
+        // Looking first lets a worker it marks have its due timers fired in the same pass, without a grace period.
+        let (look, marked) = self.look(shared, now);
+        // Taken whether or not the pass runs the timer pass for another reason, so that a wake for timers brings one timer pass, not a second at the next look; loaded first, so that a pass with no such wake writes no line that workers read.
+        let woken = shared.monitor.timers_woken.load(Ordering::Relaxed)
+            && shared.monitor.timers_woken.swap(false, Ordering::Relaxed);
+        // The timer pass runs when it is due, when woken for timers, and when the look marked a worker; a pass for a look alone skips it, and its loads and lock attempts of every worker's timers.
+        if woken || marked || now >= self.timers_at {
+            let (wake, covered) = self.timer_pass(shared, now);
+            // Stored only on change, so that a pass that changes nothing writes no line that pushers and registrations read.
+            if shared.monitor.next.load(Ordering::Relaxed) != covered {
+                shared.monitor.next.store(covered, Ordering::Relaxed);
+            }
+            let wake = self.confirm(now, wake, shared);
+            // `PERIOD` bounds the passes for timers.
+            self.timers_at = if wake == NO_DEADLINE {
+                NO_DEADLINE
+            } else {
+                wake.max(now + PERIOD)
+            };
         }
+        // Watching affine workers looks every `LOOK`.
+        self.timers_at.min(look)
+    }
+
+    // Look at the affine workers (`design/selector-affinity.md`), and return when to look again, or `NO_DEADLINE` once none is awake or holds tasks, and whether it marked one.
+    //
+    // One awake that has held tasks in its local queues for `STALL` at one heartbeat, as the looks have seen it, is marked stuck, which opens its queues to every idle worker, and an idle worker is woken to take them, at each look while it holds any. A mark ends with the worker's next turn or sleep, at the next look. While any is awake or holds tasks, the monitor watches, looking again within `LOOK`. The tasks a worker keeps do not wake the monitor then, only the first since it slept, if the monitor is not watching (`wake_for_local`): so it stops watching only after two looks, at successive passes, find every affine worker asleep without tasks, storing its flag clear, then a fence, then the look, so that either the look sees a task pushed meanwhile, or its pusher sees the flag clear and wakes the monitor.
+    pub(crate) fn look(&mut self, shared: &Arc<Shared>, now: u64) -> (u64, bool) {
+        let watching = &shared.monitor.watching;
+        // A scheduler without affine workers skips this after one load.
+        if !shared.affine.load(Ordering::Relaxed) {
+            return (NO_DEADLINE, false);
+        }
+        let mut newly = false;
+        let mut awake = false;
+        let stopping = std::mem::take(&mut self.quiet);
+        if stopping {
+            watching.store(false, Ordering::Relaxed);
+            std::sync::atomic::fence(Ordering::SeqCst);
+        }
+        let mut wake = NO_DEADLINE;
+        for (identifier, worker) in shared.workers.iter().enumerate() {
+            if !worker.affine.load(Ordering::Relaxed) {
+                continue;
+            }
+            let observation = &mut self.observations[identifier];
+            let turns = worker.heartbeat.turns.load(Ordering::Relaxed);
+            let sleeping = worker.is_sleeping();
+            // Tasks queued count as awake, whatever its flag says, a caution: the fence its first push since it slept issues (`wake_for_local`) follows its flag's clearing, by it or by a wake it has read, which a look that stops would see already.
+            let queued = crate::worker::queued(worker);
+            awake |= !sleeping || queued;
+            // A mark this look or an earlier one set ends with the worker's turn or sleep, as the timer pass's do.
+            if observation
+                .marked
+                .is_some_and(|marked| sleeping || marked.turns != turns)
+            {
+                #[cfg(any(test, feature = "diagnostics"))]
+                classify(
+                    shared,
+                    identifier,
+                    match worker.stuck() {
+                        Some(Stuck::Unclassified) | None => Stuck::Batch,
+                        Some(kind) => kind,
+                    },
+                );
+                observation.marked = None;
+                worker.set_stuck(None);
+            }
+            if sleeping || !queued {
+                continue;
+            }
+            if observation.held_since == NOT_SEEN || observation.held_turns != turns {
+                observation.held_turns = turns;
+                observation.held_since = now;
+            }
+            let due = observation.held_since.saturating_add(STALL);
+            // A mark at an earlier heartbeat has ended above.
+            let marked = observation
+                .marked
+                .is_some_and(|marked| marked.turns == turns);
+            if marked || now >= due {
+                // Marked, by this look or before, its queues are open: wake an idle worker to take them, at each look while it holds any.
+                if !marked {
+                    mark(shared, identifier, observation, turns, now);
+                    newly = true;
+                }
+                shared.wake_idle(usize::MAX);
+                wake = wake.min(now + LOOK);
+            } else {
+                wake = wake.min(due.min(now + LOOK));
+            }
+        }
+        // Any affine worker awake may hold tasks before the next look, without telling the monitor: watch while any is.
+        if awake {
+            wake = wake.min(now + LOOK);
+        }
+        if wake != NO_DEADLINE {
+            if !watching.load(Ordering::Relaxed) {
+                watching.store(true, Ordering::Relaxed);
+            }
+            return (wake, newly);
+        }
+        // Found none awake: while watching, look once more before stopping.
+        if !stopping && watching.load(Ordering::Relaxed) {
+            self.quiet = true;
+            return (now + LOOK, newly);
+        }
+        (NO_DEADLINE, newly)
     }
 
     // Returns when to run next, and the earliest deadline still to be checked.
     //
     // A worker collects its due timers at every turn boundary and refreshes its published deadline, and an idle worker wakes for its own deadline. So a deadline that has been due for `STALL` on a worker that is not sleeping means that worker has not reached a turn boundary since: it is stuck. This needs one monitor wake per such deadline, and none while no deadline is pending.
-    fn watch(&mut self, shared: &Arc<Shared>, now: u64) -> (u64, u64) {
+    fn timer_pass(&mut self, shared: &Arc<Shared>, now: u64) -> (u64, u64) {
         let mut wake = NO_DEADLINE;
         let mut covered = NO_DEADLINE;
         for (identifier, worker) in shared.workers.iter().enumerate() {
@@ -251,21 +413,7 @@ impl State {
                 }
                 continue;
             }
-            // A newly marked worker in idle code is leaving idle: woken and not yet running, or finishing its pre-park checks. Any other is classified at the next pass.
-            #[cfg(any(test, feature = "diagnostics"))]
-            let kind = match worker.stuck() {
-                Some(kind) => kind,
-                None if worker.heartbeat.idle.load(Ordering::Relaxed) => Stuck::LeavingIdle,
-                None => {
-                    observation.marked_at = now;
-                    observation.polls = polls;
-                    Stuck::Unclassified
-                }
-            };
-            #[cfg(not(any(test, feature = "diagnostics")))]
-            let kind = Stuck::Poll;
-            observation.marked.get_or_insert(Marked { turns });
-            worker.set_stuck(Some(kind));
+            let kind = mark(shared, identifier, observation, turns, now);
             rescue(shared, identifier, kind, &mut self.expired);
             wake = wake.min(now + PERIOD);
         }
@@ -284,6 +432,33 @@ impl State {
         }
         wake
     }
+}
+
+// Mark worker `identifier` stuck at heartbeat `turns`, observed at `now`, keeping the class of a mark already set, and return the class. Its next turn boundary, or sleep, ends the mark.
+fn mark(
+    shared: &Shared,
+    identifier: usize,
+    observation: &mut Observation,
+    turns: usize,
+    _now: u64,
+) -> Stuck {
+    let worker = &shared.workers[identifier];
+    // A newly marked worker in idle code is leaving idle: woken and not yet running, or finishing its pre-park checks. Any other is classified at the next pass.
+    #[cfg(any(test, feature = "diagnostics"))]
+    let kind = match worker.stuck() {
+        Some(kind) => kind,
+        None if worker.heartbeat.idle.load(Ordering::Relaxed) => Stuck::LeavingIdle,
+        None => {
+            observation.marked_at = _now;
+            observation.polls = worker.heartbeat.polls.load(Ordering::Relaxed);
+            Stuck::Unclassified
+        }
+    };
+    #[cfg(not(any(test, feature = "diagnostics")))]
+    let kind = Stuck::Poll;
+    observation.marked = Some(Marked { turns });
+    worker.set_stuck(Some(kind));
+    kind
 }
 
 // The monitor's sleep before `wake`, or `None` to sleep until woken.
