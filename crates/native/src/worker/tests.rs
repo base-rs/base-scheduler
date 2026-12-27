@@ -206,10 +206,10 @@ fn batch_search_admits_incoming_tasks_before_local_work() {
     };
     let local = LocalWorker::new(0, Arc::downgrade(&shared), queues);
     let task = service.spawn(async {}).unwrap();
-    search(&shared, &local, 1, None).success().unwrap().run();
+    search(&shared, &local, 1).success().unwrap().run();
     shared.retire_runnable();
     block_on(task).unwrap();
-    assert!(matches!(search(&shared, &local, 1, None), Steal::Empty));
+    assert!(matches!(search(&shared, &local, 1), Steal::Empty));
 }
 
 #[test]
@@ -289,10 +289,10 @@ fn idle_worker_steals_remote_wakes_when_preferred_worker_is_busy() {
     block_on(first).unwrap();
     // The victim has no local work, but a real scheduled runnable has reached its inbox.
     let task = service.spawn(async {}).unwrap();
-    search(&shared, &local, 1, None).success().unwrap().run();
+    search(&shared, &local, 1).success().unwrap().run();
     shared.retire_runnable();
     block_on(task).unwrap();
-    assert!(matches!(search(&shared, &local, 1, None), Steal::Empty));
+    assert!(matches!(search(&shared, &local, 1), Steal::Empty));
 }
 
 #[test]
@@ -317,11 +317,11 @@ fn idle_worker_can_steal_both_ready_generations() {
         let task = service.spawn(async {}).unwrap();
         let runnable = shared.workers[1].incoming.steal().success().unwrap();
         queue.push(runnable);
-        search(&shared, &local, 1, None).success().unwrap().run();
+        search(&shared, &local, 1).success().unwrap().run();
         shared.retire_runnable();
         block_on(task).unwrap();
     }
-    assert!(matches!(search(&shared, &local, 1, None), Steal::Empty));
+    assert!(matches!(search(&shared, &local, 1), Steal::Empty));
 }
 
 #[test]
@@ -366,11 +366,11 @@ fn quiescent_publication(after_recheck: bool) {
     let handle = thread::spawn(move || {
         let worker = &target.workers[0];
         worker.thread.set(thread::current()).unwrap();
-        assert!(matches!(search(&target, &local, 1, None), Steal::Empty));
+        assert!(matches!(search(&target, &local, 1), Steal::Empty));
         if after_recheck {
             worker.sleeping.store(true, Ordering::SeqCst);
             std::sync::atomic::fence(Ordering::SeqCst);
-            assert!(matches!(search(&target, &local, 1, None), Steal::Empty));
+            assert!(matches!(search(&target, &local, 1), Steal::Empty));
         }
         searching.send(()).unwrap();
         // Channel receives can consume Thread's unpark token. Keep it available for the actual park below.
@@ -388,7 +388,7 @@ fn quiescent_publication(after_recheck: bool) {
         } else {
             worker.sleeping.store(true, Ordering::SeqCst);
             std::sync::atomic::fence(Ordering::SeqCst);
-            search(&target, &local, 1, None)
+            search(&target, &local, 1)
         };
         let runnable = finish_idle_search(
             worker,
@@ -402,7 +402,7 @@ fn quiescent_publication(after_recheck: bool) {
                 thread::park_timeout(Duration::from_secs(30));
             },
         )
-        .unwrap_or_else(|| search(&target, &local, 1, None).success().unwrap());
+        .unwrap_or_else(|| search(&target, &local, 1).success().unwrap());
         assert!(!worker.sleeping.load(Ordering::SeqCst));
         runnable.run();
         target.retire_runnable();
@@ -663,26 +663,23 @@ fn queued_on(
     }
 }
 
-/// `watch` as an idle worker looks at `now`, its watching ended at once.
-fn looked(
-    shared: &crate::task_service::Shared,
-    identifier: usize,
-    now: u64,
-) -> (Option<usize>, Option<std::time::Duration>) {
-    super::watch(
-        shared,
-        identifier,
-        || now,
-        &mut super::Watching::new(shared),
-    )
-}
-
 fn queued(
     shared: &crate::task_service::Shared,
     service: &crate::task_service::TaskService,
     queue: &Worker<Runnable>,
 ) -> crate::native_task::NativeTask<()> {
     queued_on(shared, service, 1, queue)
+}
+
+/// Run a task queued on another worker, as a worker that took it would.
+fn ran(
+    shared: &crate::task_service::Shared,
+    queue: &Worker<Runnable>,
+    task: crate::native_task::NativeTask<()>,
+) {
+    queue.pop().unwrap().run();
+    shared.retire_runnable();
+    futures_lite::future::block_on(task).unwrap();
 }
 
 #[test]
@@ -692,87 +689,85 @@ fn idle_workers_leave_an_affine_workers_local_queues_until_it_is_stuck() {
     let (shared, service, local, victim) = two_workers();
     shared.workers[1].affine.store(true, Ordering::Relaxed);
     shared.affine.store(true, Ordering::Relaxed);
-    let task = queued(&shared, &service, &victim[0]);
-    assert!(matches!(search(&shared, &local, 1, None), Steal::Empty));
-    // Judged stuck by watching, or marked stuck by the monitor, its queues are open.
-    search(&shared, &local, 1, Some(1)).success().unwrap().run();
-    shared.retire_runnable();
-    block_on(task).unwrap();
-    let task = queued(&shared, &service, &victim[1]);
-    assert!(matches!(search(&shared, &local, 1, Some(0)), Steal::Empty));
-    shared.workers[1].set_stuck(Some(Stuck::Poll));
-    search(&shared, &local, 1, None).success().unwrap().run();
-    shared.retire_runnable();
-    block_on(task).unwrap();
+    for queue in &victim {
+        let task = queued(&shared, &service, queue);
+        assert!(matches!(search(&shared, &local, 1), Steal::Empty));
+        // Marked stuck by the monitor, its queues are open.
+        shared.workers[1].set_stuck(Some(Stuck::Poll));
+        search(&shared, &local, 1).success().unwrap().run();
+        shared.retire_runnable();
+        block_on(task).unwrap();
+        shared.workers[1].set_stuck(None);
+    }
     // Its inbox, of tasks woken elsewhere, stays open throughout.
-    shared.workers[1].set_stuck(None);
     let task = queued(&shared, &service, &victim[0]);
     shared.workers[1].incoming.push(victim[0].pop().unwrap());
-    search(&shared, &local, 1, None).success().unwrap().run();
+    search(&shared, &local, 1).success().unwrap().run();
     shared.retire_runnable();
     block_on(task).unwrap();
 }
 
 #[test]
-fn idle_workers_judge_an_affine_worker_stuck_after_a_stall_without_a_turn() {
-    use crate::monitor::STALL;
-    use futures_lite::future::block_on;
-    use std::time::Duration;
+fn the_monitor_judges_an_affine_worker_stuck_after_holding_tasks_for_the_stall_without_a_turn() {
+    use crate::monitor::{LOOK, STALL, State};
+    use crate::worker_timers::NO_DEADLINE;
     let (shared, service, local, victim) = two_workers();
+    let mut state = State::new(&shared);
     let task = queued(&shared, &service, &victim[0]);
-    let looks = |now: u64| looked(&shared, 0, now);
-    assert_eq!(looks(0), (None, None), "no affine worker");
+    assert_eq!(state.pass(&shared, 100), NO_DEADLINE, "no affine worker");
     shared.affine.store(true, Ordering::Relaxed);
-    assert_eq!(looks(0), (None, None), "worker 1 is not affine");
+    assert_eq!(
+        state.pass(&shared, 100),
+        NO_DEADLINE,
+        "worker 1 is not affine"
+    );
+    assert!(!shared.monitor.is_watching());
     shared.workers[1].affine.store(true, Ordering::Relaxed);
-    // No longer than half the threshold, until the judgement is due sooner.
-    assert_eq!(looks(100), (None, Some(Duration::from_nanos(STALL / 2))));
+    // Watching, it looks again within half the threshold, or when the judgment is due if sooner.
+    assert_eq!(state.pass(&shared, 100), 100 + LOOK);
+    assert!(shared.monitor.is_watching());
+    assert_eq!(state.pass(&shared, 100 + LOOK / 2), 100 + LOOK / 2 + LOOK);
+    assert_eq!(state.pass(&shared, 100 + STALL - LOOK / 2), 100 + STALL);
+    assert_eq!(shared.workers[1].stuck(), None);
+    // Worker 0 is idle; this thread stands in for it, so waking it needs no unpark.
+    shared.workers[0]
+        .thread
+        .set(std::thread::current())
+        .unwrap();
+    shared.workers[0].set_sleeping(true);
+    // Held for the stall at one heartbeat, it is marked, and an idle worker is woken to take its tasks, at each look while it holds them.
+    assert_eq!(state.pass(&shared, 100 + STALL), 100 + STALL + LOOK);
+    assert!(shared.workers[1].stuck().is_some());
+    assert!(!shared.workers[0].is_sleeping());
+    shared.workers[0].set_sleeping(true);
     assert_eq!(
-        looks(100 + STALL / 4),
-        (None, Some(Duration::from_nanos(STALL / 2)))
+        state.pass(&shared, 100 + STALL + LOOK),
+        100 + STALL + LOOK * 2
     );
-    assert_eq!(
-        looks(100 + STALL - STALL / 4),
-        (None, Some(Duration::from_nanos(STALL / 4)))
-    );
-    // Another watcher, worker 2 here, continues the same observation rather than starting its own.
-    assert_eq!(looked(&shared, 2, 100 + STALL), (Some(1), None));
-    assert_eq!(looks(100 + STALL), (Some(1), None));
-    // A turn boundary starts the watch again.
+    assert!(!shared.workers[0].is_sleeping());
+    // A turn boundary ends the mark, and starts the watch again.
     shared.workers[1].beat();
+    assert_eq!(state.pass(&shared, 200 + STALL * 2), 200 + STALL * 2 + LOOK);
+    assert_eq!(shared.workers[1].stuck(), None);
     assert_eq!(
-        looks(200 + STALL),
-        (None, Some(Duration::from_nanos(STALL / 2)))
+        state.pass(&shared, 200 + STALL * 3 - LOOK / 2),
+        200 + STALL * 3
     );
-    // Nothing to watch on a sleeping worker, one with no queued tasks, or with rescue off.
+    // Nothing to watch on a sleeping worker.
     shared.workers[1].set_sleeping(true);
-    assert_eq!(looks(300 + STALL), (None, None));
+    assert_eq!(state.pass(&shared, 300 + STALL * 3), 300 + STALL * 3 + LOOK);
+    assert_eq!(shared.workers[1].stuck(), None);
     shared.workers[1].set_sleeping(false);
-    super::search(&shared, &local, 1, Some(1))
-        .success()
-        .unwrap()
-        .run();
-    shared.retire_runnable();
-    block_on(task).unwrap();
-    assert_eq!(looks(400 + STALL), (None, None));
-    let unrescued = std::sync::Arc::new(crate::task_service::Shared::new(
-        &(0..2)
-            .map(|_| std::array::from_fn(|_| Worker::new_fifo()))
-            .collect::<Vec<[Worker<Runnable>; 2]>>(),
-        8,
-        false,
-    ));
-    unrescued.workers[1].affine.store(true, Ordering::Relaxed);
-    unrescued.affine.store(true, Ordering::Relaxed);
-    assert_eq!(looked(&unrescued, 0, 0), (None, None));
+    // Its tasks still wait for it, unmarked: none is taken.
+    assert!(matches!(super::search(&shared, &local, 1), Steal::Empty));
+    ran(&shared, &victim[0], task);
 }
 
 #[test]
 fn a_busy_affine_worker_does_not_hide_a_stuck_one() {
-    use crate::monitor::STALL;
-    use futures_lite::future::block_on;
-    use std::time::Duration;
-    let (shared, service, local, victims) = workers(3);
+    use crate::monitor::{LOOK, STALL, State};
+    let (shared, service, _local, victims) = workers(3);
+    let mut state = State::new(&shared);
     shared.affine.store(true, Ordering::Relaxed);
     for worker in &shared.workers[1..] {
         worker.affine.store(true, Ordering::Relaxed);
@@ -782,141 +777,175 @@ fn a_busy_affine_worker_does_not_hide_a_stuck_one() {
         queued_on(&shared, &service, 1, &victims[0][0]),
         queued_on(&shared, &service, 2, &victims[1][0]),
     ];
-    assert_eq!(
-        looked(&shared, 0, 0),
-        (None, Some(Duration::from_nanos(STALL / 2)))
-    );
+    assert_eq!(state.pass(&shared, 0), LOOK);
     shared.workers[1].beat();
-    assert_eq!(
-        looked(&shared, 0, STALL / 2),
-        (None, Some(Duration::from_nanos(STALL / 2)))
-    );
+    assert_eq!(state.pass(&shared, LOOK), LOOK * 2);
     shared.workers[1].beat();
-    // Worker 1 keeps its deadline, so that a steal from worker 2 that finds nothing parks no longer.
-    assert_eq!(
-        looked(&shared, 0, STALL),
-        (Some(2), Some(Duration::from_nanos(STALL / 2)))
-    );
-    super::search(&shared, &local, 1, Some(2))
-        .success()
-        .unwrap()
-        .run();
-    shared.retire_runnable();
-    super::search(&shared, &local, 1, Some(1))
-        .success()
-        .unwrap()
-        .run();
-    shared.retire_runnable();
-    for task in tasks {
-        block_on(task).unwrap();
-    }
+    assert_eq!(state.pass(&shared, STALL), STALL + LOOK);
+    assert_eq!(shared.workers[1].stuck(), None);
+    assert!(shared.workers[2].stuck().is_some());
+    let [first, second] = tasks;
+    ran(&shared, &victims[0][0], first);
+    ran(&shared, &victims[1][0], second);
 }
 
 #[test]
-fn a_worker_leaving_idle_with_work_hands_on_the_watch() {
-    use super::hand_off;
-    use futures_lite::future::block_on;
-    let (shared, service, local, victims) = workers(3);
-    // Worker 2 is idle; this thread stands in for it, so waking it needs no unpark.
-    shared.workers[2]
-        .thread
-        .set(std::thread::current())
-        .unwrap();
-    let idle = || {
-        shared.workers[2].set_sleeping(true);
-    };
-    let task = queued_on(&shared, &service, 1, &victims[0][0]);
-    for affine in [false, true] {
-        idle();
-        shared.affine.store(affine, Ordering::Relaxed);
-        shared.workers[1].affine.store(affine, Ordering::Relaxed);
-        hand_off(&shared, 0);
-        assert_eq!(shared.workers[2].is_sleeping(), !affine, "affine {affine}");
+fn the_monitor_watches_while_an_affine_worker_is_awake() {
+    use crate::monitor::{LOOK, State};
+    use crate::worker_timers::NO_DEADLINE;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+    #[derive(Default)]
+    struct Probe(AtomicUsize);
+    impl std::task::Wake for Probe {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
     }
-    // With rescue off, nobody watches, so there is nothing to hand on.
-    let unrescued = crate::task_service::Shared::new(
-        &(0..2)
-            .map(|_| std::array::from_fn(|_| Worker::new_fifo()))
-            .collect::<Vec<[Worker<Runnable>; 2]>>(),
-        8,
-        false,
-    );
-    unrescued.affine.store(true, Ordering::Relaxed);
-    hand_off(&unrescued, 0);
-    // With nothing queued on an affine worker, there is nothing to watch.
-    super::search(&shared, &local, 1, Some(1))
-        .success()
-        .unwrap()
-        .run();
-    shared.retire_runnable();
-    block_on(task).unwrap();
-    idle();
-    hand_off(&shared, 0);
-    assert!(shared.workers[2].is_sleeping());
-    shared.workers[2].set_sleeping(false);
-}
-
-#[test]
-fn a_watcher_is_counted_from_its_look_until_its_park_returns() {
-    use crate::monitor::STALL;
-    use futures_lite::future::block_on;
-    let (shared, service, local, victims) = workers(3);
+    let (shared, service, _local, victim) = two_workers();
+    let probe = Arc::new(Probe::default());
+    shared
+        .monitor
+        .register(std::task::Waker::from(Arc::clone(&probe)));
+    let mut state = State::new(&shared);
     shared.affine.store(true, Ordering::Relaxed);
-    for worker in &shared.workers[1..] {
-        worker.affine.store(true, Ordering::Relaxed);
-    }
-    let tasks = [
-        queued_on(&shared, &service, 1, &victims[0][0]),
-        queued_on(&shared, &service, 2, &victims[1][0]),
-    ];
-    let watchers = |victim: usize| shared.workers[victim].seen.watchers.load(Ordering::Relaxed);
-    // Two watchers look at both workers, each counted in both.
-    let mut first = super::Watching::new(&shared);
-    let mut second = super::Watching::new(&shared);
-    super::watch(&shared, 0, || 0, &mut first);
-    super::watch(&shared, 0, || 0, &mut second);
-    assert_eq!((watchers(1), watchers(2)), (2, 2));
-    // Seen at their heartbeats and counted, their own wakes for a watcher are spared.
-    assert!(super::spared(&shared.workers[1]) && super::spared(&shared.workers[2]));
-    first.end();
-    assert_eq!((watchers(1), watchers(2)), (1, 1));
-    // Ending twice counts nothing more off, and dropping ends.
-    first.end();
-    drop(second);
-    assert_eq!((watchers(1), watchers(2)), (0, 0));
-    assert!(!super::spared(&shared.workers[1]));
-    // One judged stuck is stolen from, not watched; one that turned is watched again.
-    shared.workers[1].beat();
-    let mut third = super::Watching::new(&shared);
-    // Should the steal from worker 2 find nothing, the park ends by worker 1's deadline, as its wakes are spared meanwhile.
-    assert_eq!(
-        super::watch(&shared, 0, || STALL, &mut third),
-        (Some(2), Some(std::time::Duration::from_nanos(STALL / 2)))
-    );
-    assert_eq!((watchers(1), watchers(2)), (1, 0));
-    assert!(super::spared(&shared.workers[1]) && !super::spared(&shared.workers[2]));
-    drop(third);
-    assert_eq!(watchers(1), 0);
-    for (victim, task) in [1, 2].into_iter().zip(tasks) {
-        super::search(&shared, &local, 1, Some(victim))
-            .success()
-            .unwrap()
-            .run();
-        shared.retire_runnable();
-        block_on(task).unwrap();
-    }
-}
-
-/// Have `count` idle workers watch worker `victim`.
-fn watched_by(shared: &crate::task_service::Shared, victim: usize, count: usize) {
-    shared.workers[victim]
-        .seen
-        .watchers
-        .store(count, Ordering::Relaxed);
+    shared.workers[1].affine.store(true, Ordering::Relaxed);
+    // This thread stands in for worker 1, so waking it needs no unpark.
+    let worker = &shared.workers[1];
+    worker.thread.set(std::thread::current()).unwrap();
+    let asleep = || super::asleep(worker);
+    // Worker 1 keeps a task, its first since it slept: the monitor, not watching, is woken, once.
+    let task = queued(&shared, &service, &victim[0]);
+    super::wake_for_local(&shared, 1, 1);
+    assert!(shared.monitor.is_watching());
+    assert_eq!(probe.0.load(Ordering::SeqCst), 1);
+    // The next task it keeps, until it is next stored asleep, neither loads the monitor's flag nor wakes it: shown by clearing the flag here, which the monitor itself does only after seeing the worker asleep, a state the protocol excludes while the worker is awake.
+    shared.monitor.forget_watching();
+    super::wake_for_local(&shared, 1, 1);
+    assert!(!shared.monitor.is_watching());
+    assert_eq!(probe.0.load(Ordering::SeqCst), 1);
+    // The look watches on, finding it awake.
+    assert_eq!(state.pass(&shared, 0), LOOK);
+    assert!(shared.monitor.is_watching());
+    // Awake, holding nothing, it is watched on.
+    ran(&shared, &victim[0], task);
+    assert_eq!(state.pass(&shared, LOOK), LOOK * 2);
+    // Asleep, it is found by the first look, which watches on; the second stops.
+    asleep();
+    assert_eq!(state.pass(&shared, LOOK * 2), LOOK * 3);
+    assert!(shared.monitor.is_watching());
+    assert_eq!(state.pass(&shared, LOOK * 3), NO_DEADLINE);
+    assert!(!shared.monitor.is_watching());
+    // Stopped, it is not quiet: a pass for timers, which finds none awake, does not watch.
+    shared.monitor.unpark();
+    assert_eq!(state.pass(&shared, LOOK * 4), NO_DEADLINE);
+    assert_eq!(probe.0.load(Ordering::SeqCst), 2);
+    // A task it wakes in its idle turn, its first since it slept, clears its flag and wakes the monitor.
+    let task = queued(&shared, &service, &victim[0]);
+    super::wake_for_local(&shared, 1, 1);
+    assert!(!worker.is_sleeping());
+    assert_eq!(probe.0.load(Ordering::SeqCst), 3);
+    assert_eq!(state.pass(&shared, LOOK * 5), LOOK * 6);
+    ran(&shared, &victim[0], task);
+    // A task queued as the monitor stops, after the first look found it asleep, is seen by the look that stops, which watches on, whatever its flag says.
+    asleep();
+    assert_eq!(state.pass(&shared, LOOK * 6), LOOK * 7);
+    let task = queued(&shared, &service, &victim[0]);
+    worker.set_sleeping(true);
+    assert_eq!(state.pass(&shared, LOOK * 7), LOOK * 8);
+    assert!(shared.monitor.is_watching());
+    ran(&shared, &victim[0], task);
+    // Awake again before shutdown wakes every worker.
+    worker.set_sleeping(false);
 }
 
 #[test]
-fn a_worker_that_keeps_its_tasks_wakes_a_watcher_only_when_none_watches() {
+fn a_look_runs_the_timer_pass_only_when_it_marks_a_worker() {
+    use crate::monitor::{LOOK, STALL, State};
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+    #[derive(Default)]
+    struct Probe(AtomicUsize);
+    impl std::task::Wake for Probe {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    let (shared, service, _local, victim) = two_workers();
+    let probe = Arc::new(Probe::default());
+    let mut state = State::new(&shared);
+    shared.affine.store(true, Ordering::Relaxed);
+    shared.workers[1].affine.store(true, Ordering::Relaxed);
+    // The timer's deadline, read before the passes' clock, so that it is due by their times however long the test takes to reach them.
+    let due = crate::worker_timers::now(&shared);
+    let start = crate::worker_timers::clock(&shared);
+    // Worker 1 holds a task; with no timers, the timer pass is next due when woken.
+    let task = queued(&shared, &service, &victim[0]);
+    assert_eq!(state.pass(&shared, start), start + LOOK);
+    // It turns, still holding the task, and a timer falls due on it, whose wake for timers the monitor has spent.
+    shared.workers[1].beat();
+    shared.timer_next.store(1, Ordering::Relaxed);
+    let registration =
+        crate::worker_timers::register(&shared, due, std::task::Waker::from(Arc::clone(&probe)))
+            .unwrap();
+    shared.monitor.forget_wake_for_timers();
+    assert_eq!(state.pass(&shared, start + LOOK), start + LOOK * 2);
+    // Overdue for the stall, the timer is left by a pass that only looks, which marks no worker, the turn having restarted the hold.
+    state.pass(&shared, start + STALL + LOOK / 2);
+    assert_eq!(shared.workers[1].stuck(), None);
+    assert_eq!(probe.0.load(Ordering::SeqCst), 0);
+    // The look that marks the worker runs the timer pass in the same pass, which fires the timer.
+    state.pass(&shared, start + LOOK + STALL);
+    assert!(shared.workers[1].stuck().is_some());
+    assert_eq!(probe.0.load(Ordering::SeqCst), 1);
+    drop(registration);
+    ran(&shared, &victim[0], task);
+}
+
+#[test]
+fn a_look_ends_the_mark_of_an_affine_worker_that_turns_or_sleeps() {
+    use crate::monitor::{LOOK, STALL, State};
+    let (shared, service, _local, victim) = two_workers();
+    let mut state = State::new(&shared);
+    shared.affine.store(true, Ordering::Relaxed);
+    shared.workers[1].affine.store(true, Ordering::Relaxed);
+    let worker = &shared.workers[1];
+    // Marked after holding a task for the stall, at one heartbeat, and then drained.
+    let task = queued(&shared, &service, &victim[0]);
+    state.pass(&shared, 0);
+    state.pass(&shared, STALL);
+    assert_eq!(worker.stuck(), Some(Stuck::Unclassified));
+    ran(&shared, &victim[0], task);
+    // A look while it holds nothing, at the same heartbeat, keeps the mark.
+    assert_eq!(state.look(&shared, STALL + LOOK), (STALL + LOOK * 2, false));
+    assert_eq!(worker.stuck(), Some(Stuck::Unclassified));
+    // It turns: the next look ends the mark, though no timer pass follows it.
+    worker.beat();
+    assert_eq!(
+        state.look(&shared, STALL + LOOK * 2),
+        (STALL + LOOK * 3, false)
+    );
+    assert_eq!(worker.stuck(), None);
+    // Marked again, in idle code, and then asleep: the next look ends that mark too, keeping its class until then.
+    let task = queued(&shared, &service, &victim[0]);
+    worker.heartbeat.idle.store(true, Ordering::Relaxed);
+    let start = STALL + LOOK * 3;
+    assert_eq!(state.look(&shared, start), (start + LOOK, false));
+    assert_eq!(
+        state.look(&shared, start + STALL),
+        (start + STALL + LOOK, true)
+    );
+    assert_eq!(worker.stuck(), Some(Stuck::LeavingIdle));
+    ran(&shared, &victim[0], task);
+    worker.set_sleeping(true);
+    state.look(&shared, start + STALL + LOOK);
+    assert_eq!(worker.stuck(), None);
+    // Awake again before shutdown wakes every worker, since this one has no thread to wake.
+    worker.set_sleeping(false);
+}
+
+#[test]
+fn an_affine_worker_that_keeps_its_tasks_wakes_no_idle_worker_unless_it_is_stuck() {
     use super::wake_for_local;
     let (shared, _service, _local, _victims) = workers(3);
     // Worker 2 is idle; this thread stands in for it, so waking it needs no unpark.
@@ -932,27 +961,30 @@ fn a_worker_that_keeps_its_tasks_wakes_a_watcher_only_when_none_watches() {
         shared.workers[2].set_sleeping(false);
         woke
     };
-    // A worker that is not affine wakes one to take its tasks, watched or not.
-    watched_by(&shared, 1, 1);
+    // A worker that is not affine wakes one to take its tasks.
     assert!(wakes(), "not affine");
+    assert!(!shared.monitor.is_watching());
     shared.affine.store(true, Ordering::Relaxed);
     shared.workers[1].affine.store(true, Ordering::Relaxed);
-    // An affine one wakes one to watch it, unless one already does, which looks again within half the threshold, turned since or not.
-    assert!(!wakes(), "watched");
-    shared.workers[1].beat();
-    assert!(!wakes(), "turned since");
-    watched_by(&shared, 1, 0);
-    assert!(wakes(), "unwatched");
+    // An affine one wakes none, and has the monitor watch it instead.
+    assert!(!wakes(), "affine");
+    assert!(shared.monitor.is_watching());
     // Stuck, its queues are open to any idle worker, which it wakes.
-    watched_by(&shared, 1, 1);
     shared.workers[1].set_stuck(Some(Stuck::Poll));
     assert!(wakes(), "stuck");
     shared.workers[1].set_stuck(None);
-    watched_by(&shared, 1, 0);
+    // It clears its own sleeping flag, as in an idle turn that wakes its own tasks, so that remote wakes pass it by.
+    shared.workers[1]
+        .thread
+        .set(std::thread::current())
+        .unwrap();
+    shared.workers[1].set_sleeping(true);
+    assert!(!wakes(), "its own flag");
+    assert!(!shared.workers[1].is_sleeping());
 }
 
 #[test]
-fn an_affine_worker_without_rescue_wakes_no_watcher() {
+fn an_affine_worker_without_rescue_wakes_nothing() {
     use super::wake_for_local;
     let (shared, _service, _local, _victims) = workers_rescuing(3, false);
     shared.workers[2]
@@ -968,11 +1000,12 @@ fn an_affine_worker_without_rescue_wakes_no_watcher() {
     };
     // Not affine, it wakes one to take its tasks, as with rescue.
     assert!(wakes(), "not affine");
-    // Affine, its tasks are never taken from it, and nothing watches it: unwatched, it wakes none.
+    // Affine, its tasks are never taken from it, and nothing watches it: it wakes neither an idle worker nor the monitor.
     shared.affine.store(true, Ordering::Relaxed);
     shared.workers[1].affine.store(true, Ordering::Relaxed);
     assert!(!wakes(), "affine without rescue");
-    // But it clears its own sleeping flag, as in an idle turn that wakes its own tasks, so that remote wakes pass it by.
+    assert!(!shared.monitor.is_watching());
+    // But it clears its own sleeping flag, as with rescue.
     shared.workers[1]
         .thread
         .set(std::thread::current())
@@ -981,62 +1014,6 @@ fn an_affine_worker_without_rescue_wakes_no_watcher() {
     wake_for_local(&shared, 1, 1);
     assert!(!shared.workers[1].is_sleeping());
 }
-
-#[test]
-fn a_worker_leaving_idle_hands_on_no_watch_that_another_keeps() {
-    use super::hand_off;
-    use futures_lite::future::block_on;
-    let (shared, service, local, victims) = workers(3);
-    shared.workers[2]
-        .thread
-        .set(std::thread::current())
-        .unwrap();
-    shared.affine.store(true, Ordering::Relaxed);
-    shared.workers[1].affine.store(true, Ordering::Relaxed);
-    let task = queued_on(&shared, &service, 1, &victims[0][0]);
-    // Whether leaving idle woke worker 2 to watch worker 1.
-    let hands_on = || {
-        shared.workers[2].set_sleeping(true);
-        hand_off(&shared, 0);
-        let woke = !shared.workers[2].is_sleeping();
-        shared.workers[2].set_sleeping(false);
-        woke
-    };
-    watched_by(&shared, 1, 1);
-    assert!(!hands_on(), "another watches it");
-    shared.workers[1].beat();
-    assert!(!hands_on(), "another watches it, turned since");
-    watched_by(&shared, 1, 0);
-    assert!(hands_on(), "nobody else watches it");
-    // Marked stuck, its queues are open to any idle worker, which it wakes, watched or not.
-    watched_by(&shared, 1, 1);
-    shared.workers[1].set_stuck(Some(Stuck::Poll));
-    assert!(hands_on(), "stuck");
-    shared.workers[1].set_stuck(None);
-    watched_by(&shared, 1, 0);
-    super::search(&shared, &local, 1, Some(1))
-        .success()
-        .unwrap()
-        .run();
-    shared.retire_runnable();
-    block_on(task).unwrap();
-}
-
-#[test]
-fn the_shorter_wait_bounds_the_park() {
-    use super::shorter;
-    use std::time::Duration;
-    let (one, two) = (
-        Some(Duration::from_millis(1)),
-        Some(Duration::from_millis(2)),
-    );
-    assert_eq!(shorter(one, two), one);
-    assert_eq!(shorter(two, one), one);
-    assert_eq!(shorter(None, two), two);
-    assert_eq!(shorter(one, None), one);
-    assert_eq!(shorter(None, None), None);
-}
-
 // Freezing a batch flips the two queues: the batch is what was ready, in order, wakes during it fill the emptied queue for the next batch, and other workers can still steal from both.
 #[test]
 fn freezing_a_batch_leaves_the_emptied_queue_for_wakes() {

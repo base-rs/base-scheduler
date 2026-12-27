@@ -135,6 +135,12 @@ fn passes_rescue_timers_left_due_for_the_stall_on_busy_workers() {
     drop((first, second, third));
 }
 
+// A pass that a wake for timers brings, as those this test's passes stand for, between the deadlines the monitor plans.
+fn woken_pass(state: &mut State, shared: &Arc<Shared>, now: u64) -> u64 {
+    shared.monitor.unpark();
+    state.pass(shared, now)
+}
+
 #[test]
 fn rescues_are_classified_by_what_the_worker_was_doing() {
     let shared = shared(2, true);
@@ -146,29 +152,29 @@ fn rescues_are_classified_by_what_the_worker_was_doing() {
     // A worker that completes a poll within a period of being marked is in a long batch, and its first rescue counts as one.
     let first = expired_timer(&shared, 1, &probe);
     let due = shared.workers[1].timers.deadline.load(Ordering::Relaxed);
-    state.pass(&shared, due + STALL);
+    woken_pass(&mut state, &shared, due + STALL);
     assert_eq!(shared.workers[1].stuck(), Some(Stuck::Unclassified));
     // A pass less than a period after the mark, after an unpark, leaves it unclassified even though no poll has completed yet.
-    state.pass(&shared, due + STALL + PERIOD / 2);
+    woken_pass(&mut state, &shared, due + STALL + PERIOD / 2);
     assert_eq!(shared.workers[1].stuck(), Some(Stuck::Unclassified));
     shared.workers[1]
         .heartbeat
         .polls
         .fetch_add(1, Ordering::Relaxed);
-    state.pass(&shared, due + STALL + PERIOD);
+    woken_pass(&mut state, &shared, due + STALL + PERIOD);
     assert_eq!(shared.workers[1].stuck(), Some(Stuck::Batch));
     assert_eq!(count(&counters.long_batches), 1);
     shared.workers[1].beat();
-    state.pass(&shared, due + STALL + PERIOD * 2);
+    woken_pass(&mut state, &shared, due + STALL + PERIOD * 2);
     assert_eq!(shared.workers[1].stuck(), None);
 
     // One that reaches a turn boundary before it is classified was making progress too.
     let second = expired_timer(&shared, 1, &probe);
     let due = shared.workers[1].timers.deadline.load(Ordering::Relaxed);
-    state.pass(&shared, due + STALL);
+    woken_pass(&mut state, &shared, due + STALL);
     assert_eq!(shared.workers[1].stuck(), Some(Stuck::Unclassified));
     shared.workers[1].beat();
-    state.pass(&shared, due + STALL + PERIOD);
+    woken_pass(&mut state, &shared, due + STALL + PERIOD);
     assert_eq!(shared.workers[1].stuck(), None);
     assert_eq!(count(&counters.long_batches), 2);
 
@@ -179,7 +185,7 @@ fn rescues_are_classified_by_what_the_worker_was_doing() {
         .store(true, Ordering::Relaxed);
     let third = expired_timer(&shared, 0, &probe);
     let due = shared.workers[0].timers.deadline.load(Ordering::Relaxed);
-    state.pass(&shared, due + STALL);
+    woken_pass(&mut state, &shared, due + STALL);
     assert_eq!(shared.workers[0].stuck(), Some(Stuck::LeavingIdle));
     assert_eq!(count(&counters.leaving_idle), 1);
     shared.workers[0]
@@ -187,13 +193,13 @@ fn rescues_are_classified_by_what_the_worker_was_doing() {
         .idle
         .store(false, Ordering::Relaxed);
     shared.workers[0].beat();
-    state.pass(&shared, due + STALL + PERIOD);
+    woken_pass(&mut state, &shared, due + STALL + PERIOD);
     assert_eq!(shared.workers[0].stuck(), None);
 
     // An idle worker's rescue of an unclassified victim waits for the victim's class.
     let fourth = expired_timer(&shared, 1, &probe);
     let due = shared.workers[1].timers.deadline.load(Ordering::Relaxed);
-    state.pass(&shared, due + STALL);
+    woken_pass(&mut state, &shared, due + STALL);
     let fifth = expired_timer(&shared, 1, &probe);
     assert!(assist(&shared, 0, &mut worker_timers::buffer()));
     assert_eq!(
@@ -203,12 +209,12 @@ fn rescues_are_classified_by_what_the_worker_was_doing() {
         2
     );
     assert_eq!(count(&counters.stuck_polls), 0);
-    state.pass(&shared, due + STALL + PERIOD);
+    woken_pass(&mut state, &shared, due + STALL + PERIOD);
     assert_eq!(shared.workers[1].stuck(), Some(Stuck::Poll));
     assert_eq!(count(&counters.stuck_polls), 2);
     assert_eq!(count(&counters.timers), 5);
     shared.workers[1].beat();
-    state.pass(&shared, due + STALL + PERIOD * 2);
+    woken_pass(&mut state, &shared, due + STALL + PERIOD * 2);
     drop((first, second, third, fourth, fifth));
 }
 

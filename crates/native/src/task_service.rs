@@ -75,7 +75,7 @@ pub(crate) struct Shared {
     pub(crate) timer_next: AtomicUsize,
     // Whether stalled workers' timers are rescued; `NativeExecutorOptions::stall_rescue`.
     pub(crate) rescue: bool,
-    // Whether any worker's selector worker is affine, so that idle workers need to watch (`design/selector-affinity.md`); set as workers enter their drivers.
+    // Whether any worker's selector worker is affine, so that the stall monitor needs to watch (`design/selector-affinity.md`) and the steal search to check; set as workers enter their drivers.
     pub(crate) affine: std::sync::atomic::AtomicBool,
     pub(crate) monitor: crate::monitor::Monitor,
     #[cfg(test)]
