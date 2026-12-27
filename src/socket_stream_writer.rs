@@ -1,7 +1,7 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-use crate::{Cancellation, IoBuf, OperationError, OperationResult};
+use crate::{Cancellation, IoBuf, OperationError, OperationResult, Reservation};
 use std::{
     future::Future,
     io::{self, IoSlice},
@@ -13,6 +13,12 @@ use std::{
 pub trait SocketStreamWriter: Send {
     /// The owned storage accepted by [`submit`](Self::submit).
     type Buffer: IoBuf;
+
+    /// The room the layers below this writer need around each payload, such as a TLS record's header and tag, so that a protocol allocates segments its own framing and theirs fill in place, through a [`Layer`](base_buffer::Layer) over its provider. It describes room and holds none. [`Reservation::NONE`] by default, for a writer that frames nothing itself; a writer that wraps another forwards it, adding its own room with [`Reservation::above`].
+    #[inline]
+    fn reservation(&self) -> Reservation {
+        Reservation::NONE
+    }
 
     /// Await previous accepted output, then write once from borrowed storage. The count can be short; this call does not accept the unwritten suffix. No backend accesses the borrowed bytes between polls.
     fn write(

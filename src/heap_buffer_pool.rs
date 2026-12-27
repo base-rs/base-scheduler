@@ -1,7 +1,7 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-use crate::{BufferLease, BufferPoolOptions, Cancellation, Cancelled, Provider, SlotPool};
+use crate::{BufferPoolOptions, Cancellation, Cancelled, OwnedBuffer, Provider, SlotPool};
 use std::{
     future::{Future, poll_fn},
     io,
@@ -9,11 +9,11 @@ use std::{
     task::Poll,
 };
 
-/// A bounded, shareable collection of stable initialized slots in one contiguous slab: base-buffer's [`SlotPool`], waiting with cancellation. Construction reserves all payload storage; acquiring, splitting, freezing, slicing, and returning leases allocate no payload or reference-count wrappers.
+/// A bounded, shareable collection of stable initialized slots in one contiguous slab: base-buffer's [`SlotPool`], waiting with cancellation. Construction reserves all payload storage; acquiring, splitting, sharing, slicing, and returning buffers allocate nothing.
 ///
-/// Pools may be shared across connections and file pipelines. Exhaustion waits with cancellation instead of growing the pool. Retained views count against capacity. This portable implementation of `BufferPool` uses a heap allocation. Backends may supply another pool implementation with the same ownership contract.
+/// Pools may be shared across connections and file pipelines. Exhaustion waits with cancellation instead of growing the pool. Retained shared buffers count against the pool. This portable implementation of `BufferPool` uses a heap allocation. Backends may supply another pool implementation with the same ownership contract.
 ///
-/// The pool wakes its waiters after releasing their list, as base-buffer's [`SlotPool`] does, and a [`Cancellation`] wakes its own after releasing every lock, so a waker either wakes may return a slot of the same pool, or poll or drop a pending `acquire` of it or any other wait, within `wake`. Leases are dropped in task context, never in an interrupt handler, as base-buffer's [`SlotPool`] states.
+/// The pool wakes its waiters after releasing their list, as base-buffer's [`SlotPool`] does, and a [`Cancellation`] wakes its own after releasing every lock, so a waker either wakes may return a slot of the same pool, or poll or drop a pending `acquire` of it or any other wait, within `wake`. Buffers holding slots are dropped in task context, never in an interrupt handler, as base-buffer's [`SlotPool`] states.
 #[derive(Clone)]
 pub struct HeapBufferPool(SlotPool);
 
@@ -30,10 +30,10 @@ impl HeapBufferPool {
         Ok(Self(SlotPool::with_options(options)?))
     }
 
-    /// The total number of slots, including leased and frozen ones.
+    /// The total number of slots, including acquired and shared ones.
     #[inline]
-    pub fn capacity(&self) -> usize {
-        self.0.capacity()
+    pub fn buffer_count(&self) -> usize {
+        self.0.buffer_count()
     }
 
     /// The usable length, in bytes, of each slot.
@@ -48,14 +48,14 @@ impl HeapBufferPool {
         self.0.alignment()
     }
 
-    /// Acquire exclusive writable storage immediately, or return `None` without allocating.
+    /// Acquire a slot as an exclusive, writable buffer immediately, or return `None` without allocating.
     #[inline]
-    pub fn try_acquire(&self) -> Option<BufferLease> {
+    pub fn try_acquire(&self) -> Option<OwnedBuffer> {
         self.0.try_acquire()
     }
 
-    /// Wait for one lease. Pre-cancellation leaves capacity unchanged; a successfully acquired lease wins a later cancellation race.
-    pub async fn acquire(&self, cancellation: &Cancellation) -> Result<BufferLease, Cancelled> {
+    /// Wait for one slot. Pre-cancellation leaves the pool unchanged; a slot successfully acquired wins a later cancellation race.
+    pub async fn acquire(&self, cancellation: &Cancellation) -> Result<OwnedBuffer, Cancelled> {
         cancellation.check()?;
         if let Some(buffer) = self.0.try_acquire() {
             return Ok(buffer);
@@ -73,16 +73,21 @@ impl HeapBufferPool {
 }
 
 impl Provider for HeapBufferPool {
+    /// A free slot, as [`SlotPool`] provides one: when the payload fits, without waiting.
     #[inline]
-    fn slot_pool(&self) -> &SlotPool {
-        &self.0
+    fn allocate(&self, payload: usize) -> Option<OwnedBuffer> {
+        self.0.allocate(payload)
+    }
+
+    #[inline]
+    fn slot_pool(&self) -> Option<&SlotPool> {
+        Some(&self.0)
     }
 }
 
 impl crate::BufferPool for HeapBufferPool {
-    type Buffer = BufferLease;
-    fn capacity(&self) -> usize {
-        HeapBufferPool::capacity(self)
+    fn buffer_count(&self) -> usize {
+        HeapBufferPool::buffer_count(self)
     }
     fn buffer_size(&self) -> usize {
         HeapBufferPool::buffer_size(self)
@@ -90,10 +95,10 @@ impl crate::BufferPool for HeapBufferPool {
     fn alignment(&self) -> usize {
         HeapBufferPool::alignment(self)
     }
-    fn try_acquire(&self) -> Option<Self::Buffer> {
+    fn try_acquire(&self) -> Option<OwnedBuffer> {
         HeapBufferPool::try_acquire(self)
     }
-    async fn acquire(&self, cancellation: &Cancellation) -> Result<Self::Buffer, Cancelled> {
+    async fn acquire(&self, cancellation: &Cancellation) -> Result<OwnedBuffer, Cancelled> {
         HeapBufferPool::acquire(self, cancellation).await
     }
 }

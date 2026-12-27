@@ -7,7 +7,7 @@ use crate::readiness_driver::Registration;
 use crate::socket_io;
 use crate::{NativeSocket, ReadinessSelector};
 use base_scheduler::{
-    BufferPool, BufferPoolOptions, BufferPooling, Cancellation, OperationResult,
+    BufferPoolOptions, BufferPooling, Cancellation, OperationResult,
     SocketReceiveFlags, SocketReceiveResult, SocketStreamReader,
 };
 #[cfg(unix)]
@@ -334,9 +334,7 @@ where
 }
 
 impl<const SUPPORT_OOB: bool> SocketStreamReader for ReadinessSocketStreamReader<'_, SUPPORT_OOB> {
-    type Buffer = <base_scheduler::HeapBufferPool as BufferPool>::Buffer;
-
-    fn with_oob_support<const OOB: bool>(self) -> impl SocketStreamReader<Buffer = Self::Buffer> {
+    fn with_oob_support<const OOB: bool>(self) -> impl SocketStreamReader {
         ReadinessSocketStreamReader::<OOB> {
             scheduler: self.scheduler,
             socket: self.socket,
@@ -350,7 +348,7 @@ impl<const SUPPORT_OOB: bool> SocketStreamReader for ReadinessSocketStreamReader
         }
     }
 
-    async fn read(&mut self, cancellation: &Cancellation) -> OperationResult<Option<Self::Buffer>> {
+    async fn read(&mut self, cancellation: &Cancellation) -> OperationResult<Option<base_scheduler::OwnedBuffer>> {
         cancellation.check()?;
         if self.closed || self.eof {
             return Ok(None);
@@ -366,7 +364,7 @@ impl<const SUPPORT_OOB: bool> SocketStreamReader for ReadinessSocketStreamReader
             if self.wait_first() {
                 self.wait_readable(cancellation).await?;
             }
-            // The lease does not borrow the pool, so the receive can borrow the reader.
+            // The buffer does not borrow the pool, so the receive can borrow the reader.
             let mut buffer = self
                 .pool
                 .as_ref()
@@ -388,6 +386,8 @@ impl<const SUPPORT_OOB: bool> SocketStreamReader for ReadinessSocketStreamReader
                         self.eof = true;
                         return Ok(None);
                     }
+                    // The backend never reports more bytes than it was given room for.
+                    debug_assert!(count <= buffer.len());
                     buffer.truncate(count);
                     return Ok(Some(buffer));
                 }

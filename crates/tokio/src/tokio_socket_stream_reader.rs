@@ -4,8 +4,8 @@
 use crate::Interest;
 use crate::{TokioScheduler, TokioSocket};
 use base_scheduler::{
-    BufferPool, BufferPoolOptions, BufferPooling, Cancellation, OperationResult,
-    SocketReceiveFlags, SocketReceiveResult, SocketStreamReader,
+    BufferPoolOptions, BufferPooling, Cancellation, OperationResult, SocketReceiveFlags,
+    SocketReceiveResult, SocketStreamReader,
 };
 use std::{
     future::{Future, poll_fn},
@@ -151,9 +151,7 @@ macro_rules! receive {
 }
 
 impl<const SUPPORT_OOB: bool> SocketStreamReader for TokioSocketStreamReader<'_, SUPPORT_OOB> {
-    type Buffer = <base_scheduler::HeapBufferPool as BufferPool>::Buffer;
-
-    fn with_oob_support<const OOB: bool>(self) -> impl SocketStreamReader<Buffer = Self::Buffer> {
+    fn with_oob_support<const OOB: bool>(self) -> impl SocketStreamReader {
         TokioSocketStreamReader::<OOB> {
             scheduler: self.scheduler,
             socket: self.socket,
@@ -163,7 +161,10 @@ impl<const SUPPORT_OOB: bool> SocketStreamReader for TokioSocketStreamReader<'_,
         }
     }
 
-    async fn read(&mut self, cancellation: &Cancellation) -> OperationResult<Option<Self::Buffer>> {
+    async fn read(
+        &mut self,
+        cancellation: &Cancellation,
+    ) -> OperationResult<Option<base_scheduler::OwnedBuffer>> {
         cancellation.check()?;
         if self.closed || self.eof {
             return Ok(None);
@@ -184,7 +185,7 @@ impl<const SUPPORT_OOB: bool> SocketStreamReader for TokioSocketStreamReader<'_,
                     .socket_wait(&self.socket, Interest::Readable, cancellation)
                     .await?;
             }
-            // The lease does not borrow the pool, so the receive can borrow the reader.
+            // The buffer does not borrow the pool, so the receive can borrow the reader.
             let mut buffer = self
                 .pool
                 .as_ref()
@@ -215,6 +216,8 @@ impl<const SUPPORT_OOB: bool> SocketStreamReader for TokioSocketStreamReader<'_,
                     if count == 0 {
                         return Ok(None);
                     }
+                    // The backend never reports more bytes than it was given room for.
+                    debug_assert!(count <= buffer.len());
                     buffer.truncate(count);
                     return Ok(Some(buffer));
                 }

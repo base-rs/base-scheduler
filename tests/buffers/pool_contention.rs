@@ -20,8 +20,8 @@ fn racing_exhaustion_and_returns_do_not_lose_capacity_or_notifications() {
                     buffer.as_mut().fill(value);
                     std::thread::yield_now();
                     assert_eq!(buffer.as_ref(), [value; 16]);
-                    let frozen = buffer.freeze();
-                    assert_eq!(frozen.view(..4).as_ref(), [value; 4]);
+                    let frozen = buffer.share();
+                    assert_eq!(frozen.range(..4).as_ref(), [value; 4]);
                     drop(frozen);
                     progress.send(()).unwrap();
                 }

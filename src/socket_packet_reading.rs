@@ -2,7 +2,7 @@
 // Copyright, 2026, by Samuel Williams.
 
 use crate::{
-    BufferPool, BufferPooling, SocketOperation, SocketPacketReader, SocketReceiveMessageMut,
+    BufferPooling, OwnedBuffer, SocketOperation, SocketPacketReader, SocketReceiveMessageMut,
 };
 use std::io;
 
@@ -17,9 +17,7 @@ pub trait SocketPacketReading: SocketOperation + BufferPooling {
         &'scheduler self,
         socket: &Self::Socket,
     ) -> io::Result<
-        impl SocketPacketReader<
-            Message: SocketReceiveMessageMut<Payload = <Self::Pool as BufferPool>::Buffer>,
-        >
+        impl SocketPacketReader<Message: SocketReceiveMessageMut<Payload = OwnedBuffer>>
         + 'scheduler
         + use<'scheduler, Self>,
     >
@@ -33,9 +31,7 @@ pub trait SocketPacketReading: SocketOperation + BufferPooling {
         socket: &Self::Socket,
         pool: Self::Pool,
     ) -> io::Result<
-        impl SocketPacketReader<
-            Message: SocketReceiveMessageMut<Payload = <Self::Pool as BufferPool>::Buffer>,
-        >
+        impl SocketPacketReader<Message: SocketReceiveMessageMut<Payload = OwnedBuffer>>
         + 'scheduler
         + use<'scheduler, Self>,
     >

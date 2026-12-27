@@ -12,7 +12,7 @@ use std::io;
 ///
 /// ```
 /// use base_scheduler::{BufferPoolOptions, BufferPooling, Cancellation, IoBuf,
-///     OperationResult, ReceiveBuffer, SocketPacketReading, SocketPacketReader, SocketReceiveMessage};
+///     OperationResult, SocketPacketReading, SocketPacketReader, SocketReceiveMessage};
 ///
 /// async fn receive<S: SocketPacketReading>(scheduler: &S, socket: &S::Socket,
 ///     cancellation: &Cancellation) -> OperationResult<()>
@@ -23,9 +23,9 @@ use std::io;
 ///     reader.close().await?;
 ///     drop(reader);
 ///     if let Some(message) = received? {
-///         let frozen = message.into_payload().freeze();
-///         let frame = frozen.clone().slice(..);
-///         drop((frame, frozen));
+///         let shared = message.into_payload().share();
+///         let frame = shared.range(..);
+///         drop((frame, shared));
 ///     }
 ///     Ok(())
 /// }

@@ -323,7 +323,7 @@ fn portable_pool_capacity_is_independent_of_worker_count() {
         })
         .unwrap();
         let options = BufferPoolOptions::new(3, 64);
-        assert_eq!(scheduler.buffer_pool(options).unwrap().capacity(), 3);
+        assert_eq!(scheduler.buffer_pool(options).unwrap().buffer_count(), 3);
         scheduler.block_on(scheduler.shutdown());
     }
 }

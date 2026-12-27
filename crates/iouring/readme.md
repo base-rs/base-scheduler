@@ -66,7 +66,7 @@ The kernel rearms a multishot request across receives. Only a CQE without `IORIN
 
 Each receiver retains one admission slot until EOF or close, even while its buffer pool is exhausted. Reserve additional capacity for sends and other operations which can wait for the ring. `RecvMsgMultishotOptions` defaults to eight 64 KiB payload buffers per receiver, with additional metadata storage. This is setup-time allocation; delivery reuses the request and reserved result queue. Call `close().await` before exclusive socket close to cancel and await the final original completion. Drop requests cancellation without waiting. Returned leases remain valid after receiver or scheduler shutdown. Dropping or forgetting an individual `receive` future cannot expose its caller's memory to the kernel. A token already cancelled before `receive` leaves the receiver unchanged; cancellation of a pending wait closes the receiver before returning. Queued successful receives win concurrent cancellation.
 
-Unexpected driver failure retains unknown kernel-accessible receive storage and reports an I/O error to the receiver. Already delivered leases remain safe to inspect. Unlike an owned single-shot operation, the receiver has no caller-supplied in-flight buffer to return.
+Unexpected driver failure retains unknown kernel-accessible receive storage and reports an I/O error to the receiver. Already delivered buffers remain safe to inspect. Unlike an owned single-shot operation, the receiver has no caller-supplied in-flight buffer to return.
 
 The completion engine is adapted from Socketry revision `7a70586d5d37fb640d696d0c03a05b2ee3cbe06b`, preserving its MIT attribution.
 

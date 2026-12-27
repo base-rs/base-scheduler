@@ -25,8 +25,8 @@ fn measure(threads: usize, iterations: usize, shared: bool, frozen: bool) -> ser
                 let mut buffer = pool.try_acquire().unwrap();
                 black_box(buffer.as_mut())[0] = 42;
                 if frozen {
-                    let buffer = buffer.freeze();
-                    black_box(buffer.view(..64));
+                    let buffer = buffer.share();
+                    black_box(buffer.range(..64));
                 } else {
                     black_box(buffer);
                 }

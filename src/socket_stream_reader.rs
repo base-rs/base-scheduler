@@ -1,7 +1,7 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-use crate::{Cancellation, OperationResult, ReceiveBuffer};
+use crate::{Cancellation, OperationResult, OwnedBuffer};
 use std::{
     future::Future,
     io::{self, IoSliceMut},
@@ -13,9 +13,6 @@ use std::{
 ///
 /// If an owned-operation future is abandoned while backend access continues, subsequent operations may report `WouldBlock` until it retires. Await `close` to establish retirement; separate handles provide independent lanes.
 pub trait SocketStreamReader: Send {
-    /// The owned chunk returned by [`read`](Self::read).
-    type Buffer: ReceiveBuffer;
-
     /// Select whether ordinary reads must preserve progress across TCP urgent-data
     /// boundaries. OOB support is disabled by default. The const parameter lets
     /// backends specialize readiness handling without a runtime option check.
@@ -26,20 +23,18 @@ pub trait SocketStreamReader: Send {
     /// With support enabled, ordinary reads remain usable across urgent marks;
     /// receiving the urgent byte itself remains a separate socket operation.
     /// Backends that always use conservative reads need no specialization.
-    fn with_oob_support<const SUPPORT_OOB: bool>(
-        self,
-    ) -> impl SocketStreamReader<Buffer = Self::Buffer>
+    fn with_oob_support<const SUPPORT_OOB: bool>(self) -> impl SocketStreamReader
     where
         Self: Sized,
     {
         self
     }
 
-    /// Read an owned initialized chunk. `None` means EOF or a closed reader. Holding every pool lease waits for capacity with cancellation. Idle readiness waits need not retain a payload buffer.
+    /// Read an owned initialized chunk, from the reader's pool. `None` means EOF or a closed reader. With every pool buffer held, it waits for one with cancellation. Idle readiness waits need not retain a payload buffer.
     fn read(
         &mut self,
         cancellation: &Cancellation,
-    ) -> impl Future<Output = OperationResult<Option<Self::Buffer>>> + Send;
+    ) -> impl Future<Output = OperationResult<Option<OwnedBuffer>>> + Send;
 
     /// Read once into borrowed storage, returning a possibly short count. Zero with nonempty storage is EOF. An empty destination completes with zero after checking that the handle is open and cancellation has not been requested, without establishing EOF. Successful progress wins concurrent cancellation.
     fn read_into(

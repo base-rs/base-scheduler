@@ -38,7 +38,7 @@ notes-exclude = ["benchmarks", "design", "performance", "results.md"]
 reviewers = ["base-rs/maintainers"]
 
 [dependencies]
-base-buffer = "0.4.1"
+base-buffer = "0.5.0"
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(coverage)'] }

@@ -18,7 +18,7 @@
 //! | [`FileReading`] | [`FileReader`] | Owned-buffer `read` at the OS cursor, or `read_at` an explicit offset. |
 //! | [`FileWriting`] | [`FileWriter`] | Owned-buffer `write` at the OS cursor, `write_at` an explicit offset, or `write_all`. |
 //!
-//! Use one handle per sequential execution, with separate readers and writers for concurrent tasks. Borrowed-only readers allocate no receive pool; owned reads initialize a default pool lazily, or use a shared [`BufferPool`] passed to `socket_stream_reader_with_pool` or `socket_packet_reader_with_pool`. Retained chunks can [`freeze`](ReceiveBuffer::freeze) into immutable views that move between tasks. File handles have no private logical position, and file operations return the original buffer owner alongside the [`BufferResult`].
+//! Use one handle per sequential execution, with separate readers and writers for concurrent tasks. Borrowed-only readers allocate no receive pool; owned reads initialize a default pool lazily, or use a shared [`BufferPool`] passed to `socket_stream_reader_with_pool` or `socket_packet_reader_with_pool`. Owned reads return [`OwnedBuffer`]s, which can [`share`](OwnedBuffer::share) into immutable [`SharedBuffer`]s that move between tasks. File handles have no private logical position, and file operations return the original buffer owner alongside the [`BufferResult`].
 //!
 //! Call `close().await` on each handle before dropping it and exclusively closing its resource, flushing successful stream output first. Dropping a handle is not an awaited cleanup barrier.
 //!
@@ -161,8 +161,8 @@ pub use advice_mode::AdviceMode;
 pub use allocation_mode::AllocationMode;
 // The owned-I/O traits and pool storage, defined in base-buffer.
 pub use base_buffer::{
-    BufferLease, BufferPoolOptions, BufferPoolOptionsError, BufferSlice, IoBuf, IoBufMut,
-    IoBufSequence, IoBufSequenceMut, Provider, ReceiveBuffer, SharedLease, SlotPool,
+    BufferPoolOptions, BufferPoolOptionsError, BufferSlice, IoBuf, IoBufMut, IoBufSequence,
+    IoBufSequenceMut, OwnedBuffer, Provider, Reservation, SharedBuffer, SlotPool,
 };
 pub use blocking::Blocking;
 pub use blocking_error::BlockingError;

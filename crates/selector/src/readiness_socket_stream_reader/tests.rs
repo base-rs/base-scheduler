@@ -526,7 +526,7 @@ fn pooled_reads_release_their_buffer_while_waiting_on_the_bound_registration() {
     }
     // Cancellation also ends a wait for a pooled slot.
     direction.publish();
-    let lease = block_on(pool.acquire(&never)).unwrap();
+    let buffer = block_on(pool.acquire(&never)).unwrap();
     let cancellation = Cancellation::new();
     {
         let mut reading = pin!(reader.read(&cancellation));
@@ -537,7 +537,7 @@ fn pooled_reads_release_their_buffer_while_waiting_on_the_bound_registration() {
             Err(base_scheduler::OperationError::Cancelled(_))
         ));
     }
-    drop(lease);
+    drop(buffer);
     peer.shutdown(std::net::Shutdown::Write).unwrap();
     assert!(drive(reader.read(&never), &mut worker).unwrap().is_none());
     assert!(reader.eof);
@@ -828,7 +828,7 @@ fn compile_time_options_preserve_the_pool_eof_and_closed_state() {
     let (selector, mut worker, socket, mut peer) = setup();
     let never = Cancellation::never();
     let pool = selector.buffer_pool(BufferPoolOptions::new(1, 8)).unwrap();
-    let lease = block_on(pool.acquire(&never)).unwrap();
+    let buffer = block_on(pool.acquire(&never)).unwrap();
     let reader = selector
         .socket_stream_reader_with_pool(&socket, pool)
         .unwrap();
@@ -837,7 +837,7 @@ fn compile_time_options_preserve_the_pool_eof_and_closed_state() {
         let mut reading = pin!(reader.read(&never));
         assert!(block_on(poll_once(reading.as_mut())).is_none());
     }
-    drop(lease);
+    drop(buffer);
     peer.write_all(b"one").unwrap();
     let chunk = drive(reader.read(&never), &mut worker).unwrap().unwrap();
     assert_eq!(chunk.as_ref(), b"one");

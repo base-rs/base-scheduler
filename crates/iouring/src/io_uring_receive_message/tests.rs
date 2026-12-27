@@ -4,6 +4,29 @@
 use super::*;
 use base_scheduler::HeapBufferPool;
 
+// A payload range of a slot whose other bytes hold receive metadata, as a
+// multishot receive's selected buffer does: the shape native addresses need.
+struct Stored(OwnedBuffer, Range<usize>);
+impl AsRef<[u8]> for Stored {
+    fn as_ref(&self) -> &[u8] {
+        &self.0.as_ref()[self.1.clone()]
+    }
+}
+impl AsMut<[u8]> for Stored {
+    fn as_mut(&mut self) -> &mut [u8] {
+        &mut self.0.as_mut()[self.1.clone()]
+    }
+}
+// SAFETY: The range stays within the buffer's stable, initialized storage.
+unsafe impl IoBuf for Stored {}
+unsafe impl IoBufMut for Stored {}
+impl MessageStorage for Stored {
+    fn storage(&self) -> &[u8] {
+        self.0.as_ref()
+    }
+}
+impl NativeStorage for Stored {}
+
 #[test]
 fn native_addresses_decode_unaligned_ipv4_and_ipv6_metadata_without_exposing_it_as_payload() {
     let addresses = [
@@ -22,7 +45,7 @@ fn native_addresses_decode_unaligned_ipv4_and_ipv6_metadata_without_exposing_it_
         };
         storage.as_mut()[name.clone()].copy_from_slice(native);
         storage.as_mut()[200..204].copy_from_slice(b"data");
-        let payload = crate::IoUringBuffer::new(storage, 200, 4);
+        let payload = Stored(storage, 200..204);
         let mut message =
             IoUringReceiveMessage::native(payload, name, true, true, Some(base_scheduler::Ecn::Ce));
         let pointer = message.payload().as_ptr();
@@ -38,7 +61,7 @@ fn native_addresses_decode_unaligned_ipv4_and_ipv6_metadata_without_exposing_it_
         let payload = message.into_payload();
         assert_eq!(payload.as_ref(), b"Xata");
         assert_eq!(payload.as_ref().as_ptr(), pointer);
-        let frozen = base_scheduler::ReceiveBuffer::freeze(payload);
+        let frozen = payload.0.share().range(200..204);
         drop(pool);
         assert_eq!(frozen.as_ref(), b"Xata");
     }
@@ -58,8 +81,8 @@ fn incomplete_empty_and_unsupported_native_addresses_have_no_ip_view() {
 fn portable_metadata_and_empty_payloads_use_the_same_message_contract() {
     for address in [None, Some("127.0.0.1:1234".parse().unwrap())] {
         let pool = HeapBufferPool::new(1, 8).unwrap();
-        let buffer = pool.try_acquire().unwrap();
-        let payload = crate::IoUringBuffer::new(buffer, 0, 0);
+        let mut payload = pool.try_acquire().unwrap();
+        payload.truncate(0);
         let message = IoUringReceiveMessage::portable(OwnedSocketReceiveMessage::new(
             base_scheduler::SocketReceiveResult {
                 bytes: 0,
@@ -79,6 +102,9 @@ fn portable_metadata_and_empty_payloads_use_the_same_message_contract() {
         assert!(!message.truncated());
         assert!(!message.control_truncated());
         assert!(message.payload().is_empty());
-        assert!(message.into_payload().as_ref().is_empty());
+        let payload = message.into_payload();
+        assert!(payload.as_ref().is_empty());
+        // A pool buffer's storage is its window alone.
+        assert_eq!(MessageStorage::storage(&payload), payload.data());
     }
 }

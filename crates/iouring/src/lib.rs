@@ -20,9 +20,7 @@ pub use io_uring_selector::multishot::{
 mod io_uring_worker;
 pub use io_uring_worker::IoUringWorker;
 
-mod io_uring_buffer;
 mod io_uring_buffer_pool;
-pub use io_uring_buffer::IoUringBuffer;
 pub use io_uring_buffer_pool::IoUringBufferPool;
 
 mod io_uring_receive_message;

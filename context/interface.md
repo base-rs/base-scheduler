@@ -22,17 +22,17 @@ Use one handle per sequential execution, with independent readers and writers fo
 | Factory capability | Constructor | Resource trait |
 | --- | --- | --- |
 | [`SocketStreamReading`](https://github.com/base-rs/base-scheduler/blob/main/src/socket_stream_reading.rs) | `socket_stream_reader(K)` | `SocketStreamReader` |
-| [`SocketStreamWriting`](https://github.com/base-rs/base-scheduler/blob/main/src/socket_stream_writing.rs) | `socket_stream_writer(K)` | `SocketStreamWriter<Buffer = Pool::Buffer>` |
+| [`SocketStreamWriting`](https://github.com/base-rs/base-scheduler/blob/main/src/socket_stream_writing.rs) | `socket_stream_writer(K)` | `SocketStreamWriter<Buffer = OwnedBuffer>` |
 | [`SocketPacketReading`](https://github.com/base-rs/base-scheduler/blob/main/src/socket_packet_reading.rs) | `socket_packet_reader(K)` | `SocketPacketReader` |
 | [`SocketPacketWriting`](https://github.com/base-rs/base-scheduler/blob/main/src/socket_packet_writing.rs) | `socket_packet_writer(K)` | `SocketPacketWriter` |
 
-The default stream writer accepts the same pooled owner type returned by the default stream reader, with no type annotation needed for borrowed-only output. `socket_stream_writer_with_buffer::<B>(K)` selects another stable owner type. Reader factories allocate no payload pool; the first owned read initializes default storage lazily. `socket_stream_reader_with_pool(K, pool)` and `socket_packet_reader_with_pool(K, pool)` select an application-owned shared budget at construction. Factories return implementation-selected handles through the reader/writer contracts; backends choose their composition without changing application operations.
+The default stream writer accepts the `OwnedBuffer`s the default stream reader returns, with no type annotation needed for borrowed-only output. `socket_stream_writer_with_buffer::<B>(K)` selects another stable owner type. Reader factories allocate no payload pool; the first owned read initializes default storage lazily. `socket_stream_reader_with_pool(K, pool)` and `socket_packet_reader_with_pool(K, pool)` select an application-owned shared budget at construction. Factories return implementation-selected handles through the reader/writer contracts; backends choose their composition without changing application operations.
 
 The Tokio backend provides all four socket handles. Native forwards its selector’s capabilities; both readiness and io_uring provide all four.
 
 ### Stream input
 
-[`SocketStreamReader`](https://github.com/base-rs/base-scheduler/blob/main/src/socket_stream_reader.rs) associates `Buffer: ReceiveBuffer`.
+[`SocketStreamReader`](https://github.com/base-rs/base-scheduler/blob/main/src/socket_stream_reader.rs) returns `OwnedBuffer`s from owned reads.
 
 | Method | Arguments → awaited result | Semantics |
 | --- | --- | --- |
@@ -217,7 +217,7 @@ Dropping an ordinary clock wait releases its registration. Reusable timer waits 
 
 [`BufferPooling::buffer_pool`](https://github.com/base-rs/base-scheduler/blob/main/src/buffer_pooling.rs) takes `BufferPoolOptions { buffer_count, buffer_size, alignment }` and synchronously returns `io::Result<Pool>`. `buffer_count` is an exact shared budget independent of worker count. Alignment is a nonzero power of two; native metadata and padding can require additional memory. Configure readers with this pool to share a bounded retention budget across connections.
 
-[`BufferPool`](https://github.com/base-rs/base-scheduler/blob/main/src/buffer_pool.rs) is `Clone + Send + Sync + 'static` with `Buffer: ReceiveBuffer`. Its synchronous `capacity`, `buffer_size`, and `alignment` describe the whole pool, not free capacity. `try_acquire() → Option<Buffer>` never waits. `acquire(C) → Result<Buffer, Cancelled>` waits at exhaustion without silently growing. Clones share capacity; live application leases, frozen views, and published I/O all count against it.
+[`BufferPool`](https://github.com/base-rs/base-scheduler/blob/main/src/buffer_pool.rs) is `Clone + Send + Sync + 'static` and hands out `OwnedBuffer`s. Its synchronous `buffer_count`, `buffer_size`, and `alignment` describe the whole pool, not free capacity. `try_acquire() → Option<OwnedBuffer>` never waits. `acquire(C) → Result<OwnedBuffer, Cancelled>` waits at exhaustion without silently growing. Clones share capacity; live owned buffers, shared buffers of a slot, and published I/O all count against it.
 
 | Buffer/message method | Arguments → result | Semantics |
 | --- | --- | --- |
@@ -228,10 +228,10 @@ Dropping an ordinary clock wait releases its registration. Reusable timer waits 
 | `into_payload` | `(message by value) → Payload: IoBuf` | Transfer ownership of exactly the visible payload range. Borrowed address views cannot survive extraction. |
 | `SocketReceiveMessageMut::payload_mut` | `(&mut message) → &mut [u8]` | Exclusive parsing or decryption access. |
 | `SocketAddressView::to_socket_address` | `(&view) → SocketAddress` | Explicit portable endpoint conversion preserving IPv6 scope and flow information. |
-| `ReceiveBuffer::truncate` | `(&mut buffer, length: usize) → ()` | Narrow the initialized visible prefix without moving storage; oversized lengths panic. |
-| `ReceiveBuffer::freeze` | `(buffer by value) → Frozen: IoBuf + Clone` | End mutable access and create independently retained immutable storage. Final ownership release permits reuse. |
+| `OwnedBuffer::truncate` | `(&mut buffer, length: usize) → ()` | Narrow the initialized visible prefix without moving storage; a length not shorter than the data does nothing. |
+| `OwnedBuffer::share` | `(buffer by value) → SharedBuffer` | End mutable access and create independently retained immutable storage. Final ownership release permits reuse. |
 
-`IoBuf` and `IoBufMut` are unsafe stable-storage contracts. Moving the owner must not move its initialized byte allocation or change the exposed range while an operation owns it. `Vec<u8>`, boxed storage, and suitable pool leases can satisfy this contract; inline byte arrays cannot. `IoBuf::slice(self, range)` retains an owned subrange without copying. `HeapBufferPool` provides `BufferLease` and `SharedLease`; immutable views can retain subranges, potentially pinning an entire slot. `BufferLease::split_to(n)` freezes the lease's first `n` bytes as a view and keeps the rest writable, the lease and its views holding the slot together; `is_unique` reports that no split view remains, and `reclaim` then regains the whole slot. Buffer representation and recycling policy remain implementation details.
+`IoBuf` and `IoBufMut` are unsafe stable-storage contracts. Moving the owner must not move its initialized byte allocation or change the exposed range while an operation owns it. `Vec<u8>`, boxed storage, and pooled `OwnedBuffer`s can satisfy this contract; inline byte arrays cannot. `IoBuf::slice(self, range)` retains an owned subrange without copying. `HeapBufferPool` provides `OwnedBuffer`s, which `share` makes `SharedBuffer`s; shared buffers can retain subranges, potentially pinning an entire slot. `OwnedBuffer::split_to(n)` takes the buffer's first `n` bytes as an `OwnedBuffer` of their own and keeps the rest writable, the pieces holding the slot together; `SharedBuffer::try_unique` gives the last holder an `OwnedBuffer` back. Buffer representation and recycling policy remain implementation details.
 
 ## Backend composition and selector integration
 

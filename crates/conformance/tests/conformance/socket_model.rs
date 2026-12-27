@@ -124,8 +124,7 @@ impl<'a, M: SocketModel, B: IoBuf> Writer<'a, M, B> {
     }
 }
 impl<M: SocketModel> SocketStreamReader for Reader<'_, M> {
-    type Buffer = BufferLease;
-    async fn read(&mut self, _: &Cancellation) -> OperationResult<Option<BufferLease>> {
+    async fn read(&mut self, _: &Cancellation) -> OperationResult<Option<OwnedBuffer>> {
         Err(io::Error::from(io::ErrorKind::Unsupported).into())
     }
     async fn read_into(
@@ -217,7 +216,7 @@ impl<M: SocketModel, B: IoBuf> SocketStreamWriter for Writer<'_, M, B> {
     }
 }
 impl<M: SocketModel> SocketPacketReader for Reader<'_, M> {
-    type Message = OwnedSocketReceiveMessage<BufferLease>;
+    type Message = OwnedSocketReceiveMessage<OwnedBuffer>;
     async fn read(&mut self, _: &Cancellation) -> OperationResult<Option<Self::Message>> {
         Err(io::Error::from(io::ErrorKind::Unsupported).into())
     }
@@ -327,14 +326,14 @@ macro_rules! socket_factories {
             fn socket_stream_reader<'a>(
                 &'a self,
                 socket: &Self::Socket,
-            ) -> std::io::Result<impl SocketStreamReader<Buffer = BufferLease> + 'a + use<'a>> {
+            ) -> std::io::Result<impl SocketStreamReader + 'a + use<'a>> {
                 Ok($crate::socket_model::Reader::new(self, socket))
             }
             fn socket_stream_reader_with_pool<'a>(
                 &'a self,
                 socket: &Self::Socket,
                 _: Self::Pool,
-            ) -> std::io::Result<impl SocketStreamReader<Buffer = BufferLease> + 'a + use<'a>> {
+            ) -> std::io::Result<impl SocketStreamReader + 'a + use<'a>> {
                 Ok($crate::socket_model::Reader::new(self, socket))
             }
         }
@@ -342,7 +341,7 @@ macro_rules! socket_factories {
             fn socket_stream_writer<'a>(
                 &'a self,
                 socket: &Self::Socket,
-            ) -> std::io::Result<impl SocketStreamWriter<Buffer = BufferLease> + 'a + use<'a>> {
+            ) -> std::io::Result<impl SocketStreamWriter<Buffer = OwnedBuffer> + 'a + use<'a>> {
                 Ok($crate::socket_model::Writer::new(self, socket))
             }
             fn socket_stream_writer_with_buffer<'a, B: IoBuf>(
@@ -357,7 +356,7 @@ macro_rules! socket_factories {
                 &'a self,
                 socket: &Self::Socket,
             ) -> std::io::Result<
-                impl SocketPacketReader<Message: SocketReceiveMessageMut<Payload = BufferLease>>
+                impl SocketPacketReader<Message: SocketReceiveMessageMut<Payload = OwnedBuffer>>
                 + 'a
                 + use<'a>,
             > {
@@ -368,7 +367,7 @@ macro_rules! socket_factories {
                 socket: &Self::Socket,
                 _: Self::Pool,
             ) -> std::io::Result<
-                impl SocketPacketReader<Message: SocketReceiveMessageMut<Payload = BufferLease>>
+                impl SocketPacketReader<Message: SocketReceiveMessageMut<Payload = OwnedBuffer>>
                 + 'a
                 + use<'a>,
             > {

@@ -36,8 +36,7 @@ impl BufferPooling for Script {
 }
 struct Reader<'a>(&'a Script);
 impl SocketStreamReader for Reader<'_> {
-    type Buffer = BufferLease;
-    async fn read(&mut self, _: &Cancellation) -> OperationResult<Option<BufferLease>> {
+    async fn read(&mut self, _: &Cancellation) -> OperationResult<Option<OwnedBuffer>> {
         Err(io::Error::from(ErrorKind::Unsupported).into())
     }
     async fn read_into(&mut self, buffer: &mut [u8], _: &Cancellation) -> OperationResult<usize> {
@@ -125,7 +124,7 @@ impl SocketStreamReading for Script {
     fn socket_stream_reader<'a>(
         &'a self,
         _: &(),
-    ) -> io::Result<impl SocketStreamReader<Buffer = BufferLease> + 'a + use<'a>> {
+    ) -> io::Result<impl SocketStreamReader + 'a + use<'a>> {
         self.step("monitor")?;
         Ok(Reader(self))
     }
@@ -133,7 +132,7 @@ impl SocketStreamReading for Script {
         &'a self,
         _: &(),
         _: Self::Pool,
-    ) -> io::Result<impl SocketStreamReader<Buffer = BufferLease> + 'a + use<'a>> {
+    ) -> io::Result<impl SocketStreamReader + 'a + use<'a>> {
         self.step("monitor")?;
         Ok(Reader(self))
     }
@@ -142,7 +141,7 @@ impl SocketStreamWriting for Script {
     fn socket_stream_writer<'a>(
         &'a self,
         _: &(),
-    ) -> io::Result<impl SocketStreamWriter<Buffer = BufferLease> + 'a + use<'a>> {
+    ) -> io::Result<impl SocketStreamWriter<Buffer = OwnedBuffer> + 'a + use<'a>> {
         self.step("monitor")?;
         Ok(Writer(self, PhantomData))
     }

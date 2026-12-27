@@ -53,7 +53,7 @@ fn shared_pool_preserves_capacity_and_retained_payloads_across_workers() {
         let pool = scheduler
             .buffer_pool(BufferPoolOptions::new(2, 64))
             .unwrap();
-        assert_eq!(pool.capacity(), 2);
+        assert_eq!(pool.buffer_count(), 2);
         let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
         let mut sockets = Vec::new();
         let mut receivers = Vec::new();
@@ -81,7 +81,7 @@ fn shared_pool_preserves_capacity_and_retained_payloads_across_workers() {
             .unwrap();
         let first = receivers[0].read(&never).await.unwrap().unwrap();
         let address = first.payload().as_ptr() as usize;
-        let retained = first.into_payload().freeze();
+        let retained = first.into_payload().share();
         for index in 1..4 {
             sender
                 .send_to(
@@ -110,7 +110,7 @@ fn shared_pool_preserves_capacity_and_retained_payloads_across_workers() {
             scheduler.socket_close(socket).await.unwrap();
         }
         let mut buffers = Vec::new();
-        for _ in 0..pool.capacity() {
+        for _ in 0..pool.buffer_count() {
             buffers.push(pool.acquire(&never).await.unwrap());
         }
         assert!(pool.try_acquire().is_none());

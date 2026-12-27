@@ -3,7 +3,7 @@
 
 use crate::{Result, Workload, prepare};
 use base_scheduler::{
-    BufferLease, Cancellation, HeapBufferPool, SocketRegistration, SocketStreamReader,
+    Cancellation, HeapBufferPool, OwnedBuffer, SocketRegistration, SocketStreamReader,
     SocketStreamReading, SocketStreamWriter, SocketStreamWriting, Spawn,
 };
 use base_scheduler_tokio::TokioScheduler;
@@ -110,7 +110,7 @@ where
     let pool = HeapBufferPool::new(2, workload.bytes).expect("validated buffer pool dimensions");
     let never = Cancellation::never();
     let mut reader = scheduler.socket_stream_reader(&socket)?;
-    let mut writer = scheduler.socket_stream_writer_with_buffer::<BufferLease>(&socket)?;
+    let mut writer = scheduler.socket_stream_writer_with_buffer::<OwnedBuffer>(&socket)?;
     let result = async {
         let mut request = [0];
         while reader.read_into(&mut request, &never).await? != 0 {

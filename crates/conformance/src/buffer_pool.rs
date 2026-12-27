@@ -12,14 +12,14 @@ pub async fn bounded<S: BufferPooling>(scheduler: &S) {
         ..BufferPoolOptions::new(2, 257)
     };
     let pool = scheduler.buffer_pool(options).unwrap();
-    assert_eq!(pool.capacity(), options.buffer_count);
+    assert_eq!(pool.buffer_count(), options.buffer_count);
     assert_eq!(pool.buffer_size(), options.buffer_size);
     assert!(pool.alignment() >= options.alignment);
     let mut first = pool.try_acquire().unwrap();
     assert_eq!(first.as_ref().as_ptr() as usize % options.alignment, 0);
     first.as_mut()[..6].copy_from_slice(b"abcdef");
     first.truncate(6);
-    let view = first.freeze().slice(1..5);
+    let view = first.share().slice(1..5);
     let other = pool.clone();
     let never = Cancellation::never();
     let second = other.acquire(&never).await.unwrap();

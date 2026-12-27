@@ -12,7 +12,7 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
-type Buffer = <HeapBufferPool as BufferPool>::Buffer;
+type Buffer = OwnedBuffer;
 
 struct Capabilities<'state>(&'state AtomicUsize);
 impl Selector for Capabilities<'_> {
@@ -59,7 +59,6 @@ impl Reader<'_> {
     }
 }
 impl SocketStreamReader for Reader<'_> {
-    type Buffer = Buffer;
     async fn read(&mut self, cancellation: &Cancellation) -> OperationResult<Option<Buffer>> {
         cancellation.check()?;
         if self.closed {
@@ -396,14 +395,14 @@ impl<'selector> SocketStreamReading for Capabilities<'selector> {
     fn socket_stream_reader<'a>(
         &'a self,
         socket: &u8,
-    ) -> io::Result<impl SocketStreamReader<Buffer = Buffer> + 'a + use<'a, 'selector>> {
+    ) -> io::Result<impl SocketStreamReader + 'a + use<'a, 'selector>> {
         Ok(self.reader(*socket, None))
     }
     fn socket_stream_reader_with_pool<'a>(
         &'a self,
         socket: &u8,
         pool: HeapBufferPool,
-    ) -> io::Result<impl SocketStreamReader<Buffer = Buffer> + 'a + use<'a, 'selector>> {
+    ) -> io::Result<impl SocketStreamReader + 'a + use<'a, 'selector>> {
         Ok(self.reader(*socket, Some(pool)))
     }
 }

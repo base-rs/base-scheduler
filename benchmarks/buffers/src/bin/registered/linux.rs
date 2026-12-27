@@ -1,7 +1,7 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-use base_scheduler::{BufferLease, BufferSlice, HeapBufferPool, SharedLease};
+use base_scheduler::{HeapBufferPool, OwnedBuffer, SharedBuffer};
 use io_uring::{IoUring, opcode, types};
 use std::{
     fs::File,
@@ -39,7 +39,7 @@ struct Region {
 }
 
 struct Flight {
-    buffer: BufferLease,
+    buffer: OwnedBuffer,
     offset: usize,
     transferred: usize,
     iteration: usize,
@@ -53,7 +53,7 @@ struct Driver {
     regions: Vec<Region>,
     files: Vec<OwnedFd>,
     pending: Vec<Option<Flight>>,
-    retained: Vec<Option<BufferSlice<SharedLease>>>,
+    retained: Vec<Option<SharedBuffer>>,
     work: Workload,
 }
 impl Drop for Driver {
@@ -68,7 +68,7 @@ impl Drop for Driver {
 impl Driver {
     fn new(work: Workload) -> (Self, Vec<JoinHandle<()>>, f64) {
         let pool = HeapBufferPool::new(work.depth * 2 + 1, work.size + ALIGNMENT - 1).unwrap();
-        let mut leases: Vec<_> = (0..pool.capacity())
+        let mut leases: Vec<_> = (0..pool.buffer_count())
             .map(|_| pool.try_acquire().unwrap())
             .collect();
         let mut regions: Vec<_> = leases
@@ -258,9 +258,9 @@ impl Driver {
                 }
                 let iteration = flight.iteration + 1;
                 if self.work.retained {
-                    let frozen = flight.buffer.freeze();
+                    let frozen = flight.buffer.share();
                     self.retained[slot] =
-                        Some(frozen.view(flight.offset..flight.offset + self.work.size));
+                        Some(frozen.range(flight.offset..flight.offset + self.work.size));
                 } else {
                     drop(flight);
                 }
@@ -510,7 +510,7 @@ mod tests {
             driver.ring.submit().unwrap();
             drop(driver);
             let leases: Vec<_> = std::iter::from_fn(|| pool.try_acquire()).collect();
-            assert_eq!(leases.len(), pool.capacity() - 1);
+            assert_eq!(leases.len(), pool.buffer_count() - 1);
         });
     }
 }

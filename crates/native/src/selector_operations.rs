@@ -316,11 +316,7 @@ where
     fn socket_stream_reader<'scheduler>(
         &'scheduler self,
         socket: &Self::Socket,
-    ) -> io::Result<
-        impl SocketStreamReader<Buffer = <Self::Pool as BufferPool>::Buffer>
-        + 'scheduler
-        + use<'scheduler, S>,
-    >
+    ) -> io::Result<impl SocketStreamReader + 'scheduler + use<'scheduler, S>>
     where
         Self::Socket: 'static,
     {
@@ -331,11 +327,7 @@ where
         &'scheduler self,
         socket: &Self::Socket,
         pool: Self::Pool,
-    ) -> io::Result<
-        impl SocketStreamReader<Buffer = <Self::Pool as BufferPool>::Buffer>
-        + 'scheduler
-        + use<'scheduler, S>,
-    >
+    ) -> io::Result<impl SocketStreamReader + 'scheduler + use<'scheduler, S>>
     where
         Self::Socket: 'static,
     {
@@ -351,9 +343,7 @@ where
         &'scheduler self,
         socket: &Self::Socket,
     ) -> io::Result<
-        impl SocketPacketReader<
-            Message: SocketReceiveMessageMut<Payload = <Self::Pool as BufferPool>::Buffer>,
-        >
+        impl SocketPacketReader<Message: SocketReceiveMessageMut<Payload = base_scheduler::OwnedBuffer>>
         + 'scheduler
         + use<'scheduler, S>,
     >
@@ -368,9 +358,7 @@ where
         socket: &Self::Socket,
         pool: Self::Pool,
     ) -> io::Result<
-        impl SocketPacketReader<
-            Message: SocketReceiveMessageMut<Payload = <Self::Pool as BufferPool>::Buffer>,
-        >
+        impl SocketPacketReader<Message: SocketReceiveMessageMut<Payload = base_scheduler::OwnedBuffer>>
         + 'scheduler
         + use<'scheduler, S>,
     >
@@ -421,9 +409,7 @@ impl<S: Selector + SocketStreamWriting> SocketStreamWriting for NativeScheduler<
         &'scheduler self,
         socket: &Self::Socket,
     ) -> io::Result<
-        impl SocketStreamWriter<Buffer = <Self::Pool as BufferPool>::Buffer>
-        + 'scheduler
-        + use<'scheduler, S>,
+        impl SocketStreamWriter<Buffer = base_scheduler::OwnedBuffer> + 'scheduler + use<'scheduler, S>,
     >
     where
         Self::Socket: 'static,

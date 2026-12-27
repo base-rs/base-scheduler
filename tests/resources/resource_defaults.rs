@@ -176,8 +176,7 @@ struct Stream {
     peek: bool,
 }
 impl SocketStreamReader for Stream {
-    type Buffer = BufferLease;
-    async fn read(&mut self, _: &Cancellation) -> OperationResult<Option<BufferLease>> {
+    async fn read(&mut self, _: &Cancellation) -> OperationResult<Option<OwnedBuffer>> {
         Ok(None)
     }
     async fn read_into(
@@ -317,7 +316,7 @@ impl SocketStreamWriter for StreamWriter {
 }
 struct Packet(Stream);
 impl SocketPacketReader for Packet {
-    type Message = OwnedSocketReceiveMessage<BufferLease>;
+    type Message = OwnedSocketReceiveMessage<OwnedBuffer>;
     async fn read(&mut self, _: &Cancellation) -> OperationResult<Option<Self::Message>> {
         Ok(None)
     }
@@ -488,6 +487,8 @@ fn socket_defaults_preserve_owners_and_forward_flags_and_addresses() {
             bytes: Vec::new(),
             dont_route: false,
         };
+        // A writer that frames nothing itself needs no room around payloads.
+        assert_eq!(writer.reservation(), Reservation::NONE);
         assert_eq!(
             writer
                 .write_with_flags(b"ab", SocketSendFlags { dont_route: true }, &never)

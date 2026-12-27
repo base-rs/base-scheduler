@@ -99,7 +99,7 @@ where
     assert!(first.truncated());
     assert_eq!(first.address().unwrap().to_socket_address(), peer);
     first.payload_mut()[0] = b'A';
-    let first = first.into_payload().freeze();
+    let first = first.into_payload().share();
     let (empty, sent) = zip(
         reader.read(&never),
         writer.write(b"", Some(address), &never),
@@ -148,7 +148,7 @@ where
         assert!(poll_once(read.as_mut()).await.is_none());
         assert!(
             pool.try_acquire().is_some(),
-            "idle packet readers must return unused leases"
+            "idle packet readers must return unused buffers"
         );
         cancellation.cancel();
         cancelled(read.await);

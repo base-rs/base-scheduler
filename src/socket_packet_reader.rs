@@ -2,7 +2,7 @@
 // Copyright, 2026, by Samuel Williams.
 
 use crate::{
-    Cancellation, OperationResult, ReceiveBuffer, SocketReceiveMessageMut, SocketReceiveResult,
+    Cancellation, OperationResult, OwnedBuffer, SocketReceiveMessageMut, SocketReceiveResult,
 };
 use std::{
     future::Future,
@@ -14,7 +14,7 @@ use std::{
 /// If an owned-operation future is abandoned while backend access continues, subsequent operations may report `WouldBlock` until it retires. Await `close` to establish retirement; separate handles provide independent lanes.
 pub trait SocketPacketReader: Send {
     /// The owned message returned by [`read`](Self::read), whose payload is pooled receive storage.
-    type Message: SocketReceiveMessageMut<Payload: ReceiveBuffer>;
+    type Message: SocketReceiveMessageMut<Payload = OwnedBuffer>;
 
     /// Receive independently owned storage. `None` means the reader has been closed. Retained messages remain valid after subsequent reads, pool replacement, and close. Pool exhaustion waits with cancellation.
     fn read(

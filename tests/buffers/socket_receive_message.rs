@@ -83,8 +83,8 @@ fn pooled_payload_mutation_and_freezing_preserve_ownership_after_teardown() {
     let mut message = OwnedSocketReceiveMessage::new(metadata(4, None), buffer);
     edit(&mut message);
     let pointer = message.payload().as_ptr();
-    let retained = message.into_payload().freeze();
-    let view = retained.view(1..);
+    let retained = message.into_payload().share();
+    let view = retained.range(1..);
     drop((pool, retained));
     assert_eq!(view.as_ref(), b"ata");
     assert_eq!(view.as_ref().as_ptr(), pointer.wrapping_add(1));
