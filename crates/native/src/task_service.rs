@@ -238,7 +238,7 @@ impl TaskService {
                 worker::run(shared, identifier, queue)
             })?;
         }
-        service.start_monitor()?;
+        service.start_monitor(None)?;
         Ok(service)
     }
     pub(crate) fn with_drivers<D: base_scheduler_selector::SelectorDriver>(
@@ -252,6 +252,11 @@ impl TaskService {
         let service = Self {
             shared: Arc::new(Shared::new(&queues, timer_capacity, rescue)),
         };
+        // Without rescue there is no monitor to host.
+        let host = drivers
+            .first()
+            .filter(|_| rescue)
+            .and_then(base_scheduler_selector::SelectorDriver::monitor_host);
         for (identifier, (queue, driver)) in queues.into_iter().zip(drivers).enumerate() {
             let shared = Arc::clone(&service.shared);
             let registration = WorkerRegistration::new(&shared);
@@ -260,10 +265,13 @@ impl TaskService {
                 worker::run_driven(shared, identifier, queue, driver)
             })?;
         }
-        service.start_monitor()?;
+        service.start_monitor(host)?;
         Ok(service)
     }
-    fn start_monitor(&self) -> io::Result<()> {
+    fn start_monitor(
+        &self,
+        host: Option<Box<dyn base_scheduler_selector::MonitorHost>>,
+    ) -> io::Result<()> {
         // A test's gate applies only to the next scheduler built on its thread.
         #[cfg(test)]
         let gate = crate::monitor::START_GATE.take();
@@ -271,14 +279,21 @@ impl TaskService {
             return Ok(());
         }
         let registration = MonitorRegistration::new(&self.shared);
-        let shared = Arc::downgrade(&self.shared);
-        let monitor = thread::start("base-native-monitor", move || {
-            let _registration = registration;
-            #[cfg(test)]
-            crate::monitor::START_GATE.set(gate);
-            crate::monitor::run(shared)
-        })?;
-        // Register the monitor's handle before the scheduler is returned, since nothing can close it or register a timer before then. If the monitor registered itself, it could be scheduled after closure and its final wake, which would find no handle; it would then park with nothing left to wake it, and shutdown would wait for it forever.
+        let mut passes = crate::monitor::Passes::new(Arc::downgrade(&self.shared));
+        #[cfg(test)]
+        {
+            passes.gate = gate;
+        }
+        // The registration lives as long as the passes do: until the last returns `Finished`, or the host fails to start.
+        let pass = move || {
+            let _registration = &registration;
+            passes.run()
+        };
+        let monitor = match host {
+            Some(host) => host.start(Box::new(pass)),
+            None => crate::monitor::start_thread(pass),
+        }?;
+        // Register the monitor's waker before the scheduler is returned, since nothing can close it or register a timer before then. If the monitor registered itself, it could be scheduled after closure and its final wake, which would find no waker; it would then park with nothing left to wake it, and shutdown would wait for it forever.
         self.shared.monitor.register(monitor);
         Ok(())
     }

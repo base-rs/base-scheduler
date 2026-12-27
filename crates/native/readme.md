@@ -78,7 +78,7 @@ The default `readiness` feature supplies `ReadinessSelector` as the default sele
 base-scheduler-native = { version = "0.8", default-features = false }
 ```
 
-`NativeScheduler<S>` then has no default type parameter, and is constructed through `with_selector` or `with_drivers`. The executor, timers and stall rescue are unchanged, and `Selector`, `SelectorDriver` and `SelectorWorker` are re-exported for implementing the selector. See [portable Native composition](../../design/portable-native.md).
+`NativeScheduler<S>` then has no default type parameter, and is constructed through `with_selector` or `with_drivers`. The executor, timers and stall rescue are unchanged, and `Selector`, `SelectorDriver`, `SelectorWorker`, `MonitorHost` and `MonitorWait` are re-exported for implementing the selector. A selector for a platform whose threads stay on the processor they were placed on offers a `MonitorHost` from its drivers, which runs the stall monitor on an idle processor rather than on a thread of its own; `with_selector`, which has no drivers, always gives the monitor its thread. See [portable Native composition](../../design/portable-native.md).
 
 ## Releasing
 

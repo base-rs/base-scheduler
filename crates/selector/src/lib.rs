@@ -5,9 +5,11 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 // The lifecycle contracts an executor uses to drive a selector. They depend only on the standard library, so that executors and selectors for other targets can share them without the readiness implementation.
+mod monitor_host;
 mod selector;
 mod selector_driver;
 mod selector_worker;
+pub use monitor_host::{MonitorHost, MonitorWait};
 pub use selector::Selector;
 pub use selector_driver::SelectorDriver;
 pub use selector_worker::SelectorWorker;

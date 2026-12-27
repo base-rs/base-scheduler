@@ -215,7 +215,9 @@ fn rescues_are_classified_by_what_the_worker_was_doing() {
 #[test]
 fn an_earlier_deadline_wakes_the_monitor() {
     let shared = shared(1, true);
-    shared.monitor.register(thread::current());
+    shared
+        .monitor
+        .register(crate::thread::waker(thread::current()));
     let mut state = State::new(&shared);
     let now = at(&shared, Duration::ZERO);
     assert_eq!(state.pass(&shared, now), NO_DEADLINE);
@@ -228,6 +230,9 @@ fn an_earlier_deadline_wakes_the_monitor() {
     .unwrap();
     thread::park();
     drop(registration);
+    // The monitor's waker, woken by value, unparks it as by reference.
+    crate::thread::waker(thread::current()).wake();
+    thread::park();
     assert_eq!(sleep_for(now, now + 5), Some(Duration::from_nanos(5)));
     assert_eq!(sleep_for(now, NO_DEADLINE), None);
     // With rescue disabled, no deadline is earlier than the plan.

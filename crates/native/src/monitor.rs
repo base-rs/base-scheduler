@@ -8,13 +8,15 @@ use crate::{
     worker::Stuck,
     worker_timers::{self, NO_DEADLINE},
 };
+use base_scheduler_selector::MonitorWait;
 use std::{
+    io,
     sync::{
         Arc, OnceLock, Weak,
         atomic::{AtomicU64, Ordering},
     },
     task::Waker,
-    thread::{self, Thread},
+    thread,
     time::Duration,
 };
 
@@ -26,7 +28,8 @@ const PERIOD: u64 = Duration::from_millis(1).as_nanos() as u64;
 // Keep the monitor's planned deadline, which every lowering registration reads, off cache lines that workers write.
 #[repr(align(128))]
 pub(crate) struct Monitor {
-    thread: OnceLock<Thread>,
+    // Brings the monitor's next pass sooner, from its host (`MonitorHost`), or from its own thread by default.
+    waker: OnceLock<Waker>,
     // The earliest future deadline that the monitor's current sleep covers, in clock nanoseconds. Publishing an earlier deadline wakes it. Zero when rescue is disabled, so nothing does.
     next: AtomicU64,
     #[cfg(any(test, feature = "diagnostics"))]
@@ -36,7 +39,7 @@ pub(crate) struct Monitor {
 impl Monitor {
     pub(crate) fn new(rescue: bool) -> Self {
         Self {
-            thread: OnceLock::new(),
+            waker: OnceLock::new(),
             next: AtomicU64::new(if rescue { NO_DEADLINE } else { 0 }),
             #[cfg(any(test, feature = "diagnostics"))]
             counters: Counters::default(),
@@ -48,20 +51,20 @@ impl Monitor {
         deadline.saturating_add(PERIOD) < self.next.load(Ordering::Relaxed)
     }
 
-    /// Record the monitor thread's handle, through which it is unparked.
-    pub(crate) fn register(&self, thread: Thread) {
-        let _ = self.thread.set(thread);
+    /// Record the waker through which the monitor's host brings its next pass sooner.
+    pub(crate) fn register(&self, waker: Waker) {
+        let _ = self.waker.set(waker);
     }
 
     #[cfg(test)]
     pub(crate) fn registered(&self) -> bool {
-        self.thread.get().is_some()
+        self.waker.get().is_some()
     }
 
     /// Interrupt the monitor's current sleep.
     pub(crate) fn unpark(&self) {
-        if let Some(thread) = self.thread.get() {
-            thread.unpark();
+        if let Some(waker) = self.waker.get() {
+            waker.wake_by_ref();
         }
     }
 }
@@ -294,28 +297,61 @@ thread_local! {
     pub(crate) static START_GATE: std::cell::Cell<Option<Arc<std::sync::Barrier>>> = const { std::cell::Cell::new(None) };
 }
 
-/// The monitor thread. It holds only a weak reference between passes, and exits once closure has finished or the scheduler is gone.
-pub(crate) fn run(shared: Weak<Shared>) {
-    let mut state = None;
-    loop {
-        let Some(shared) = shared.upgrade().filter(|shared| !shared.finished()) else {
-            return;
+/// The monitor's passes, for its host to run one at a time. It holds only a weak reference between passes, and finishes once closure has finished or the scheduler is gone.
+pub(crate) struct Passes {
+    shared: Weak<Shared>,
+    state: Option<State>,
+    // The creating test's gate (`START_GATE`), held for the first pass.
+    #[cfg(test)]
+    pub(crate) gate: Option<Arc<std::sync::Barrier>>,
+}
+
+impl Passes {
+    pub(crate) fn new(shared: Weak<Shared>) -> Self {
+        Self {
+            shared,
+            state: None,
+            #[cfg(test)]
+            gate: None,
+        }
+    }
+
+    pub(crate) fn run(&mut self) -> MonitorWait {
+        let Some(shared) = self.shared.upgrade().filter(|shared| !shared.finished()) else {
+            return MonitorWait::Finished;
         };
         #[cfg(test)]
-        if let Some(gate) = START_GATE.take() {
+        if let Some(gate) = self.gate.take() {
             gate.wait();
             gate.wait();
         }
         let now = worker_timers::clock(&shared);
-        let wake = state
+        let wake = self
+            .state
             .get_or_insert_with(|| State::new(&shared))
             .pass(&shared, now);
         drop(shared);
         match sleep_for(now, wake) {
-            Some(duration) => thread::park_timeout(duration),
-            None => thread::park(),
+            Some(duration) => MonitorWait::After(duration),
+            None => MonitorWait::UntilWoken,
         }
     }
+}
+
+/// The monitor's default host: a thread of its own, which the platform moves to whichever processor is free.
+pub(crate) fn start_thread(
+    mut pass: impl FnMut() -> MonitorWait + Send + 'static,
+) -> io::Result<Waker> {
+    let thread = crate::thread::start("base-native-monitor", move || {
+        loop {
+            match pass() {
+                MonitorWait::After(duration) => thread::park_timeout(duration),
+                MonitorWait::UntilWoken => thread::park(),
+                MonitorWait::Finished => return,
+            }
+        }
+    })?;
+    Ok(crate::thread::waker(thread))
 }
 
 #[cfg(test)]
