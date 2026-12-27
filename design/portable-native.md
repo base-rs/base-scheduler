@@ -4,8 +4,8 @@
 
 `base-scheduler-native` and the selector lifecycle traits build on any target with the standard library, without the readiness selector. With default features disabled:
 
-- `base-scheduler-selector` provides `Selector`, `SelectorDriver` and `SelectorWorker` and has no dependencies. Every other item, and every dependency, requires its `readiness` feature, which is enabled by default.
-- `base-scheduler-native` provides `NativeScheduler<S: Selector>` with no default selector, constructed only through `with_selector` or `with_drivers`, and re-exports the three lifecycle traits. It depends on no platform I/O crate (`socket2`, `async-io`, `polling`, `libc`, `signal-hook` or `windows-sys`), directly or through the selector. Its own `readiness` feature, enabled by default, enables the selector's and supplies `ReadinessSelector` as the default type parameter, `NativeScheduler::new`, `with_options`, `NativeOptions` and the readiness re-exports.
+- `base-scheduler-selector` provides `Selector`, `SelectorDriver`, `SelectorWorker`, and `MonitorHost` with its `MonitorWait`, and has no dependencies. Every other item, and every dependency, requires its `readiness` feature, which is enabled by default.
+- `base-scheduler-native` provides `NativeScheduler<S: Selector>` with no default selector, constructed only through `with_selector` or `with_drivers`, and re-exports the three lifecycle traits, with `MonitorHost` and `MonitorWait`. It depends on no platform I/O crate (`socket2`, `async-io`, `polling`, `libc`, `signal-hook` or `windows-sys`), directly or through the selector. Its own `readiness` feature, enabled by default, enables the selector's and supplies `ReadinessSelector` as the default type parameter, `NativeScheduler::new`, `with_options`, `NativeOptions` and the readiness re-exports.
 
 A selector supplied from another crate receives the same forwarding as the workspace's selectors: Native forwards each capability the selector implements, preserving its resource types.
 

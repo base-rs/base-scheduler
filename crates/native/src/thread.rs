@@ -1,11 +1,28 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-use std::{io, thread};
+use std::{io, sync::Arc, task::Waker, thread};
 
 #[cfg(test)]
 thread_local! {
     pub(crate) static FAIL_AFTER: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// A waker that unparks `thread`.
+pub(crate) fn waker(thread: thread::Thread) -> Waker {
+    Waker::from(Arc::new(Unparker(thread)))
+}
+
+struct Unparker(thread::Thread);
+
+impl std::task::Wake for Unparker {
+    fn wake(self: Arc<Self>) {
+        self.0.unpark();
+    }
+    // Without cloning the `Arc`, as workers wake the monitor through a shared reference.
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.unpark();
+    }
 }
 
 /// Start a named thread, returning its handle.

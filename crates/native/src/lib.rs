@@ -29,7 +29,9 @@ pub use base_scheduler_selector::{
     BlockingTask, NativeFile, NativeSocket, ReadinessSelector, SelectorOptions, SystemAddressInfo,
     SystemAddresses, SystemFileMetadata,
 };
-pub use base_scheduler_selector::{Selector, SelectorDriver, SelectorWorker};
+pub use base_scheduler_selector::{
+    MonitorHost, MonitorWait, Selector, SelectorDriver, SelectorWorker,
+};
 pub use native_executor_options::NativeExecutorOptions;
 #[cfg(feature = "readiness")]
 pub use native_options::NativeOptions;

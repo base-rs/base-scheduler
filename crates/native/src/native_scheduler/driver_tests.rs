@@ -2,7 +2,7 @@
 // Copyright, 2026, by Samuel Williams.
 
 use super::*;
-use base_scheduler_selector::{SelectorDriver, SelectorWorker};
+use base_scheduler_selector::{MonitorHost, MonitorWait, SelectorDriver, SelectorWorker};
 use futures_channel::oneshot;
 use futures_lite::future::block_on;
 use std::{
@@ -34,6 +34,7 @@ struct State {
     only_idle_completions: AtomicBool,
     interrupts: AtomicUsize,
     completion_interrupts: AtomicUsize,
+    host: Mutex<Option<Box<dyn MonitorHost>>>,
 }
 impl Wake for State {
     fn wake(self: Arc<Self>) {
@@ -65,6 +66,43 @@ impl SelectorDriver for Driver {
     fn enter(self) -> Self {
         self.0.thread.set(thread::current()).unwrap();
         self
+    }
+    fn monitor_host(&self) -> Option<Box<dyn MonitorHost>> {
+        self.0.host.lock().unwrap().take()
+    }
+}
+
+/// A monitor host that counts the monitor's passes, which it runs on Native's own monitor thread, and records whether the last finished and when the passes are dropped; or that fails to start.
+#[derive(Clone, Default)]
+struct Host {
+    passes: Arc<AtomicUsize>,
+    finished: Arc<AtomicBool>,
+    dropped: Arc<AtomicBool>,
+    fail: bool,
+}
+struct Dropped(Arc<AtomicBool>);
+impl Drop for Dropped {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+impl MonitorHost for Host {
+    fn start(
+        self: Box<Self>,
+        mut pass: Box<dyn FnMut() -> MonitorWait + Send>,
+    ) -> io::Result<Waker> {
+        if self.fail {
+            return Err(io::Error::other("host failure"));
+        }
+        let dropped = Dropped(Arc::clone(&self.dropped));
+        crate::monitor::start_thread(move || {
+            let _dropped = &dropped;
+            self.passes.fetch_add(1, Ordering::SeqCst);
+            let wait = pass();
+            self.finished
+                .store(wait == MonitorWait::Finished, Ordering::SeqCst);
+            wait
+        })
     }
 }
 impl SelectorWorker for Driver {
@@ -393,6 +431,58 @@ fn closed_workers_keep_driving_abandoned_operations_until_retirement() {
         assert_eq!(state.batches.load(Ordering::SeqCst), 1);
         assert!(state.retired.load(Ordering::SeqCst));
         block_on(scheduler.shutdown());
+    });
+}
+
+#[test]
+fn the_first_drivers_monitor_host_runs_the_monitor() {
+    use base_scheduler::{Cancellation, Clock};
+    crate::test_support::run(|| {
+        let host = Host::default();
+        let other = Host::default();
+        let first = Arc::new(State::default());
+        let second = Arc::new(State::default());
+        *first.host.lock().unwrap() = Some(Box::new(host.clone()));
+        *second.host.lock().unwrap() = Some(Box::new(other.clone()));
+        let scheduler = construct(&[Arc::clone(&first), Arc::clone(&second)]);
+        // The first pass runs at once, and finds no deadline to wait for.
+        wait(|| host.passes.load(Ordering::SeqCst) >= 1);
+        // A deadline earlier than the monitor's plan wakes it through the host's waker.
+        scheduler
+            .block_on(scheduler.sleep(Duration::from_millis(1), &Cancellation::never()))
+            .unwrap();
+        wait(|| host.passes.load(Ordering::SeqCst) >= 2);
+        // Only the first driver is asked for a host.
+        assert!(second.host.lock().unwrap().is_some());
+        assert_eq!(other.passes.load(Ordering::SeqCst), 0);
+        assert!(!host.dropped.load(Ordering::SeqCst));
+        block_on(scheduler.shutdown());
+        // The last pass finished, and the host dropped the passes.
+        wait(|| host.dropped.load(Ordering::SeqCst));
+        assert!(host.finished.load(Ordering::SeqCst));
+    });
+}
+
+#[test]
+fn a_monitor_host_that_fails_to_start_fails_construction() {
+    crate::test_support::run(|| {
+        let state = Arc::new(State::default());
+        *state.host.lock().unwrap() = Some(Box::new(Host {
+            fail: true,
+            ..Host::default()
+        }));
+        let result = NativeScheduler::with_drivers(
+            ReadinessSelector::new().unwrap(),
+            vec![Driver(Arc::clone(&state))],
+            NativeExecutorOptions {
+                worker_count: 1,
+                timer_capacity: 8,
+                ..Default::default()
+            },
+        );
+        assert_eq!(result.err().unwrap().to_string(), "host failure");
+        wait(|| state.dropped.load(Ordering::SeqCst) == 1);
+        assert!(state.retired.load(Ordering::SeqCst));
     });
 }
 

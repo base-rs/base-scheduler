@@ -1,7 +1,7 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-use crate::SelectorWorker;
+use crate::{MonitorHost, SelectorWorker};
 
 /// A movable I/O driver which an executor can assign to one worker.
 pub trait SelectorDriver: Send + 'static {
@@ -10,4 +10,9 @@ pub trait SelectorDriver: Send + 'static {
 
     /// Consume the movable driver and enter its owning worker. The returned worker must prevent moving thread-bound routing state to another thread and restore routing when dropped, including during unwinding.
     fn enter(self) -> Self::Worker;
+
+    /// Where an executor runs its stall monitor (`MonitorHost`). Native asks the first of its drivers, before entering any, when stall rescue is on. `None`, the default, gives the monitor a thread of its own.
+    fn monitor_host(&self) -> Option<Box<dyn MonitorHost>> {
+        None
+    }
 }
