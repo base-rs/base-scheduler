@@ -38,7 +38,7 @@ notes-exclude = ["benchmarks", "design", "performance", "results.md"]
 reviewers = ["base-rs/maintainers"]
 
 [dependencies]
-base-buffer = "0.4.1"
+base-buffer = "0.5.0"
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(coverage)'] }
@@ -50,6 +50,3 @@ futures-lite = "2.6.1"
 
 [target."cfg(unix)".dev-dependencies]
 libc = "0.2"
-
-[patch.crates-io]
-base-buffer = { path = "../base-buffer-simplify" }
