@@ -624,22 +624,33 @@ impl Wake for TurnProbe {
     }
 }
 
-// A busy owner finds a due timer registered by another thread on its next turn: the check at the top of its turn reads the deadline the registration lowered, without the owner going idle, where it would compute its wait under the queue lock. The memory model promises only that the Relaxed load sees the store eventually; "on the next turn" is what the hardware gives, which this test pins.
+// A busy owner fires a due timer registered by another thread, without going idle, where it would compute its wait under the queue lock: the check at the top of its turn reads the deadline the registration lowered. That check is a Relaxed load with no lock, and nothing the owner does acquires what the registering thread released, so the memory model bounds no number of turns from when this thread looks at the owner's count: the store becomes visible only eventually. The bound it does give is from synchronization. This thread registers the timer and makes it due, then releases `seen`; once the owner's task acquires it, at turn `k`, everything the owner does happens after the registration, so the check at the top of turn `k + 1` reads the lowered deadline, which nothing else writes before the timer fires, and the pass that follows reads the paused clock under its mutex, after this thread set it past the deadline, and fires the timer. So it fires at turn `k + 1` at the latest.
 #[test]
-fn a_busy_owner_fires_a_timer_registered_by_another_thread_on_its_next_turn() {
+fn a_busy_owner_fires_a_timer_registered_by_another_thread_on_the_turn_after_it_synchronizes() {
     test_support::run(|| {
         let scheduler = test_support::scheduler_with_rescue(false);
         let shared = Arc::clone(&scheduler.tasks.shared);
         let start = Instant::now();
         *shared.paused.lock().unwrap() = Some(start);
         let turns = || shared.workers[0].heartbeat.turns.load(Ordering::Relaxed);
-        // The only worker runs a task that yields until told to stop, so it is never idle.
+        // The only worker runs a task that yields until told to stop, so it is never idle, and records the turn at which it first acquires `seen`.
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let synchronized = Arc::new(std::sync::Mutex::new(None));
         let busy = {
             let stop = Arc::clone(&stop);
+            let seen = Arc::clone(&seen);
+            let synchronized = Arc::clone(&synchronized);
+            let shared = Arc::clone(&shared);
             scheduler
                 .spawn(async move {
+                    let mut recorded = false;
                     while !stop.load(Ordering::Relaxed) {
+                        if !recorded && seen.load(Ordering::Acquire) {
+                            recorded = true;
+                            *synchronized.lock().unwrap() =
+                                Some(shared.workers[0].heartbeat.turns.load(Ordering::Relaxed));
+                        }
                         futures_lite::future::yield_now().await;
                     }
                 })
@@ -663,9 +674,9 @@ fn a_busy_owner_fires_a_timer_registered_by_another_thread_on_its_next_turn() {
                 .poll(&mut Context::from_waker(&waker))
                 .is_pending()
         );
-        // Make it due without collecting it from this thread, as `advance` would.
+        // Make it due without collecting it from this thread, as `advance` would, then let the owner synchronize with both writes.
         *shared.paused.lock().unwrap() = Some(start + Duration::from_secs(2));
-        let before = turns();
+        seen.store(true, Ordering::Release);
         let deadline = Instant::now() + Duration::from_secs(5);
         let (turn, idle) = loop {
             if let Some(fired) = *probe.fired.lock().unwrap() {
@@ -675,10 +686,14 @@ fn a_busy_owner_fires_a_timer_registered_by_another_thread_on_its_next_turn() {
             std::thread::yield_now();
         };
         assert!(!idle);
-        assert!(
-            turn <= before + 1,
-            "fired at turn {turn}, after turn {before}"
-        );
+        // The owner may fire the timer before its task acquires `seen`, if the store is visible sooner, but never later than the turn after. If it fired later than the turn its task acquired `seen`, the task recorded that turn first, and this thread, having acquired `fired` after the owner wrote it, reads the record; with no record, the owner fired before it synchronized.
+        let synchronized = *synchronized.lock().unwrap();
+        if let Some(synchronized) = synchronized {
+            assert!(
+                turn <= synchronized.wrapping_add(1),
+                "fired at turn {turn}, after the owner synchronized at turn {synchronized}"
+            );
+        }
         assert!(
             sleep
                 .as_mut()
