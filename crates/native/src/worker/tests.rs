@@ -204,13 +204,7 @@ fn batch_search_admits_incoming_tasks_before_local_work() {
     let service = TaskService {
         shared: Arc::clone(&shared),
     };
-    let [ready, current] = queues;
-    let local = LocalWorker {
-        identifier: 0,
-        scheduler: Arc::downgrade(&shared),
-        ready,
-        current,
-    };
+    let local = LocalWorker::new(0, Arc::downgrade(&shared), queues);
     let task = service.spawn(async {}).unwrap();
     search(&shared, &local, 1, None).success().unwrap().run();
     shared.retire_runnable();
@@ -239,23 +233,21 @@ fn nested_admission_distributes_tasks_instead_of_inheriting_the_worker() {
     let service = TaskService {
         shared: Arc::clone(&shared),
     };
-    let [ready, current] = queues.remove(0);
     CURRENT_WORKER.with(|context| {
         assert!(context.borrow().is_none());
-        context.replace(Some(LocalWorker {
-            identifier: 0,
-            scheduler: Arc::downgrade(&shared),
-            ready,
-            current,
-        }));
+        context.replace(Some(LocalWorker::new(
+            0,
+            Arc::downgrade(&shared),
+            queues.remove(0),
+        )));
     });
     let context = WorkerContext;
     let tasks = (0..6)
         .map(|_| service.spawn(async { 42 }).unwrap())
         .collect::<Vec<_>>();
     for _ in 0..2 {
-        let runnable =
-            CURRENT_WORKER.with(|current| current.borrow().as_ref().unwrap().ready.pop().unwrap());
+        let runnable = CURRENT_WORKER
+            .with(|current| current.borrow().as_ref().unwrap().ready().pop().unwrap());
         runnable.run();
         shared.retire_runnable();
         for worker in &shared.workers[1..] {
@@ -269,7 +261,7 @@ fn nested_admission_distributes_tasks_instead_of_inheriting_the_worker() {
             .iter()
             .all(|worker| worker.incoming.is_empty())
     );
-    assert!(CURRENT_WORKER.with(|current| current.borrow().as_ref().unwrap().ready.is_empty()));
+    assert!(CURRENT_WORKER.with(|current| current.borrow().as_ref().unwrap().ready().is_empty()));
     drop(context);
     for task in tasks {
         assert_eq!(block_on(task).unwrap(), 42);
@@ -290,13 +282,7 @@ fn idle_worker_steals_remote_wakes_when_preferred_worker_is_busy() {
     let service = TaskService {
         shared: Arc::clone(&shared),
     };
-    let [ready, current] = queues.remove(0);
-    let local = LocalWorker {
-        identifier: 0,
-        scheduler: Arc::downgrade(&shared),
-        ready,
-        current,
-    };
+    let local = LocalWorker::new(0, Arc::downgrade(&shared), queues.remove(0));
     let first = service.spawn(async {}).unwrap();
     shared.workers[0].incoming.steal().success().unwrap().run();
     shared.retire_runnable();
@@ -322,13 +308,7 @@ fn idle_worker_can_steal_both_ready_generations() {
     let service = TaskService {
         shared: Arc::clone(&shared),
     };
-    let [ready, current] = queues.remove(0);
-    let local = LocalWorker {
-        identifier: 0,
-        scheduler: Arc::downgrade(&shared),
-        ready,
-        current,
-    };
+    let local = LocalWorker::new(0, Arc::downgrade(&shared), queues.remove(0));
     for queue in &queues[0] {
         let first = service.spawn(async {}).unwrap();
         shared.workers[0].incoming.steal().success().unwrap().run();
@@ -377,13 +357,7 @@ fn quiescent_publication(after_recheck: bool) {
     shared.retire_runnable();
     block_on(first).unwrap();
 
-    let [ready, current] = queues.remove(0);
-    let local = LocalWorker {
-        identifier: 0,
-        scheduler: Arc::downgrade(&shared),
-        ready,
-        current,
-    };
+    let local = LocalWorker::new(0, Arc::downgrade(&shared), queues.remove(0));
     let published = Arc::new(AtomicBool::new(false));
     let (searching, searched) = mpsc::channel();
     let (finished, completion) = mpsc::channel();
@@ -543,14 +517,12 @@ fn wakes_skip_a_stuck_preferred_worker() {
     }
 
     // On a worker of the same scheduler, a task preferring a stuck worker stays with the current worker.
-    let [ready, current] = queues.remove(0);
     CURRENT_WORKER.with(|context| {
-        context.replace(Some(LocalWorker {
-            identifier: 0,
-            scheduler: Arc::downgrade(&shared),
-            ready,
-            current,
-        }));
+        context.replace(Some(LocalWorker::new(
+            0,
+            Arc::downgrade(&shared),
+            queues.remove(0),
+        )));
     });
     shared.workers[1].set_stuck(Some(Stuck::Poll));
     schedule(&shared, preferring(1));
@@ -558,7 +530,7 @@ fn wakes_skip_a_stuck_preferred_worker() {
     // A healthy preferred worker still receives the wake in its inbox.
     schedule(&shared, preferring(1));
     let local = CURRENT_WORKER.with(|context| context.take()).unwrap();
-    assert_eq!(local.ready.len(), 1);
+    assert_eq!(local.ready().len(), 1);
     assert_eq!(shared.workers[1].incoming.len(), 1);
 }
 
@@ -577,14 +549,12 @@ fn driver_turn_wakes_stay_on_the_dispatching_worker() {
         runnable.metadata().worker.store(worker, Ordering::Relaxed);
         runnable
     };
-    let [ready, current] = queues.remove(0);
     CURRENT_WORKER.with(|context| {
-        context.replace(Some(LocalWorker {
-            identifier: 0,
-            scheduler: Arc::downgrade(&shared),
-            ready,
-            current,
-        }));
+        context.replace(Some(LocalWorker::new(
+            0,
+            Arc::downgrade(&shared),
+            queues.remove(0),
+        )));
     });
 
     // A wake published by this worker's driver turn stays here, next to the registration that produced it.
@@ -613,7 +583,7 @@ fn driver_turn_wakes_stay_on_the_dispatching_worker() {
     assert!(driver.is_some());
     assert!(!DRIVING.get());
     let local = CURRENT_WORKER.with(|context| context.take()).unwrap();
-    assert_eq!(local.ready.len(), 2);
+    assert_eq!(local.ready().len(), 2);
     assert_eq!(shared.workers[1].incoming.len(), 1);
 
     // Without a worker on the thread, the flag alone does not keep the task.
@@ -654,13 +624,7 @@ fn workers_rescuing(
     let service = TaskService {
         shared: Arc::clone(&shared),
     };
-    let [ready, current] = queues.remove(0);
-    let local = super::LocalWorker {
-        identifier: 0,
-        scheduler: Arc::downgrade(&shared),
-        ready,
-        current,
-    };
+    let local = super::LocalWorker::new(0, Arc::downgrade(&shared), queues.remove(0));
     (shared, service, local, queues)
 }
 
@@ -1071,4 +1035,40 @@ fn the_shorter_wait_bounds_the_park() {
     assert_eq!(shorter(None, two), two);
     assert_eq!(shorter(one, None), one);
     assert_eq!(shorter(None, None), None);
+}
+
+// Freezing a batch flips the two queues: the batch is what was ready, in order, wakes during it fill the emptied queue for the next batch, and other workers can still steal from both.
+#[test]
+fn freezing_a_batch_leaves_the_emptied_queue_for_wakes() {
+    let (shared, _service, local, _) = workers(1);
+    // Each runnable is told apart by its last worker, which nothing here reads.
+    let tagged = |tag: usize| {
+        let runnable = runnable();
+        runnable.metadata().worker.store(tag, Ordering::Relaxed);
+        runnable
+    };
+    let tag = |runnable: Runnable| runnable.metadata().worker.load(Ordering::Relaxed);
+    assert!(!local.freeze());
+    local.ready().push(tagged(1));
+    local.ready().push(tagged(2));
+    assert!(local.freeze());
+    assert!(local.ready().is_empty());
+    // A wake during the batch waits for the next one.
+    local.ready().push(tagged(3));
+    assert_eq!(local.current().pop().map(tag), Some(1));
+    assert_eq!(local.current().pop().map(tag), Some(2));
+    assert!(local.current().pop().is_none());
+    assert!(local.freeze());
+    assert_eq!(local.current().pop().map(tag), Some(3));
+    // Both queues stay stealable, whichever role each has.
+    local.ready().push(tagged(4));
+    assert!(local.freeze());
+    local.ready().push(tagged(5));
+    let mut stolen: Vec<usize> = shared.workers[0]
+        .stealers
+        .iter()
+        .filter_map(|stealer| stealer.steal().success().map(tag))
+        .collect();
+    stolen.sort_unstable();
+    assert_eq!(stolen, [4, 5]);
 }

@@ -607,3 +607,136 @@ fn a_closed_queue_with_timers_makes_its_owner_wait_no_longer() {
     drop(pending);
     assert_eq!(timeout(&shared, 0), None);
 }
+
+// The turn of worker 0 when it fired this waker, and whether it was idle then.
+struct TurnProbe {
+    shared: Arc<Shared>,
+    fired: std::sync::Mutex<Option<(usize, bool)>>,
+}
+impl Wake for TurnProbe {
+    fn wake(self: Arc<Self>) {
+        let heartbeat = &self.shared.workers[0].heartbeat;
+        let turn = (
+            heartbeat.turns.load(Ordering::Relaxed),
+            heartbeat.idle.load(Ordering::Relaxed),
+        );
+        *self.fired.lock().unwrap() = Some(turn);
+    }
+}
+
+// A busy owner fires a due timer registered by another thread, without going idle, where it would compute its wait under the queue lock: the check at the top of its turn reads the deadline the registration lowered. That check is a Relaxed load with no lock, and nothing the owner does acquires what the registering thread released, so the memory model bounds no number of turns from when this thread looks at the owner's count: the store becomes visible only eventually. The bound it does give is from synchronization. This thread registers the timer and makes it due, then releases `seen`; once the owner's task acquires it, at turn `k`, everything the owner does happens after the registration, so the check at the top of turn `k + 1` reads the lowered deadline, which nothing else writes before the timer fires, and the pass that follows reads the paused clock under its mutex, after this thread set it past the deadline, and fires the timer. So it fires at turn `k + 1` at the latest.
+#[test]
+fn a_busy_owner_fires_a_timer_registered_by_another_thread_on_the_turn_after_it_synchronizes() {
+    test_support::run(|| {
+        let scheduler = test_support::scheduler_with_rescue(false);
+        let shared = Arc::clone(&scheduler.tasks.shared);
+        let start = Instant::now();
+        *shared.paused.lock().unwrap() = Some(start);
+        let turns = || shared.workers[0].heartbeat.turns.load(Ordering::Relaxed);
+        // The only worker runs a task that yields until told to stop, so it is never idle, and records the turn at which it first acquires `seen`.
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let synchronized = Arc::new(std::sync::Mutex::new(None));
+        let busy = {
+            let stop = Arc::clone(&stop);
+            let seen = Arc::clone(&seen);
+            let synchronized = Arc::clone(&synchronized);
+            let shared = Arc::clone(&shared);
+            scheduler
+                .spawn(async move {
+                    let mut recorded = false;
+                    while !stop.load(Ordering::Relaxed) {
+                        if !recorded && seen.load(Ordering::Acquire) {
+                            recorded = true;
+                            *synchronized.lock().unwrap() =
+                                Some(shared.workers[0].heartbeat.turns.load(Ordering::Relaxed));
+                        }
+                        futures_lite::future::yield_now().await;
+                    }
+                })
+                .unwrap()
+        };
+        let running = turns() + 2;
+        while turns() < running {
+            std::thread::yield_now();
+        }
+        let probe = Arc::new(TurnProbe {
+            shared: Arc::clone(&shared),
+            fired: std::sync::Mutex::new(None),
+        });
+        let waker = Waker::from(Arc::clone(&probe));
+        let never = Cancellation::never();
+        let mut sleep =
+            std::pin::pin!(scheduler.sleep_until(start + Duration::from_secs(1), &never));
+        assert!(
+            sleep
+                .as_mut()
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+        // Make it due without collecting it from this thread, as `advance` would, then let the owner synchronize with both writes.
+        *shared.paused.lock().unwrap() = Some(start + Duration::from_secs(2));
+        seen.store(true, Ordering::Release);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let (turn, idle) = loop {
+            if let Some(fired) = *probe.fired.lock().unwrap() {
+                break fired;
+            }
+            assert!(Instant::now() < deadline, "the timer did not fire");
+            std::thread::yield_now();
+        };
+        assert!(!idle);
+        // The owner may fire the timer before its task acquires `seen`, if the store is visible sooner, but never later than the turn after. If it fired later than the turn its task acquired `seen`, the task recorded that turn first, and this thread, having acquired `fired` after the owner wrote it, reads the record; with no record, the owner fired before it synchronized.
+        let synchronized = *synchronized.lock().unwrap();
+        if let Some(synchronized) = synchronized {
+            assert!(
+                turn <= synchronized.wrapping_add(1),
+                "fired at turn {turn}, after the owner synchronized at turn {synchronized}"
+            );
+        }
+        assert!(
+            sleep
+                .as_mut()
+                .poll(&mut Context::from_waker(&waker))
+                .is_ready()
+        );
+        stop.store(true, Ordering::Relaxed);
+        block_on(busy).unwrap();
+        block_on(scheduler.shutdown());
+    });
+}
+
+// A pass whose first batch is exactly full collects again, and finds that the batch emptied the queue: no deadline is published, so it ends there.
+#[test]
+fn a_full_batch_that_empties_the_queue_ends_the_pass() {
+    test_support::run(|| {
+        let scheduler = test_support::scheduler_with_rescue(false);
+        let shared = &scheduler.tasks.shared;
+        // Hold the only worker, so that only this thread collects expired timers.
+        let (gate, started, release) = test_support::Gate::new();
+        let task = scheduler
+            .spawn(async move {
+                gate.wait();
+            })
+            .unwrap();
+        started.recv_timeout(Duration::from_secs(5)).unwrap();
+        let probe = Arc::new(Probe::default());
+        let waker = Waker::from(Arc::clone(&probe));
+        // The batch is full exactly when the buffer's capacity is the batch.
+        assert_eq!(buffer().capacity(), BATCH);
+        let past = scheduler.now() - Duration::from_secs(10);
+        let registrations: Vec<_> = (0..BATCH)
+            .map(|_| register(shared, past, waker.clone()).unwrap())
+            .collect();
+        assert_eq!(expire(shared, 0, &mut buffer(), false), BATCH);
+        assert_eq!(probe.0.load(Ordering::SeqCst), BATCH);
+        assert_eq!(
+            shared.workers[0].timers.deadline.load(Ordering::Relaxed),
+            NO_DEADLINE
+        );
+        drop(registrations);
+        drop(release);
+        block_on(task).unwrap();
+        block_on(scheduler.shutdown());
+    });
+}

@@ -102,7 +102,7 @@ pub(crate) fn try_published(worker: &WorkerState) -> Option<u64> {
     Some(worker.timers.deadline.load(Ordering::Relaxed))
 }
 
-// The current time if the published deadline has passed. Reading it needs no lock: a stale value delays collection only until the next pass, and an idle owner computes its wait under the lock.
+// The current time if the published deadline has passed. Reading it needs no lock: a stale value delays collection only until the next pass, and an idle owner computes its wait under the lock. `expire` checks for no deadline before it calls the pass; within the pass, none is published here after a full batch empties the queue, or once the owner or a rescuer drains it between that check and this one, and the pass returns without reading the clock.
 fn due(shared: &Shared, worker: &WorkerState) -> Option<Instant> {
     let deadline = worker.timers.deadline.load(Ordering::Relaxed);
     if deadline == NO_DEADLINE {
@@ -216,7 +216,27 @@ async fn wait(shared: &Arc<Shared>, deadline: Instant) -> io::Result<()> {
 /// Invoke the wakers of `owner`'s expired timers, or of every timer once the scheduler is closed, and return how many were invoked.
 ///
 /// The owner waits for its queue lock. A rescuer (`rescue`) skips a queue that is locked, because its holder is already making progress. Wakers run after the lock is released.
+///
+/// The owner calls this at the top of every turn, and almost always finds no deadline published and its queue open, so that check is inlined into the caller and the pass itself is not. The check makes the same Relaxed loads as the pass's own first check: a timer registered from another thread lowers the deadline under the queue lock, so a busy owner sees it on a following turn, and an idle one computes its wait under that lock.
+#[inline]
 pub(crate) fn expire(
+    shared: &Arc<Shared>,
+    owner: usize,
+    expired: &mut Vec<Waker>,
+    rescue: bool,
+) -> usize {
+    let worker = &shared.workers[owner];
+    if worker.timers.deadline.load(Ordering::Relaxed) == NO_DEADLINE
+        && !worker.timers.closed.load(Ordering::Relaxed)
+    {
+        return 0;
+    }
+    expire_queue(shared, owner, expired, rescue)
+}
+
+// The pass of `expire`, once a deadline is published or the queue is closed.
+#[inline(never)]
+fn expire_queue(
     shared: &Arc<Shared>,
     owner: usize,
     expired: &mut Vec<Waker>,
