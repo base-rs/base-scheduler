@@ -40,6 +40,12 @@ Prepare a release from a clean checkout of `main` with `cargo bake cargo:release
 
 See [releases.md](releases.md) for the full release history.
 
+### v0.9.1
+
+- Spend less on each worker wake: poll a registered readiness listener with the waker it registered without cloning it, inline the turn's expired-timer check, and hold the worker's local context for its whole loop. ([#193](https://github.com/base-rs/base-scheduler/pull/193))
+- Let a selector's drivers offer a host for Native's stall monitor, so that a platform whose threads stay on their processor runs its passes on an idle one. ([#195](https://github.com/base-rs/base-scheduler/pull/195))
+- Wake no idle worker for an affine Native worker's own tasks while stall rescue is off, since none may take or watch them. ([#194](https://github.com/base-rs/base-scheduler/pull/194))
+
 ### v0.9.0
 
 **Breaking changes**
@@ -66,19 +72,6 @@ See [releases.md](releases.md) for the full release history.
 - Keep each Native worker's sleeping flag apart from the flags other workers search, and wake only workers that are sleeping. ([#184](https://github.com/base-rs/base-scheduler/pull/184))
 - Let a selector worker declare itself affine, so that Native keeps the tasks its turns wake on its worker unless that worker stalls. ([#183](https://github.com/base-rs/base-scheduler/pull/183))
 - Build Native and the selector lifecycle traits without the readiness selector, so that a selector from another crate can drive Native on targets such as Hermit. ([#182](https://github.com/base-rs/base-scheduler/pull/182))
-
-### v0.8.0
-
-**Breaking changes**
-
-- `FrozenBuffer` is now `SharedLease`, re-exported from base-buffer with the same methods; rename uses of `base_scheduler::FrozenBuffer` to `base_scheduler::SharedLease`, including in base-scheduler-iouring's `IoUringBuffer`, whose `ReceiveBuffer::Frozen` is now `BufferSlice<SharedLease>`. ([#176](https://github.com/base-rs/base-scheduler/pull/176))
-- base-scheduler depends on base-buffer 0.4 and re-exports its owned-I/O traits and pool types, so a crate that implements or names them through base-buffer uses base-buffer 0.4; base-buffer 0.3's types implement base-scheduler 0.7's traits, not these. ([#176](https://github.com/base-rs/base-scheduler/pull/176))
-
-**Changes**
-
-- Re-export the owned-I/O traits and pool storage from base-buffer 0.4, keeping HeapBufferPool as a wrapper that adds cancellation, and make the heap and io_uring pools providers for base-buffer's stream buffers and lists. ([#176](https://github.com/base-rs/base-scheduler/pull/176))
-- Pin test futures on the stack and iterate an address list's vector directly, as Rust 1.101's Clippy asks. ([#177](https://github.com/base-rs/base-scheduler/pull/177))
-- Turn stall rescue off in the worker timer ownership test, so that a monitor rescue cannot expire the test's due timer before the worker does. ([#173](https://github.com/base-rs/base-scheduler/pull/173))
 
 <!-- bake-readme:releases:end -->
 
