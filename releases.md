@@ -1,5 +1,23 @@
 # Releases
 
+## v0.9.0
+
+**Breaking changes**
+
+- base-scheduler requires base-buffer 0.5 and re-exports `OwnedBuffer`, `SharedBuffer` and `Reservation` from it in place of `BufferLease`, `SharedLease` and `ReceiveBuffer`, which base-buffer 0.5 removes, so a crate that names these types through base-scheduler or base-buffer uses base-buffer 0.5; base-buffer 0.5.0's release notes describe the migration, such as `OwnedBuffer::share` where a lease was frozen. ([#191](https://github.com/base-rs/base-scheduler/pull/191))
+- the re-exported `Provider` requires `allocate(payload) -> Option<OwnedBuffer>` in place of implementing `slot_pool`, which now returns `Option<&SlotPool>` and is hidden, and the re-exported `SlotPool::capacity` is renamed `buffer_count`; a provider over a pool delegates `allocate` to it, as `HeapBufferPool` and `IoUringBufferPool` do. ([#191](https://github.com/base-rs/base-scheduler/pull/191))
+- `BufferPool` loses `type Buffer`, its `try_acquire` and `acquire` return an `OwnedBuffer`, and `capacity` is renamed `buffer_count`, on the trait and on `HeapBufferPool` and `IoUringBufferPool`; an implementation drops `type Buffer`, returns `OwnedBuffer`s and renames `capacity`, and code naming `<P as BufferPool>::Buffer` names `OwnedBuffer`. ([#191](https://github.com/base-rs/base-scheduler/pull/191))
+- `SocketStreamReader` loses `type Buffer`, its `read` returns `OwnedBuffer`s and `with_oob_support` returns `impl SocketStreamReader`; `SocketStreamReading`'s readers are `impl SocketStreamReader`, so drop a `Buffer = ...` binding where one was named, and an implementation drops `type Buffer`. ([#191](https://github.com/base-rs/base-scheduler/pull/191))
+- `SocketPacketReader::Message` must have `Payload = OwnedBuffer` where any `ReceiveBuffer` was allowed, and `SocketPacketReading`'s readers say so; an implementation hands out `OwnedBuffer` payloads. ([#191](https://github.com/base-rs/base-scheduler/pull/191))
+- `SocketStreamWriting::socket_stream_writer` returns a writer whose `Buffer` is `OwnedBuffer` rather than the pool's buffer type; `socket_stream_writer_with_buffer` still selects another owner, such as a `SharedBuffer` or a `Vec<u8>`. ([#191](https://github.com/base-rs/base-scheduler/pull/191))
+- base-scheduler-iouring's `IoUringBuffer` is removed: `IoUringBufferPool` and the io_uring stream and packet readers hand out `OwnedBuffer`s, and `IoUringReceiveMessage`'s default payload is `OwnedBuffer`, so name `OwnedBuffer` where `IoUringBuffer` was named; `RecvMsgMultishot` still delivers `RecvMsgBuffer`s. ([#191](https://github.com/base-rs/base-scheduler/pull/191))
+
+**Changes**
+
+- Require base-buffer 0.5 and hand out its `OwnedBuffer` from pools and owned reads, providing pool slots through its `Provider` and deleting the leases, `ReceiveBuffer` and `IoUringBuffer`. ([#191](https://github.com/base-rs/base-scheduler/pull/191))
+- Wake a `Cancellation`'s waiters after releasing its locks, so that a waker may poll or drop any wait within `wake`. ([#190](https://github.com/base-rs/base-scheduler/pull/190))
+- Consolidate each crate's integration tests into one suite per subsystem, with shared helpers. ([#189](https://github.com/base-rs/base-scheduler/pull/189))
+
 ## v0.8.1
 
 - Require base-buffer 0.4.1, whose pool wakes its waiters after releasing their list, and narrow the waker rule to waits on a cancellation signal's event. ([#187](https://github.com/base-rs/base-scheduler/pull/187))
