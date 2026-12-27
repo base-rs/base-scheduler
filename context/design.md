@@ -278,7 +278,7 @@ Demand-driven owned socket reads acquire a buffer and attempt one borrowed nonbl
 
 Receive loops and registration machinery are private adapter implementation details. Explicit concrete multishot resources are optional backend experiments; their state is bound at construction. Ordinary protocols use the six reader/writer capabilities. Kernel registration, fixed-buffer indices, buffer publication, and zero-copy send choices remain behind backend boundaries. Required ownership, payload capacity, alignment, cancellation, and retained-view lifetime cannot silently change during an optimization fallback.
 
-Reader cancellation ends the current wait without rolling back consumed data. `close()` has no cancellation argument, stops input, and awaits registration and any accepted backend access retiring. Cancel and await an active read before close; handle any delivery that wins the race. Once close begins, perform only close retries, then drop the handle before exclusively closing its resource. Returned chunks and messages survive that sequence. Leaked leases can retain capacity, but cannot permit overlapping mutable access.
+Reader cancellation ends the current wait without rolling back consumed data. `close()` has no cancellation argument, stops input, and awaits registration and any accepted backend access retiring. Cancel and await an active read before close; handle any delivery that wins the race. Once close begins, perform only close retries, then drop the handle before exclusively closing its resource. Returned chunks and messages survive that sequence. Leaked buffers can retain capacity, but cannot permit overlapping mutable access.
 
 ### Future pool growth and worker caches
 
