@@ -17,7 +17,7 @@ Each handle represents one sequential operation stream. Create independent reade
 
 ## Own chunks only when useful
 
-A stream reader's `read(cancellation)` returns an owned chunk or `None` at EOF. A packet reader's `read(cancellation)` returns an owned message or `None` after local close; an empty datagram is a real message. Completed storage may be parsed, frozen, retained, or moved to another task while later receives continue. `address()` and `payload()` borrow the message's metadata and completed bytes. Preserve the peer endpoint before extracting payload ownership if it is needed afterwards, and inspect packet truncation flags.
+A stream reader's `read(cancellation)` returns an owned chunk or `None` at EOF. A packet reader's `read(cancellation)` returns an owned message or `None` after local close; an empty datagram is a real message. Completed storage may be parsed, shared, retained, or moved to another task while later receives continue. `address()` and `payload()` borrow the message's metadata and completed bytes. Preserve the peer endpoint before extracting payload ownership if it is needed afterwards, and inspect packet truncation flags.
 
 For parser-owned scratch storage, reuse `read_into(&mut bytes, cancellation)` or `read_vectored(&mut slices, cancellation)` on the same reader. Borrowed bytes are accessed only synchronously inside a poll; a pending operation leaves no independent kernel or worker access to them. Storage may be inline or a reused `Vec`; choose the layout the parser needs. Stack placement alone is not the optimization.
 
