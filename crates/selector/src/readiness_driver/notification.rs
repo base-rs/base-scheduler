@@ -14,9 +14,6 @@ mod sync {
         pub(super) const fn new(value: T) -> Self {
             Self(std::cell::UnsafeCell::new(value))
         }
-        pub(super) fn with<R>(&self, f: impl FnOnce(*const T) -> R) -> R {
-            f(self.0.get())
-        }
         pub(super) fn with_mut<R>(&self, f: impl FnOnce(*mut T) -> R) -> R {
             f(self.0.get())
         }

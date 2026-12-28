@@ -396,28 +396,23 @@ fn a_notified_direction_wait_completes_even_after_another_reader_clears_readines
 }
 
 #[test]
-fn a_task_waiting_again_with_the_same_waker_arms_the_slot_without_a_clone() {
+fn a_waiter_polled_again_with_the_same_waker_needs_no_clone() {
     let notification = Arc::new(Notification::new());
     let hook = Hook::new(&notification);
     let waker = hook.waker();
-    let mut listener = notification.listen();
-    pending(&mut listener, &waker);
-    assert!(matches!(listener.key, Some(Key::Slot(_))));
-    *hook.cloned.lock().unwrap() = Some(Box::new(|| panic!("cloned the slot's waker again")));
-    notification.notify();
-    ready(&mut listener, &waker);
-    drop(listener);
-    // Never polled, it registered nothing.
+    // Never polled, it registers nothing.
     drop(notification.listen());
     for _ in 0..2 {
         let mut listener = notification.listen();
         pending(&mut listener, &waker);
-        pending(&mut listener, &waker);
         assert!(matches!(listener.key, Some(Key::Slot(_))));
+        *hook.cloned.lock().unwrap() = Some(Box::new(|| panic!("cloned the slot's waker again")));
+        pending(&mut listener, &waker);
+        pending(&mut listener, &waker);
+        *hook.cloned.lock().unwrap() = None;
         notification.notify();
         ready(&mut listener, &waker);
     }
-    *hook.cloned.lock().unwrap() = None;
 }
 
 #[test]
@@ -445,7 +440,7 @@ fn a_notification_while_replacing_the_slot_s_waker_completes_the_poll_without_a_
 }
 
 #[test]
-fn a_waiter_registering_while_the_slot_s_waker_is_woken_is_listed() {
+fn a_waiter_registering_from_the_slot_s_wake_finds_the_slot_free() {
     let notification = Arc::new(Notification::new());
     let hook = Hook::new(&notification);
     let waker = hook.waker();
@@ -455,6 +450,7 @@ fn a_waiter_registering_while_the_slot_s_waker_is_woken_is_listed() {
     let reentrant = Arc::clone(&notification);
     let (sender, receiver) = std::sync::mpsc::channel();
     *hook.woken.lock().unwrap() = Some(Box::new(move || {
+        assert_eq!(reentrant.state.load(Ordering::Relaxed) & (ARMED | REPLACING | WAKING), 0);
         let mut listener = reentrant.listen();
         pending(&mut listener, &other);
         sender.send(listener.key).unwrap();
@@ -462,7 +458,7 @@ fn a_waiter_registering_while_the_slot_s_waker_is_woken_is_listed() {
         std::mem::forget(listener);
     }));
     notification.notify();
-    assert!(matches!(receiver.recv().unwrap(), Some(Key::Listed(..))));
+    assert!(matches!(receiver.recv().unwrap(), Some(Key::Slot(_))));
     ready(&mut listener, &waker);
     notification.notify();
     assert_eq!(count.0.load(Ordering::Relaxed), 1);
@@ -511,4 +507,38 @@ fn an_abandoned_wait_releases_its_waker() {
         notification.notify();
         ready(&mut listener, &waker);
     }
+}
+
+#[test]
+fn a_completed_wait_releases_its_waker() {
+    for listing in [false, true] {
+        let notification = Notification::new();
+        if listing {
+            force_listing(&notification);
+        }
+        let (count, waker) = counter();
+        let mut listener = notification.listen();
+        pending(&mut listener, &waker);
+        assert_eq!(Arc::strong_count(&count), 3);
+        notification.notify();
+        assert_eq!(count.0.load(Ordering::Relaxed), 1);
+        // Woken by value: nothing holds the waker once the wait completes,
+        // before its listener is polled or dropped.
+        assert_eq!(Arc::strong_count(&count), 2);
+        ready(&mut listener, &waker);
+        drop(listener);
+        assert_eq!(Arc::strong_count(&count), 2);
+    }
+}
+
+#[test]
+fn a_notification_while_replacing_leaves_the_slot_empty() {
+    let notification = Notification::new();
+    let (count, waker) = counter();
+    let mut listener = notification.listen();
+    listener.before_replaced = Some(Box::new(|| notification.notify()));
+    ready(&mut listener, &waker);
+    assert_eq!(Arc::strong_count(&count), 2);
+    drop(listener);
+    assert_eq!(Arc::strong_count(&count), 2);
 }

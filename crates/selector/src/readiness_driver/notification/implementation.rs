@@ -20,9 +20,8 @@ pub(super) const WAKING: usize = 4;
 // The list may hold waiters.
 const LISTED: usize = 8;
 const BUSY: usize = ARMED | REPLACING | WAKING;
-// Notifications advance the generation, as does a waiter which leaves the
-// slot without one, so that a waiter which compared the slot's waker in a
-// generation arms the slot only in that generation.
+// Notifications advance the generation, by which the slot's waiter tells
+// that one has completed its wait.
 const GENERATION: usize = 16;
 const GENERATION_MASK: usize = !(GENERATION - 1);
 
@@ -40,19 +39,21 @@ pub(super) struct List {
 /// A broadcast notification with registration and waker storage in one step.
 ///
 /// A direction has one waiter almost always, so the first keeps its waker in
-/// a slot which needs no lock, and which it keeps between waits: a task which
-/// waits again with the same waker registers with one read-modify-write and no
-/// clone, and a notification wakes it by reference. Waiters which find the slot
-/// in use are listed under a lock. All arbitrary waker callbacks run outside
-/// the lock and outside any waiter's exclusive use of the slot, including
-/// clone and drop.
+/// a slot which needs no lock; waiters which find it in use are listed under a
+/// lock. The slot holds a waker only while its waiter waits: a notification
+/// takes it out and wakes it by value, as tokio's `ScheduledIo` and futures'
+/// `AtomicWaker` do, and a waiter which leaves takes its own, so that a socket
+/// which outlives its waiter does not keep the waiter's task alive. All
+/// arbitrary waker callbacks run outside the lock and outside any exclusive use
+/// of the slot, including clone and drop.
 pub(crate) struct Notification {
     pub(super) state: AtomicUsize,
-    // Written only by the waiter holding `ARMED` and `REPLACING`; read by
-    // that waiter, and by the notification holding `WAKING`.
+    // Used only by the waiter holding `REPLACING`, or the notification
+    // holding `WAKING`, each exclusively. Empty unless a waiter is armed in it
+    // or holds `REPLACING`.
     slot: UnsafeCell<Option<Waker>>,
-    // The slot's waker's identity, which a waiter compares with its own without
-    // reading the slot. A null vtable means the slot is empty.
+    // The slot's waker's identity, which its waiter compares with its own
+    // without reading the slot. A null vtable means the slot is empty.
     slot_data: AtomicPtr<()>,
     slot_vtable: AtomicPtr<RawWakerVTable>,
     pub(super) list: Mutex<List>,
@@ -101,15 +102,11 @@ impl Notification {
                     Some((state.wrapping_add(GENERATION) & !(ARMED | LISTED)) | woken)
                 });
         if previous & (ARMED | REPLACING) == ARMED {
-            // SAFETY: `WAKING` keeps waiters from writing the slot until it is
-            // cleared, and the waiter which armed it wrote it before.
-            self.slot.with(|slot| {
-                unsafe { &*slot }
-                    .as_ref()
-                    .expect("an armed slot holds a waker")
-                    .wake_by_ref();
-            });
+            // `WAKING` keeps waiters from the slot until it is cleared, and the
+            // waiter which armed it wrote it before.
+            let waker = self.take().expect("an armed slot holds a waker");
             self.state.fetch_and(!WAKING, Ordering::Release);
+            waker.wake();
         }
         if previous & LISTED != 0 {
             self.notify_listed();
@@ -148,7 +145,8 @@ impl Notification {
         // SAFETY: The caller's flag makes it the slot's only user.
         self.slot.with_mut(|slot| unsafe { &mut *slot }.take())
     }
-    // Whether the slot holds a waker which wakes the same task as `waker`.
+    // Whether the slot holds a waker which wakes the same task as `waker`. Its
+    // armed waiter alone writes it, so only that waiter's answer is stable.
     fn holds(&self, waker: &Waker) -> bool {
         self.slot_data.load(Ordering::Relaxed) == waker.data().cast_mut()
             && ptr::eq(self.slot_vtable.load(Ordering::Relaxed), waker.vtable())
@@ -203,38 +201,34 @@ impl Listener<'_> {
     }
 
     // Arm the slot, unless another waiter uses it or a notification is
-    // waking it. A waiter whose waker the slot holds arms it alone.
+    // waking it.
     #[allow(deprecated)]
     fn claim(&mut self, cx: &mut Context<'_>) -> Option<Poll<io::Result<()>>> {
-        let notification = self.notification;
-        let state = notification.state.load(Ordering::Acquire);
-        let generation = state & GENERATION_MASK;
-        let holds = state & BUSY == 0 && notification.holds(cx.waker());
         // Clone before claiming the slot: even cloning a custom waker can
         // reenter the notifier. A notification then precedes this
         // registration, which it does not cover.
-        let replacement = (!holds).then(|| cx.waker().clone());
-        let flags = if holds { ARMED } else { ARMED | REPLACING };
-        // Only in the generation in which the slot was compared: since then,
-        // another waiter may have replaced its waker and left.
-        let claimed = notification
+        let waker = cx.waker().clone();
+        let claimed = self
+            .notification
             .state
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |state| {
-                (state & (BUSY | GENERATION_MASK) == generation).then_some(state | flags)
-            })
-            .is_ok();
-        if !claimed {
-            drop(replacement);
-            return None;
+                (state & BUSY == 0).then_some(state | ARMED | REPLACING)
+            });
+        match claimed {
+            Ok(state) => {
+                let generation = state & GENERATION_MASK;
+                self.key = Some(Key::Slot(generation));
+                Some(self.replace(generation, waker))
+            }
+            Err(_) => {
+                drop(waker);
+                None
+            }
         }
-        self.key = Some(Key::Slot(generation));
-        Some(match replacement {
-            None => Poll::Pending,
-            Some(waker) => self.replace(generation, waker),
-        })
     }
 
     // Write the slot's waker, holding `ARMED` and `REPLACING`.
+    #[allow(deprecated)]
     fn replace(&mut self, generation: usize, waker: Waker) -> Poll<io::Result<()>> {
         let notification = self.notification;
         let (data, vtable) = (waker.data(), waker.vtable());
@@ -251,16 +245,26 @@ impl Listener<'_> {
         if let Some(callback) = self.before_replaced.take() {
             callback();
         }
-        let state = notification.state.fetch_and(!REPLACING, Ordering::AcqRel);
+        // Release the slot armed, unless a notification while replacing
+        // cleared `ARMED` and woke nothing, for this poll to observe; the
+        // waiter then still holds `REPLACING`, and empties the slot first.
+        let released = notification
+            .state
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+                (state & GENERATION_MASK == generation).then_some(state & !REPLACING)
+            });
+        let (result, left) = match released {
+            Ok(_) => (Poll::Pending, None),
+            Err(_) => {
+                let left = notification.take();
+                notification.state.fetch_and(!REPLACING, Ordering::Release);
+                (Poll::Ready(Ok(())), left)
+            }
+        };
         // Dropped after the slot's exclusive use: dropping a custom waker can
         // reenter the notifier.
-        drop(replaced);
-        // A notification while replacing woke nothing, for this poll to observe.
-        if state & GENERATION_MASK == generation {
-            Poll::Pending
-        } else {
-            Poll::Ready(Ok(()))
-        }
+        drop((replaced, left));
+        result
     }
 
     // Armed in the slot, polled again: with the waker the slot holds, as a
@@ -366,10 +370,8 @@ impl Drop for Listener<'_> {
     fn drop(&mut self) {
         match self.key {
             None => {}
-            // A wait abandoned before its notification disarms the slot,
-            // advances the generation, and takes the slot's waker out, so
-            // that a socket which outlives its waiter does not keep the
-            // waiter's task alive. It holds `REPLACING` meanwhile, which keeps
+            // A wait abandoned before its notification disarms the slot and
+            // takes its waker out, holding `REPLACING` meanwhile, which keeps
             // waiters and notifications from the slot.
             Some(Key::Slot(generation)) => {
                 let disarmed = self.notification.state.fetch_update(
@@ -377,7 +379,7 @@ impl Drop for Listener<'_> {
                     Ordering::Acquire,
                     |state| {
                         (state & GENERATION_MASK == generation)
-                            .then(|| (state.wrapping_add(GENERATION) & !ARMED) | REPLACING)
+                            .then_some((state & !ARMED) | REPLACING)
                     },
                 );
                 if disarmed.is_ok() {

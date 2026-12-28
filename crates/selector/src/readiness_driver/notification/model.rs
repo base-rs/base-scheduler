@@ -48,6 +48,11 @@ fn counter() -> (std::sync::Arc<Count>, Waker) {
 fn woken(count: &Count) -> usize {
     count.0.load(Ordering::Relaxed)
 }
+// Once its waits complete or are abandoned, nothing holds a waiter's waker
+// but the waiter itself.
+fn released(count: &std::sync::Arc<Count>) {
+    assert_eq!(std::sync::Arc::strong_count(count), 2, "the notification kept a waker");
+}
 fn poll(listener: &mut implementation::Listener<'_>, waker: &Waker) -> bool {
     match listener.poll(&mut Context::from_waker(waker)) {
         Poll::Ready(result) => {
@@ -84,11 +89,13 @@ fn a_publication_racing_registration_is_observed_or_woken() {
         let observed = wait(&mut listener, &ready, &waker);
         publishing.join().unwrap();
         assert!(observed || woken(&count) == 1, "a publication was lost");
+        drop(listener);
+        released(&count);
     });
 }
 
-// The slot keeps a waiter's waker between waits. The next wait, with another
-// waker, replaces it while a publication races, which wakes the new waker.
+// A waiter's next wait, with another waker, claims the slot again while a
+// publication races, which wakes the new waker and not the old.
 #[test]
 fn a_waiter_which_changes_its_waker_between_waits_is_woken_by_its_new_waker() {
     loom::model(|| {
@@ -107,6 +114,9 @@ fn a_waiter_which_changes_its_waker_between_waits_is_woken_by_its_new_waker() {
         publishing.join().unwrap();
         assert!(observed || woken(&second) == 1, "a publication was lost");
         assert_eq!(woken(&first), 1);
+        drop(listener);
+        released(&first);
+        released(&second);
     });
 }
 
@@ -130,6 +140,9 @@ fn a_waiter_which_changes_its_waker_within_a_wait_is_woken_by_its_new_waker() {
         assert!(woken(&first) + woken(&second) <= 1);
         assert!(completed || woken(&second) == 1, "the new waker was not woken");
         assert!(poll(&mut listener, &second_waker));
+        drop(listener);
+        released(&first);
+        released(&second);
     });
 }
 
@@ -167,6 +180,8 @@ fn a_wake_racing_a_re_registration_is_not_lost() {
         // The first notification woke the first wait, armed before it; the
         // second must wake this one unless it observed the publication.
         assert!(observed || woken(&count) == 2, "a publication was lost");
+        drop(listener);
+        released(&count);
     });
 }
 
@@ -190,11 +205,14 @@ fn a_second_waiter_is_listed_and_woken() {
         assert_eq!(woken(&first), 1);
         assert!(observed || woken(&second) == 1, "a publication was lost");
         assert!(poll(&mut holder, &first_waker));
+        drop((holder, listed));
+        released(&first);
+        released(&second);
     });
 }
 
-// A wait abandoned while a publication races leaves the slot usable: the next
-// waiter with the same waker arms it, and is woken by the next publication.
+// A wait abandoned while a publication races leaves the slot usable and
+// empty: the next waiter arms it, and is woken by the next publication.
 #[test]
 fn an_abandoned_wait_racing_a_publication_leaves_the_slot_usable() {
     loom::model(|| {
@@ -206,25 +224,27 @@ fn an_abandoned_wait_racing_a_publication_leaves_the_slot_usable() {
         let publishing = publisher(&notification, &ready);
         drop(listener);
         publishing.join().unwrap();
+        released(&count);
         let before = woken(&count);
         let mut listener = notification.listen();
         assert!(!poll(&mut listener, &waker));
         notification.notify();
         assert_eq!(woken(&count), before + 1);
         assert!(poll(&mut listener, &waker));
+        drop(listener);
+        released(&count);
     });
 }
 
-// A waiter which compared the slot's waker with its own must not arm the slot
-// after another waiter replaced that waker and abandoned its wait, or the
-// publication would wake the other waiter's task in its place.
+// Two waiters race for the slot after an earlier wait, and the other abandons
+// its wait before publishing: whichever holds the slot, the publication wakes
+// this waiter's task, never the other's in its place.
 #[test]
-fn an_abandoned_replacement_does_not_let_a_stale_comparison_arm_the_slot() {
+fn a_waiter_racing_another_s_abandoned_wait_is_woken() {
     loom::model(|| {
         let notification = Arc::new(Notification::new());
         let ready = Arc::new(AtomicBool::new(false));
         let (count, waker) = counter();
-        // The slot holds this waiter's waker from an earlier wait.
         let mut listener = notification.listen();
         assert!(!poll(&mut listener, &waker));
         notification.notify();
@@ -246,5 +266,7 @@ fn an_abandoned_replacement_does_not_let_a_stale_comparison_arm_the_slot() {
         let observed = wait(&mut listener, &ready, &waker);
         other.join().unwrap();
         assert!(observed || woken(&count) == before + 1, "a publication was lost");
+        drop(listener);
+        released(&count);
     });
 }
