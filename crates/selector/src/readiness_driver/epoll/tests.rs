@@ -111,53 +111,109 @@ fn native(poller: &Poller) -> &NativePoller {
     native
 }
 
-fn disarmed(poller: &Poller) {
-    let mut value = std::mem::MaybeUninit::uninit();
-    // SAFETY: timerfd_gettime initializes the complete setting on success.
-    assert_eq!(
-        unsafe { libc::timerfd_gettime(native(poller).timer.as_raw_fd(), value.as_mut_ptr()) },
-        0
-    );
-    let value = unsafe { value.assume_init() };
-    assert_eq!(value.it_value.tv_sec, 0);
-    assert_eq!(value.it_value.tv_nsec, 0);
-}
-
-#[test]
-fn precise_expiry_is_filtered_and_does_not_leave_stale_readiness() {
+// Whether this host's kernel and seccomp filter, if any, accept `epoll_pwait2`; Linux before 5.11 does not. The assertions that need it running only follow it, so full coverage needs a host that has it.
+fn host_is_precise() -> bool {
     let poller = Poller::new().unwrap();
-    assert!(poller.supports_edge());
-    let mut events = Events::new();
-    assert_eq!(poller.wait(&mut events, Some(Duration::ZERO)).unwrap(), 0);
-    let started = Instant::now();
-    assert_eq!(
-        poller
-            .wait(&mut events, Some(Duration::from_micros(100)))
-            .unwrap(),
-        1
-    );
-    assert!(started.elapsed() >= Duration::from_micros(100));
-    assert!(events.iter().next().is_none());
-    disarmed(&poller);
-    // Appending a later notification leaves the retained timer record filtered.
-    poller.notify().unwrap();
-    poller.wait(&mut events, None).unwrap();
-    assert_eq!(
-        events.iter().map(|event| event.key).collect::<Vec<_>>(),
-        [INTERRUPT]
-    );
-    poller.clear_notification().unwrap();
-    events.clear();
-    assert_eq!(poller.wait(&mut events, Some(Duration::ZERO)).unwrap(), 0);
-    std::thread::scope(|scope| {
-        scope.spawn(|| poller.notify().unwrap());
-        poller.wait(&mut events, None).unwrap();
-    });
-    assert_eq!(events.iter().next().unwrap().key, INTERRUPT);
+    poller
+        .wait(&mut Events::new(), Some(Duration::from_nanos(1)))
+        .unwrap();
+    native(&poller).precise.load(Ordering::Relaxed)
 }
 
 #[test]
-fn early_socket_and_notification_wakes_disarm_the_timer() {
+fn timed_waits_never_end_before_their_deadline_on_either_path() {
+    let precise = host_is_precise();
+    for refusal in [
+        None,
+        Some(libc::ENOSYS),
+        Some(libc::EPERM),
+        Some(libc::EACCES),
+    ] {
+        let poller = Poller::new().unwrap();
+        assert!(poller.supports_edge());
+        let mut events = Events::new();
+        if let Some(error) = refusal {
+            plan(&[(Call::PreciseWait, error)]);
+        }
+        let started = Instant::now();
+        assert_eq!(
+            poller
+                .wait(&mut events, Some(Duration::from_micros(100)))
+                .unwrap(),
+            0
+        );
+        drained();
+        let elapsed = started.elapsed();
+        assert!(elapsed >= Duration::from_micros(100));
+        assert_eq!(
+            native(&poller).precise.load(Ordering::Relaxed),
+            precise && refusal.is_none()
+        );
+        if refusal.is_some() {
+            // The refusal is kept: later timed waits go straight to `epoll_pwait`, rounded up to a millisecond.
+            assert!(elapsed >= Duration::from_millis(1));
+            plan(&[(Call::Wait, libc::EIO)]);
+            assert_eq!(
+                poller
+                    .wait(&mut events, Some(Duration::from_micros(1)))
+                    .unwrap_err()
+                    .raw_os_error(),
+                Some(libc::EIO)
+            );
+            drained();
+            let started = Instant::now();
+            poller
+                .wait(&mut events, Some(Duration::from_nanos(1)))
+                .unwrap();
+            assert!(started.elapsed() >= Duration::from_millis(1));
+        }
+        assert!(events.iter().next().is_none());
+        // A notification still ends a wait on either path, even one whose timeout the kernel saturates.
+        poller.notify().unwrap();
+        poller.wait(&mut events, Some(Duration::MAX)).unwrap();
+        assert_eq!(
+            events.iter().map(|event| event.key).collect::<Vec<_>>(),
+            [INTERRUPT]
+        );
+        poller.clear_notification().unwrap();
+        events.clear();
+        assert_eq!(poller.wait(&mut events, Some(Duration::ZERO)).unwrap(), 0);
+    }
+}
+
+#[test]
+fn precise_waits_keep_every_nanosecond() {
+    for (duration, seconds, nanoseconds) in [
+        (Duration::from_nanos(1), 0, 1),
+        (Duration::from_micros(100), 0, 100_000),
+        (Duration::new(3, 999_999_999), 3, 999_999_999),
+        (Duration::new(i64::MAX as u64 + 1, 5), i64::MAX, 5),
+        (Duration::MAX, i64::MAX, 999_999_999),
+    ] {
+        let timeout = timespec(duration);
+        assert_eq!((timeout.tv_sec, timeout.tv_nsec), (seconds, nanoseconds));
+    }
+}
+
+#[test]
+fn millisecond_waits_round_up() {
+    for (duration, expected) in [
+        (Duration::from_nanos(1), 1),
+        (Duration::from_micros(999), 1),
+        (Duration::from_millis(1), 1),
+        (Duration::from_nanos(1_000_001), 2),
+        (Duration::new(2, 1), 2_001),
+        (Duration::from_millis(i32::MAX as u64), i32::MAX),
+        (Duration::from_millis(i32::MAX as u64 + 1), i32::MAX),
+        (Duration::MAX, i32::MAX),
+    ] {
+        assert_eq!(whole_milliseconds(duration), expected, "{duration:?}");
+    }
+    assert_eq!(whole_milliseconds(Duration::ZERO), 0);
+}
+
+#[test]
+fn early_socket_and_notification_wakes_end_a_timed_wait() {
     let poller = Poller::new().unwrap();
     let (stream, mut peer) = UnixStream::pair().unwrap();
     let socket: socket2::Socket = stream.into();
@@ -169,19 +225,16 @@ fn early_socket_and_notification_wakes_disarm_the_timer() {
     let mut events = Events::new();
     peer.write_all(b"a").unwrap();
     poller
-        .wait(&mut events, Some(Duration::from_millis(2)))
+        .wait(&mut events, Some(Duration::from_secs(10)))
         .unwrap();
     assert_eq!(events.iter().next().unwrap().key, 23);
-    disarmed(&poller);
     poller.notify().unwrap();
     events.clear();
     poller
-        .wait(&mut events, Some(Duration::from_millis(2)))
+        .wait(&mut events, Some(Duration::from_secs(10)))
         .unwrap();
     assert_eq!(events.iter().next().unwrap().key, INTERRUPT);
-    disarmed(&poller);
     poller.clear_notification().unwrap();
-    std::thread::sleep(Duration::from_millis(4));
     events.clear();
     assert_eq!(poller.wait(&mut events, Some(Duration::ZERO)).unwrap(), 0);
     poller.delete(&socket).unwrap();
@@ -195,52 +248,47 @@ fn constructor_failures_preserve_compatible_backends() {
         Some(libc::EMFILE)
     );
     drained();
-    for call in [Call::Interrupt, Call::Timer] {
-        for error in [
-            libc::ENOSYS,
-            libc::EPERM,
-            libc::EACCES,
-            libc::EMFILE,
-            libc::ENOMEM,
-        ] {
-            plan(&[(call, error)]);
-            let poller = Poller::new().unwrap();
-            drained();
-            assert!(matches!(poller.backend, Backend::Compatible(_)));
-            assert!(poller.supports_edge());
-            let mut events = Events::new();
-            assert_eq!(poller.wait(&mut events, Some(Duration::ZERO)).unwrap(), 0);
-            poller.notify().unwrap();
-            assert_eq!(poller.wait(&mut events, None).unwrap(), 0);
-            let start = Instant::now();
-            poller
-                .wait(&mut events, Some(Duration::from_micros(100)))
-                .unwrap();
-            assert!(start.elapsed() >= Duration::from_micros(100));
-            let (stream, mut peer) = UnixStream::pair().unwrap();
-            let socket: socket2::Socket = stream.into();
-            unsafe {
-                poller
-                    .add_with_mode(&socket, Event::all(25), PollMode::Edge)
-                    .unwrap()
-            };
-            peer.write_all(b"x").unwrap();
-            poller.wait(&mut events, None).unwrap();
-            let event = events.iter().next().unwrap();
-            assert_eq!(event.key, 25);
-            assert!(event.readable && event.writable);
-            events.clear();
-            assert_eq!(poller.wait(&mut events, Some(Duration::ZERO)).unwrap(), 0);
-            poller.delete(&socket).unwrap();
-        }
-    }
-    for prefix in [vec![], vec![(Call::Control, 0)]] {
-        let mut calls = prefix;
-        calls.push((Call::Control, libc::EIO));
-        plan(&calls);
-        assert_eq!(Poller::new().err().unwrap().raw_os_error(), Some(libc::EIO));
+    for error in [
+        libc::ENOSYS,
+        libc::EPERM,
+        libc::EACCES,
+        libc::EMFILE,
+        libc::ENOMEM,
+    ] {
+        plan(&[(Call::Interrupt, error)]);
+        let poller = Poller::new().unwrap();
         drained();
+        assert!(matches!(poller.backend, Backend::Compatible(_)));
+        assert!(poller.supports_edge());
+        let mut events = Events::new();
+        assert_eq!(poller.wait(&mut events, Some(Duration::ZERO)).unwrap(), 0);
+        poller.notify().unwrap();
+        assert_eq!(poller.wait(&mut events, None).unwrap(), 0);
+        let start = Instant::now();
+        poller
+            .wait(&mut events, Some(Duration::from_micros(100)))
+            .unwrap();
+        assert!(start.elapsed() >= Duration::from_micros(100));
+        let (stream, mut peer) = UnixStream::pair().unwrap();
+        let socket: socket2::Socket = stream.into();
+        unsafe {
+            poller
+                .add_with_mode(&socket, Event::all(25), PollMode::Edge)
+                .unwrap()
+        };
+        peer.write_all(b"x").unwrap();
+        poller.wait(&mut events, None).unwrap();
+        let event = events.iter().next().unwrap();
+        assert_eq!(event.key, 25);
+        assert!(event.readable && event.writable);
+        events.clear();
+        assert_eq!(poller.wait(&mut events, Some(Duration::ZERO)).unwrap(), 0);
+        poller.delete(&socket).unwrap();
     }
+    // Registering the interrupt is the constructor's only control operation.
+    plan(&[(Call::Control, libc::EIO)]);
+    assert_eq!(Poller::new().err().unwrap().raw_os_error(), Some(libc::EIO));
+    drained();
 }
 
 #[test]
@@ -319,7 +367,8 @@ fn notification_retries_and_saturation_preserve_wakes() {
 }
 
 #[test]
-fn wait_errors_keep_retained_events_and_disarm_before_returning() {
+fn wait_errors_keep_retained_events() {
+    let precise = host_is_precise();
     let poller = Poller::new().unwrap();
     let mut events = Events::new();
     poller
@@ -328,8 +377,16 @@ fn wait_errors_keep_retained_events_and_disarm_before_returning() {
     poller.notify().unwrap();
     poller.wait(&mut events, None).unwrap();
     let length = events.raw.len();
-    for timeout in [Some(Duration::ZERO), Some(Duration::from_secs(1)), None] {
-        for error in [libc::EINTR, libc::EIO] {
+    let retained = |events: &Events| {
+        assert_eq!(events.raw.len(), length);
+        assert_eq!(
+            events.iter().map(|event| event.key).collect::<Vec<_>>(),
+            [INTERRUPT]
+        );
+    };
+    // Zero and indefinite waits use `epoll_pwait` alone, and report its failures.
+    for timeout in [Some(Duration::ZERO), None] {
+        for error in [libc::EINTR, libc::EIO, libc::EBADF, libc::EINVAL] {
             plan(&[(Call::Wait, error)]);
             assert_eq!(
                 poller
@@ -339,81 +396,60 @@ fn wait_errors_keep_retained_events_and_disarm_before_returning() {
                 Some(error)
             );
             drained();
-            disarmed(&poller);
-            assert_eq!(events.raw.len(), length);
-            assert_eq!(
-                events.iter().map(|event| event.key).collect::<Vec<_>>(),
-                [INTERRUPT]
-            );
+            retained(&events);
         }
     }
-    plan(&[(Call::SetTime, libc::EINTR)]);
-    poller
-        .wait(&mut events, Some(Duration::from_secs(1)))
-        .unwrap();
-    drained();
-    disarmed(&poller);
-    plan(&[(Call::SetTime, libc::EIO)]);
-    assert_eq!(
-        poller
-            .wait(&mut events, Some(Duration::from_secs(1)))
-            .unwrap_err()
-            .raw_os_error(),
-        Some(libc::EIO)
-    );
-    drained();
-    for wait in [0, libc::EINTR, libc::EBADF] {
-        plan(&[
-            (Call::SetTime, 0),
-            (Call::Wait, wait),
-            (Call::SetTime, libc::EIO),
-        ]);
+    if precise {
+        // An interrupted precise wait is reported, and the next one is precise again.
+        plan(&[(Call::PreciseWait, libc::EINTR)]);
+        assert_eq!(
+            poller
+                .wait(&mut events, Some(Duration::from_secs(1)))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::Interrupted
+        );
+        drained();
+        retained(&events);
+        assert!(native(&poller).precise.load(Ordering::Relaxed));
+    }
+    // Any other failure turns to `epoll_pwait`, whose own failure is reported.
+    for error in [libc::EIO, libc::EBADF] {
+        let poller = Poller::new().unwrap();
+        let mut events = Events::new();
+        poller.notify().unwrap();
+        poller.wait(&mut events, None).unwrap();
+        plan(&[(Call::PreciseWait, error), (Call::Wait, error)]);
         assert_eq!(
             poller
                 .wait(&mut events, Some(Duration::from_secs(1)))
                 .unwrap_err()
                 .raw_os_error(),
-            Some(libc::EIO)
+            Some(error)
         );
         drained();
-        // Cleanup failure is terminal for workers; this lower-level test explicitly repairs it.
-        native(&poller).set_timeout(Duration::ZERO).unwrap();
+        retained(&events);
+        assert!(!native(&poller).precise.load(Ordering::Relaxed));
+        poller.clear_notification().unwrap();
     }
-    plan(&[
-        (Call::SetTime, 0),
-        (Call::Wait, libc::EBADF),
-        (Call::SetTime, libc::EINTR),
-    ]);
-    assert_eq!(
-        poller
-            .wait(&mut events, Some(Duration::from_secs(1)))
-            .unwrap_err()
-            .raw_os_error(),
-        Some(libc::EBADF)
-    );
-    drained();
-    disarmed(&poller);
     poller.clear_notification().unwrap();
     events.clear();
     assert_eq!(poller.wait(&mut events, Some(Duration::ZERO)).unwrap(), 0);
 }
 
 #[test]
-fn fatal_notification_and_timer_cleanup_errors_close_the_worker() {
+fn fatal_notification_and_wait_errors_close_the_worker() {
     use crate::{ReadinessSelector, SelectorDriver, SelectorOptions, SelectorWorker};
     for notification in [true, false] {
         let (selector, drivers) =
             ReadinessSelector::with_workers(SelectorOptions::default(), 1).unwrap();
         let mut worker = drivers.into_iter().next().unwrap().enter();
-        worker.waker().wake_by_ref();
         if notification {
+            worker.waker().wake_by_ref();
             plan(&[(Call::Read, libc::EIO)]);
         } else {
-            plan(&[
-                (Call::SetTime, 0),
-                (Call::Wait, libc::EINTR),
-                (Call::SetTime, libc::EIO),
-            ]);
+            // Every fresh poller tries `epoll_pwait2` first, so this holds whether or not the host has it.
+            plan(&[(Call::PreciseWait, libc::EIO), (Call::Wait, libc::EIO)]);
         }
         assert_eq!(
             worker
@@ -430,7 +466,7 @@ fn fatal_notification_and_timer_cleanup_errors_close_the_worker() {
 
 #[test]
 fn compatible_events_preserve_direction_and_reuse_their_scratch() {
-    plan(&[(Call::Timer, libc::EPERM)]);
+    plan(&[(Call::Interrupt, libc::EPERM)]);
     let poller = Poller::new().unwrap();
     drained();
     let (stream, mut peer) = UnixStream::pair().unwrap();
@@ -477,7 +513,7 @@ fn compatible_worker_preserves_duplex_waiters_cancellation_and_closure() {
     use crate::{NativeSocket, ReadinessSelector, SelectorDriver, SelectorOptions, SelectorWorker};
     use base_scheduler::*;
     use futures_lite::future::{block_on, poll_once};
-    plan(&[(Call::Timer, libc::EPERM)]);
+    plan(&[(Call::Interrupt, libc::EPERM)]);
     let (selector, drivers) =
         ReadinessSelector::with_workers(SelectorOptions::default(), 1).unwrap();
     drained();
@@ -568,7 +604,7 @@ fn native_failed_registration_and_deletion_quarantine_until_stop() {
 #[test]
 fn compatible_creation_and_wait_errors_preserve_os_errors_and_retained_events() {
     plan(&[
-        (Call::Timer, libc::EPERM),
+        (Call::Interrupt, libc::EPERM),
         (Call::CompatibleCreate, libc::EMFILE),
     ]);
     assert_eq!(

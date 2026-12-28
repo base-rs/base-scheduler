@@ -466,6 +466,10 @@ fn run_loop(
     queues: [Worker<Runnable>; 2],
     driver: Option<&mut dyn base_scheduler_selector::SelectorWorker>,
 ) {
+    // The kernel ends a timed wait up to the thread's timer slack late, 50 µs by default, to coalesce wakes; a timerfd had none. With one nanosecond a wait still ends up to about 0.1% of its length late (0.5% for a thread with a positive nice value), which exceeds the old 50 µs only beyond about 50 ms. Threads and processes the worker starts inherit it. A refusal, as from a seccomp filter, leaves the default slack, so its result is ignored. Android keeps its own, which its platform rewrites per thread on every app state change, for power (AOSP `libprocessgroup/profiles/task_profiles.json`).
+    #[cfg(target_os = "linux")]
+    // SAFETY: `PR_SET_TIMERSLACK` takes an integer and changes only this thread's slack.
+    let _ = unsafe { libc::prctl(libc::PR_SET_TIMERSLACK, 1 as libc::c_ulong) };
     let worker = &shared.workers[identifier];
     worker
         .thread

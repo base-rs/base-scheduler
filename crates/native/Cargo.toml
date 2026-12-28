@@ -23,6 +23,9 @@ async-task = "4.7.1"
 crossbeam-deque = "0.8.7"
 base-scheduler-timers = { path = "../timers", version = "0.9.1", features = ["local"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 futures-channel = "0.3.31"
 socket2 = { version = "0.6.3", features = ["all"] }

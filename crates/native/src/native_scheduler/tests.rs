@@ -49,6 +49,25 @@ fn default_scheduler_and_borrowed_non_send_root_future_work() {
     });
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn workers_wait_with_one_nanosecond_of_timer_slack_and_callers_keep_theirs() {
+    // SAFETY: These only read or set the calling thread's slack.
+    let slack = || unsafe { libc::prctl(libc::PR_GET_TIMERSLACK) };
+    let set =
+        |nanoseconds: libc::c_ulong| unsafe { libc::prctl(libc::PR_SET_TIMERSLACK, nanoseconds) };
+    // Workers inherit the caller's slack, so one other than both 1 and the current slack shows that they set their own. A real-time thread has none and cannot be given any, and its workers inherit that too, so the expected slack is 0 there and 1 otherwise.
+    set((slack() + 2) as libc::c_ulong);
+    let caller = slack();
+    let scheduler = NativeScheduler::new().unwrap();
+    let workers = block_on(scheduler.spawn(async move { slack() }).unwrap()).unwrap();
+    assert_eq!(workers, caller.min(1));
+    assert_eq!(scheduler.block_on(async move { slack() }), caller);
+    assert_eq!(slack(), caller);
+    // Zero restores the slack this thread inherited.
+    set(0);
+}
+
 #[test]
 fn blocking_options_reach_the_selector() {
     use base_scheduler::{Blocking, Cancellation};

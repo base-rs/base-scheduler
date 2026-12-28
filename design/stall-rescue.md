@@ -298,7 +298,7 @@ pub trait SelectorAssist {
 pub enum NoAssist {}
 ```
 
-`Published(count)` counts registration events published, which is the same as the readiness wakers invoked for them. It excludes interrupt, notification and timerfd records. The pre-park `Retry` is keyed on this count being non-zero, and so is the monitor's view of progress. If interrupt records counted, a stuck victim with a pending interrupt would report progress on every zero-timeout wait. The rescuer leaves the Linux eventfd set and re-triggers `EVFILT_USER`, so such an interrupt stays pending, and an idle worker would spin through `Retry` and `yield_now` for the whole stall.
+`Published(count)` counts registration events published, which is the same as the readiness wakers invoked for them. It excludes interrupt and notification records. The pre-park `Retry` is keyed on this count being non-zero, and so is the monitor's view of progress. If interrupt records counted, a stuck victim with a pending interrupt would report progress on every zero-timeout wait. The rescuer leaves the Linux eventfd set and re-triggers `EVFILT_USER`, so such an interrupt stays pending, and an idle worker would spin through `Retry` and `yield_now` for the whole stall.
 
 Associated-type defaults are unstable, so each of the four implementers names its type. They are the readiness driver, its fallback, io_uring and the test driver, all in this workspace. Drivers that decline use the uninhabited `NoAssist`, so the compiler knows their rescue path is unreachable. The names are placeholders.
 
@@ -432,7 +432,6 @@ So dispatch, by either the owner or a rescuer, invokes readiness wakers under th
 
 - **Linux.** The interrupt eventfd is level-triggered, so the rescuer must skip `clear_notification` and leave the counter for the owner.
 - **macOS.** `EVFILT_USER` is `EV_CLEAR`, so a rescuer that collects it must re-trigger it (`NOTE_TRIGGER`) or set a permit that the owner checks before waiting. Otherwise a wake racing the owner's idle transition would be lost.
-- **Timerfd.** It is armed only during the owner's locked wait, and it is already filtered.
 
 **Tables and reclamation.** `Mutex<Table>` still guards registration and retirement.
 
@@ -525,7 +524,7 @@ The interface must not preclude any of the options.
 - One load of the monitor's plan whenever a queue's published deadline changes, and a monitor wake only when a deadline is more than *P* earlier than its plan.
 - Monitor wakes about once per deadline that falls due, at most 1/*P*, and none while no deadline is pending.
 - One relaxed load of the preferred worker's stuck mark for each remote wake in `schedule`, for the stuck-preferred-worker refinement.
-- No change on the native epoll and kqueue paths from removing `polling`. The pipe and millisecond-timeout fallbacks run only when an eventfd, timerfd or `EVFILT_USER` is unavailable.
+- No change on the native epoll and kqueue paths from removing `polling`. The pipe fallback runs only when an eventfd or `EVFILT_USER` is unavailable.
 - Nothing per spawn, and nothing that depends on whether a root timer is pending. This is what distinguishes the design from #92.
 
 **Budgets (decided).** Each workload is compared with its baseline from `main` at the same revision and build settings.
@@ -632,13 +631,13 @@ These record where the stage 2 code refines the proposed mechanism.
    - interrupt-record handling.
 
    It starts by removing the readiness driver's direct `polling` dependency, as its own pull request, so that rescue only ever runs against base-rs drivers ([decision 8](#decisions)):
-   - On Linux and Android, `NativePoller` replaces the `Compatible` backend. If it cannot create an eventfd, it interrupts through a nonblocking pipe. If it cannot create a timerfd, it waits with `epoll_pwait`'s millisecond timeout, rounded up so that it never wakes early. Only timeout precision degrades, and only in that fallback.
+   - On Linux and Android, `NativePoller` replaces the `Compatible` backend. If it cannot create an eventfd, it interrupts through a nonblocking pipe. It needs no timerfd: timed waits use `epoll_pwait2`, or `epoll_pwait`'s millisecond timeout rounded up where that is unavailable.
    - `kqueue.rs` extends from macOS to FreeBSD, NetBSD, OpenBSD and DragonFly. Each platform's flags and filters are checked against its `kqueue(2)`. Where `EVFILT_USER` is unavailable, which includes NetBSD before 10.0 and possibly OpenBSD, the interrupt falls back to a pipe in the same way.
    - base-rs types replace `polling::Event`, `PollMode` and `Events`, and the test poller is rebuilt on the native drivers.
    - Redox loses its worker readiness driver and uses the standalone fallback, as illumos does today.
 
    Its validation:
-   - fault-injection tests (`epoll/syscalls.rs`) for the pipe and millisecond-timeout fallbacks, with #58's fallback coverage re-run;
+   - fault-injection tests (`epoll/syscalls.rs`) for the pipe fallback, with #58's fallback coverage re-run;
    - CI builds for the FreeBSD and NetBSD targets, and readiness tests run on FreeBSD in a virtual machine;
    - for OpenBSD and DragonFly, which are tier 3 targets, at least a build check in CI;
    - `cargo tree -p base-scheduler-selector -i polling` shows `polling` only through `async-io`.
@@ -672,7 +671,7 @@ These are the maintainer's decisions, recorded here and removed from the open qu
 
     So a rescuer's zero-timeout wait would consume an interrupt meant for the owner, which would then sleep through it. The native drivers avoid this by leaving the eventfd set or re-triggering `EVFILT_USER`.
   - **Alternatives considered.** Re-notifying unconditionally after every rescue pass would probably work, but it adds a syscall per pass and depends on `polling` internals. An upstream change, or a separate notification channel beside `polling`, would keep two drivers to maintain for the rarest configurations. Declining rescue there was the previous recommendation; the maintainer chose removal so that requirement 1 holds on every platform with a worker readiness driver.
-  - **Why Linux needs no `polling`.** #58 selected it only when the native driver could not create its eventfd or timerfd. `NativePoller` now covers both failures itself.
+  - **Why Linux needs no `polling`.** #58 selected it only when the native driver could not create its eventfd or timerfd. `NativePoller` no longer uses a timerfd, and would cover the eventfd's failure itself.
 - **9. Stuck preferred worker:** approved for stage 2, as described under [runnable tasks](#runnable-tasks), with its regression test, and with its cost of one relaxed load per remote wake measured against the budgets.
 - **10. Measurement harnesses:** built for stage 2, because several budgets cannot be checked with the tools in the repository today. The echo changes are #95. The worker-local timer diagnostic and #92's spawn benchmark were first kept as scripts under `benchmarks/echo/results/stall-rescue/scripts/`, which is how the stage 2 acceptance results were produced. The maintainer chose Cargo targets instead: they are now the `periodic` and `scenario` modes of `base-scheduler-benchmark-timers`, tested under workspace coverage, and its `diagnostics` feature, like the echo benchmark's, reports rescue counts. The original list:
   - a Native readiness backend for the echo benchmark, starting from `benchmarks/echo/results/turn-interval/echo-native-backend.patch`;

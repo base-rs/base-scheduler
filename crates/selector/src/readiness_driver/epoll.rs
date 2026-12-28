@@ -8,12 +8,12 @@ use std::{
     io,
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
     ptr,
+    sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
 mod syscalls;
 
 pub(super) const INTERRUPT: usize = usize::MAX;
-const TIMER: usize = usize::MAX - 1;
 const BATCH: usize = 1024;
 const READ: u32 =
     (libc::EPOLLIN | libc::EPOLLPRI | libc::EPOLLRDHUP | libc::EPOLLERR | libc::EPOLLHUP) as u32;
@@ -117,7 +117,8 @@ fn flags(event: Event) -> u32 {
 struct NativePoller {
     queue: OwnedFd,
     interrupt: OwnedFd,
-    timer: OwnedFd,
+    // Whether timed waits still try `epoll_pwait2`, which takes their timeout to the nanosecond. The first wait it refuses clears this for good, so each worker's poller makes at most one refused call.
+    precise: AtomicBool,
 }
 impl NativePoller {
     fn try_new() -> io::Result<Option<Self>> {
@@ -128,30 +129,15 @@ impl NativePoller {
         else {
             return Ok(None);
         };
-        let Ok(timer) = owned(unsafe {
-            syscalls::timerfd_create(
-                libc::CLOCK_MONOTONIC,
-                libc::TFD_CLOEXEC | libc::TFD_NONBLOCK,
-            )
-        }) else {
-            // polling treats timerfd as optional, including when descriptor limits prevent creating it.
-            return Ok(None);
-        };
         let poller = Self {
             queue,
             interrupt,
-            timer,
+            precise: AtomicBool::new(true),
         };
         poller.change(
             libc::EPOLL_CTL_ADD,
             poller.interrupt.as_raw_fd(),
             INTERRUPT,
-            libc::EPOLLIN as u32,
-        )?;
-        poller.change(
-            libc::EPOLL_CTL_ADD,
-            poller.timer.as_raw_fd(),
-            TIMER,
             libc::EPOLLIN as u32,
         )?;
         Ok(Some(poller))
@@ -216,31 +202,6 @@ impl NativePoller {
             }
         }
     }
-    fn set_timeout(&self, duration: Duration) -> io::Result<()> {
-        let setting = libc::itimerspec {
-            it_interval: libc::timespec {
-                tv_sec: 0,
-                tv_nsec: 0,
-            },
-            it_value: libc::timespec {
-                tv_sec: duration.as_secs().min(libc::time_t::MAX as u64) as libc::time_t,
-                tv_nsec: duration.subsec_nanos() as libc::c_long,
-            },
-        };
-        loop {
-            // SAFETY: The kernel borrows the initialized setting only for this call; no old setting is requested.
-            let result = unsafe {
-                syscalls::timerfd_settime(self.timer.as_raw_fd(), 0, &setting, ptr::null_mut())
-            };
-            if result >= 0 {
-                return Ok(());
-            }
-            let error = io::Error::last_os_error();
-            if error.kind() != io::ErrorKind::Interrupted {
-                return Err(error);
-            }
-        }
-    }
     fn wait(
         &self,
         events: &mut Vec<libc::epoll_event>,
@@ -248,40 +209,52 @@ impl NativePoller {
     ) -> io::Result<usize> {
         events.reserve(BATCH);
         let length = events.len();
-        let timed = timeout.is_some_and(|duration| !duration.is_zero());
-        if let Some(duration) = timeout.filter(|_| timed) {
-            self.set_timeout(duration)?;
+        // SAFETY: The reservation leaves BATCH entries of spare capacity after the retained prefix.
+        let output = unsafe { events.as_mut_ptr().add(length) };
+        let queue = self.queue.as_raw_fd();
+        let precise = timeout.filter(|duration| {
+            !duration.is_zero() && self.precise.load(Ordering::Relaxed)
+        });
+        if let Some(duration) = precise {
+            let timeout = timespec(duration);
+            // SAFETY: epoll writes only into the BATCH spare entries, and borrows the timeout only for this synchronous call.
+            let count = unsafe { syscalls::epoll_pwait2(queue, output, BATCH as i32, &timeout) };
+            // Linux before 5.11 has no `epoll_pwait2` (ENOSYS), and a seccomp filter older than it refuses it with the error it was given, such as EPERM in older container runtime profiles. Any failure but an interruption turns to `epoll_pwait`, which fails in its turn if the queue itself is at fault.
+            let refused = count < 0 && io::Error::last_os_error().kind() != io::ErrorKind::Interrupted;
+            if !refused {
+                return finish(events, length, count);
+            }
+            self.precise.store(false, Ordering::Relaxed);
         }
-        let millis = if timeout == Some(Duration::ZERO) {
-            0
-        } else {
-            -1
-        };
-        // SAFETY: epoll writes exclusively into BATCH reserved tail entries. The null signal mask preserves the worker's existing mask.
-        let count = unsafe {
-            syscalls::epoll_pwait(
-                self.queue.as_raw_fd(),
-                events.as_mut_ptr().add(length),
-                BATCH as i32,
-                millis,
-                ptr::null(),
-            )
-        };
-        // Capture errno before timer cleanup can replace it.
-        let result = if count < 0 {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok(count as usize)
-        };
-        if timed {
-            // Disarming resets timerfd's expiration count as well as cancelling the timer. Always do this after an interrupted/failed wait too; a cleanup failure is terminal, even if the wait itself was interrupted.
-            self.set_timeout(Duration::ZERO)?;
-        }
-        let count = result?;
-        // SAFETY: Only the returned prefix was initialized by the synchronous wait; errors leave the existing prefix unchanged.
-        unsafe { events.set_len(length + count) };
-        Ok(count)
+        let timeout = timeout.map_or(-1, whole_milliseconds);
+        // SAFETY: As above. The null signal mask preserves the worker's existing mask.
+        let count =
+            unsafe { syscalls::epoll_pwait(queue, output, BATCH as i32, timeout, ptr::null()) };
+        finish(events, length, count)
     }
+}
+// Seconds past `i64::MAX` clamp to it, and the kernel saturates the deadline they give rather than refusing it.
+fn timespec(duration: Duration) -> syscalls::KernelTimespec {
+    syscalls::KernelTimespec {
+        tv_sec: duration.as_secs().min(i64::MAX as u64) as i64,
+        tv_nsec: duration.subsec_nanos().into(),
+    }
+}
+// Round a timed wait up to whole milliseconds, so that it ends less than a millisecond, plus the timer's slack, after its deadline, but never before it. Rounding down would end waits early, and each wait for a remainder under a millisecond would be zero, spinning until the deadline. Only a deadline already reached waits zero. A wait longer than `i32::MAX` milliseconds, about 24.8 days, ends early, and the caller waits again.
+fn whole_milliseconds(duration: Duration) -> i32 {
+    let milliseconds = duration
+        .as_secs()
+        .saturating_mul(1_000)
+        .saturating_add(duration.subsec_nanos().div_ceil(1_000_000).into());
+    milliseconds.min(i32::MAX as u64) as i32
+}
+fn finish(events: &mut Vec<libc::epoll_event>, length: usize, count: i32) -> io::Result<usize> {
+    if count < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: Only the returned prefix of the spare capacity was initialized by the synchronous wait; errors leave the existing prefix unchanged.
+    unsafe { events.set_len(length + count as usize) };
+    Ok(count as usize)
 }
 fn owned(descriptor: i32) -> io::Result<OwnedFd> {
     if descriptor < 0 {
@@ -306,25 +279,22 @@ impl Events {
         self.raw.clear();
     }
     pub(super) fn iter(&self) -> impl Iterator<Item = Event> + '_ {
-        // Timer expirations end a timed turn; disarm already reset their counter. Interrupts are drained during the same dispatch pass, before pointer decoding.
-        self.raw
-            .iter()
-            .filter(|event| event.u64 as usize != TIMER)
-            .map(|raw| {
-                let mut event = Event::new(
-                    raw.u64 as usize,
-                    raw.events & READ != 0,
-                    raw.events & WRITE != 0,
-                );
-                event.set_priority(raw.events & libc::EPOLLPRI as u32 != 0);
-                // The compatibility backend does not expose directional EOF;
-                // inhibit short-read clearing there rather than lose closure.
-                event.set_interrupt(
-                    self.compatible.is_some()
-                        || raw.events & (libc::EPOLLHUP | libc::EPOLLRDHUP) as u32 != 0,
-                );
-                event
-            })
+        // Interrupts are drained during the same dispatch pass, before pointer decoding.
+        self.raw.iter().map(|raw| {
+            let mut event = Event::new(
+                raw.u64 as usize,
+                raw.events & READ != 0,
+                raw.events & WRITE != 0,
+            );
+            event.set_priority(raw.events & libc::EPOLLPRI as u32 != 0);
+            // The compatibility backend does not expose directional EOF;
+            // inhibit short-read clearing there rather than lose closure.
+            event.set_interrupt(
+                self.compatible.is_some()
+                    || raw.events & (libc::EPOLLHUP | libc::EPOLLRDHUP) as u32 != 0,
+            );
+            event
+        })
     }
 }
 
