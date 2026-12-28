@@ -35,6 +35,8 @@ Sockets have no scheduler-instance affinity. Finish outstanding operations befor
 
 Each worker owns a timer queue, behind a lock that is uncontended in the steady state, and collects expiries in its event loop. The earliest deadline bounds its interruptible I/O wait, or its thread park when there is no active I/O driver. There is no timer thread. Expired timers wake tasks through their registered wakers, placing runnable tasks into the ordinary queues where they can be stolen. Native never polls application futures during timer collection.
 
+On Linux each worker thread sets its timer slack to 1 ns as it starts, so its timed waits end close to their deadline, rather than up to the kernel's default 50 µs late; a wait still ends up to about 0.1% of its length late. Threads and processes started from a worker inherit that slack, including the blocking pool and signal threads when a worker starts them first. Android workers keep the platform's slack, which it rewrites per thread on every app state change, for power ([`task_profiles.json`](https://android.googlesource.com/platform/system/core/+/refs/heads/main/libprocessgroup/profiles/task_profiles.json)).
+
 A sleep first polled on a worker registers directly with that worker. Root futures and other executors choose a worker by round robin and lock its queue directly. A pending sleep retains its original owner when its future moves; waker changes, cancellation, and drop update that owner's queue. A subsequent sleep can choose the task's new worker. Shutdown wakes pending sleepers and waits for worker timer callbacks and driver retirement.
 
 ### Stall rescue

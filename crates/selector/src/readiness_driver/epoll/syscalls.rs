@@ -8,13 +8,60 @@ pub(super) use android::epoll_pwait;
 #[cfg(all(target_os = "linux", not(test)))]
 pub(super) use libc::epoll_pwait;
 #[cfg(not(test))]
-pub(super) use libc::{
-    epoll_create1, epoll_ctl, eventfd, read, timerfd_create, timerfd_settime, write,
-};
+pub(super) use libc::{epoll_create1, epoll_ctl, eventfd, read, write};
+#[cfg(not(test))]
+pub(super) use precise::epoll_pwait2;
+
+/// The kernel's `struct __kernel_timespec`, whose fields are 64 bits on every architecture, unlike a 32-bit target's `libc::timespec`.
+#[repr(C)]
+pub(super) struct KernelTimespec {
+    pub(super) tv_sec: i64,
+    pub(super) tv_nsec: i64,
+}
+
+mod precise {
+    use super::KernelTimespec;
+
+    /// Linux 5.11's `epoll_pwait2`, through the system call itself, since glibc wraps it only from 2.35. The null signal mask preserves the caller's, and makes the kernel ignore the mask's size.
+    pub(crate) unsafe fn epoll_pwait2(
+        queue: libc::c_int,
+        events: *mut libc::epoll_event,
+        capacity: libc::c_int,
+        timeout: *const KernelTimespec,
+    ) -> libc::c_int {
+        #[cfg(target_os = "android")]
+        if !super::android::precise() {
+            // SAFETY: errno is thread-local.
+            unsafe { *libc::__errno() = libc::ENOSYS };
+            return -1;
+        }
+        // SAFETY: The caller provides `capacity` writable entries and a timeout for this synchronous call.
+        unsafe {
+            libc::syscall(
+                libc::SYS_epoll_pwait2,
+                libc::c_long::from(queue),
+                events,
+                libc::c_long::from(capacity),
+                timeout,
+                std::ptr::null::<libc::sigset_t>(),
+                0 as libc::size_t,
+            ) as libc::c_int
+        }
+    }
+}
 
 // The libc crate does not bind bionic's `epoll_pwait`, which Android has provided since API level 21.
 #[cfg(target_os = "android")]
 mod android {
+    /// Whether this device's bionic provides `epoll_pwait2`, from API level 35. Android's seccomp filter admits only the system calls its bionic provides, and kills a process that makes another, so it is never tried without this.
+    pub(super) fn precise() -> bool {
+        static PRECISE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        // SAFETY: The name is a terminated string, and the symbol is only looked up, not called.
+        *PRECISE.get_or_init(|| unsafe {
+            !libc::dlsym(libc::RTLD_DEFAULT, c"epoll_pwait2".as_ptr()).is_null()
+        })
+    }
+
     unsafe extern "C" {
         pub(crate) fn epoll_pwait(
             queue: libc::c_int,
@@ -27,9 +74,7 @@ mod android {
 }
 
 #[cfg(test)]
-pub(super) use fault::{
-    epoll_create1, epoll_ctl, epoll_pwait, eventfd, read, timerfd_create, timerfd_settime, write,
-};
+pub(super) use fault::{epoll_create1, epoll_ctl, epoll_pwait, epoll_pwait2, eventfd, read, write};
 
 // Keep compatibility resource/wait failures deterministic without affecting native production calls.
 pub(super) fn compatible_new() -> std::io::Result<polling::Poller> {
@@ -59,12 +104,11 @@ pub(super) mod fault {
     pub(in super::super) enum Call {
         Queue,
         Interrupt,
-        Timer,
         Control,
         Wait,
+        PreciseWait,
         Read,
         Write,
-        SetTime,
         CompatibleCreate,
         CompatibleWait,
     }
@@ -125,11 +169,6 @@ pub(super) mod fault {
             libc::eventfd(value, flags) as libc::c_long
         }) as i32
     }
-    pub(in super::super) unsafe fn timerfd_create(clock: libc::clockid_t, flags: i32) -> i32 {
-        invoke(Call::Timer, || unsafe {
-            libc::timerfd_create(clock, flags) as libc::c_long
-        }) as i32
-    }
     pub(in super::super) unsafe fn epoll_ctl(
         queue: i32,
         operation: i32,
@@ -169,14 +208,14 @@ pub(super) mod fault {
             libc::write(descriptor, input, count) as libc::c_long
         }) as libc::ssize_t
     }
-    pub(in super::super) unsafe fn timerfd_settime(
-        descriptor: i32,
-        flags: i32,
-        setting: *const libc::itimerspec,
-        old: *mut libc::itimerspec,
+    pub(in super::super) unsafe fn epoll_pwait2(
+        queue: i32,
+        events: *mut libc::epoll_event,
+        capacity: i32,
+        timeout: *const super::KernelTimespec,
     ) -> i32 {
-        invoke(Call::SetTime, || unsafe {
-            libc::timerfd_settime(descriptor, flags, setting, old) as libc::c_long
+        invoke(Call::PreciseWait, || unsafe {
+            super::precise::epoll_pwait2(queue, events, capacity, timeout) as libc::c_long
         }) as i32
     }
 }
