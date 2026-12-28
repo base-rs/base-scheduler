@@ -979,3 +979,56 @@ fn long_scatters_keep_readiness_after_filling_their_window() {
         &mut worker,
     );
 }
+
+// A socket outlives the task which last waited on it, as in a pool: the
+// task's allocation, which its waker keeps alive, is freed once it finishes,
+// whether its last read completed or was abandoned while waiting.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn a_finished_task_s_waker_is_released_while_its_socket_stays_open() {
+    use std::task::{Context, Poll, Wake, Waker};
+    #[derive(Default)]
+    struct Task(AtomicUsize);
+    impl Wake for Task {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    for abandoned in [false, true] {
+        let (selector, mut worker, socket, mut peer) = setup();
+        if selector.readiness.is_none() {
+            return;
+        }
+        let task = Arc::new(Task::default());
+        let waker = Waker::from(Arc::clone(&task));
+        let mut cx = Context::from_waker(&waker);
+        let never = Cancellation::never();
+        let mut reader = ReadinessSocketStreamReader::<false>::new(&selector, &socket).unwrap();
+        let mut buffer = [0; 8];
+        let mut reading = Box::pin(reader.read_into(&mut buffer, &never));
+        assert!(reading.as_mut().poll(&mut cx).is_pending());
+        if !abandoned {
+            peer.write_all(b"x").unwrap();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                worker.turn(Some(Duration::from_millis(10))).unwrap();
+                if let Poll::Ready(result) = reading.as_mut().poll(&mut cx) {
+                    assert_eq!(result.unwrap(), 1);
+                    break;
+                }
+                assert!(Instant::now() < deadline, "stream read stalled");
+            }
+        }
+        drop(reading);
+        drop(reader);
+        drop(waker);
+        assert_eq!(task.0.load(Ordering::Relaxed), usize::from(!abandoned));
+        let released = Arc::downgrade(&task);
+        drop(task);
+        assert!(
+            released.upgrade().is_none(),
+            "the open socket keeps a finished task alive (abandoned: {abandoned})"
+        );
+        drop(socket);
+    }
+}
