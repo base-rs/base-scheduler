@@ -445,6 +445,7 @@ dependencies = [
  "futures-channel",
  "futures-lite",
  "libc",
+ "loom",
  "polling",
  "signal-hook",
  "socket2",

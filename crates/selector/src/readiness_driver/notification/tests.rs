@@ -1,12 +1,31 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-use super::*;
-use std::{
-    mem::ManuallyDrop,
-    sync::Arc,
-    task::{RawWaker, RawWakerVTable, Wake},
+use super::{
+    Listener, Notification,
+    implementation::{ARMED, Key, REPLACING, WAKING},
 };
+use std::{
+    io,
+    mem::ManuallyDrop,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    task::{Context, Poll, RawWaker, RawWakerVTable, Wake, Waker},
+};
+
+// Lists every waiter, as when a notification is waking the slot's waker: a
+// sticky `WAKING` keeps waiters from the slot, and notifications from reading it.
+fn force_listing(notification: &Notification) {
+    notification.state.fetch_or(WAKING, Ordering::Relaxed);
+}
+fn index(listener: &Listener<'_>) -> usize {
+    match listener.key {
+        Some(Key::Listed(_, index)) => index,
+        key => panic!("not listed: {key:?}"),
+    }
+}
 
 #[derive(Default)]
 struct Count(AtomicUsize);
@@ -56,6 +75,7 @@ fn broadcast_replaces_wakers_and_abandonment_only_removes_its_owner() {
 #[test]
 fn notification_cutoff_does_not_cover_new_listeners_or_reused_slots() {
     let notification = Notification::new();
+    force_listing(&notification);
     let (count, waker) = counter();
     notification.notify();
     let mut old = notification.listen();
@@ -63,7 +83,7 @@ fn notification_cutoff_does_not_cover_new_listeners_or_reused_slots() {
     notification.notify();
     let mut new = notification.listen();
     pending(&mut new, &waker);
-    assert_eq!(old.key.unwrap().1, new.key.unwrap().1);
+    assert_eq!(index(&old), index(&new));
     ready(&mut old, &waker);
     drop(old);
     // The old guard cannot remove or complete the new occupant of its slot.
@@ -100,6 +120,7 @@ fn simultaneous_notifications_deliver_each_registration_once() {
 #[test]
 fn notification_before_a_repoll_s_lock_completes_the_listener() {
     let notification = Notification::new();
+    force_listing(&notification);
     let (count, waker) = counter();
     let mut listener = notification.listen();
     pending(&mut listener, &waker);
@@ -111,16 +132,17 @@ fn notification_before_a_repoll_s_lock_completes_the_listener() {
 #[test]
 fn notification_during_cancellation_preserves_a_reused_slot() {
     let notification = Notification::new();
+    force_listing(&notification);
     let (count, waker) = counter();
     let mut replacement = notification.listen();
     {
         let mut cancelled = notification.listen();
         pending(&mut cancelled, &waker);
-        let cancelled_index = cancelled.key.unwrap().1;
+        let cancelled_index = index(&cancelled);
         cancelled.before_drop_lock = Some(Box::new(|| {
             notification.notify();
             pending(&mut replacement, &waker);
-            assert_eq!(replacement.key.unwrap().1, cancelled_index);
+            assert_eq!(index(&replacement), cancelled_index);
         }));
         drop(cancelled);
     }
@@ -133,7 +155,15 @@ fn notification_during_cancellation_preserves_a_reused_slot() {
 
 #[test]
 fn racing_cancellation_and_notification_leave_no_stale_waiters() {
+    for listing in [false, true] {
+        racing_cancellation_and_notification(listing);
+    }
+}
+fn racing_cancellation_and_notification(listing: bool) {
     let notification = Notification::new();
+    if listing {
+        force_listing(&notification);
+    }
     let barrier = std::sync::Barrier::new(2);
     std::thread::scope(|scope| {
         let sender = scope.spawn(|| {
@@ -154,13 +184,14 @@ fn racing_cancellation_and_notification_leave_no_stale_waiters() {
     });
     assert!(
         notification
-            .state
+            .list
             .lock()
             .unwrap()
             .entries
             .iter()
             .all(Option::is_none)
     );
+    assert_eq!(notification.state.load(Ordering::Relaxed) & ARMED, 0);
     let mut listener = notification.listen();
     pending(&mut listener, Waker::noop());
     notification.notify();
@@ -185,8 +216,13 @@ impl Hook {
     }
     fn invoke(&self, callback: &Mutex<Option<Callback>>) {
         assert!(
-            self.notification.state.try_lock().is_ok(),
+            self.notification.list.try_lock().is_ok(),
             "waker callback under notifier lock"
+        );
+        assert_eq!(
+            self.notification.state.load(Ordering::Relaxed) & REPLACING,
+            0,
+            "waker callback while replacing the slot's waker"
         );
         let callback = callback.lock().unwrap().take();
         if let Some(callback) = callback {
@@ -230,7 +266,15 @@ static VTABLE: RawWakerVTable =
 
 #[test]
 fn waker_clone_drop_and_wake_can_reenter_notification() {
+    for listing in [false, true] {
+        reentrant_waker_callbacks(listing);
+    }
+}
+fn reentrant_waker_callbacks(listing: bool) {
     let notification = Arc::new(Notification::new());
+    if listing {
+        force_listing(&notification);
+    }
     let hook = Hook::new(&notification);
     let waker = hook.waker();
     let mut listener = notification.listen();
@@ -247,7 +291,8 @@ fn waker_clone_drop_and_wake_can_reenter_notification() {
     drop(listener);
     *hook.cloned.lock().unwrap() = None;
 
-    // Replacing a stored waker drops the old waker after releasing the lock.
+    // Replacing a stored waker drops the old waker after releasing the lock,
+    // or after the slot's exclusive use.
     let mut listener = notification.listen();
     pending(&mut listener, &waker);
     let notify = Arc::clone(&notification);
@@ -256,7 +301,8 @@ fn waker_clone_drop_and_wake_can_reenter_notification() {
     ready(&mut listener, Waker::noop());
     drop(listener);
 
-    // Cancellation drops its stored waker outside the lock too.
+    // Cancellation drops its stored waker outside the lock too; the slot keeps
+    // it for the next wait.
     let mut listener = notification.listen();
     pending(&mut listener, &waker);
     let notify = Arc::clone(&notification);
@@ -276,7 +322,8 @@ fn waker_clone_drop_and_wake_can_reenter_notification() {
 fn id_exhaustion_preserves_live_waiters_and_rejects_registration() {
     let notification = Notification::new();
     // The reachable boundary after issuing all but the final ID.
-    notification.state.lock().unwrap().last_id = usize::MAX - 1;
+    force_listing(&notification);
+    notification.list.lock().unwrap().last_id = usize::MAX - 1;
     let (count, waker) = counter();
     let mut last = notification.listen();
     pending(&mut last, &waker);
@@ -346,4 +393,100 @@ fn a_notified_direction_wait_completes_even_after_another_reader_clears_readines
     assert!(later.as_mut().poll(&mut cx).is_pending());
     direction.publish();
     assert!(later.as_mut().poll(&mut cx).is_ready());
+}
+
+#[test]
+fn a_task_waiting_again_with_the_same_waker_arms_the_slot_without_a_clone() {
+    let notification = Arc::new(Notification::new());
+    let hook = Hook::new(&notification);
+    let waker = hook.waker();
+    let mut listener = notification.listen();
+    pending(&mut listener, &waker);
+    assert!(matches!(listener.key, Some(Key::Slot(_))));
+    *hook.cloned.lock().unwrap() = Some(Box::new(|| panic!("cloned the slot's waker again")));
+    notification.notify();
+    ready(&mut listener, &waker);
+    drop(listener);
+    // Never polled, it registered nothing.
+    drop(notification.listen());
+    for _ in 0..2 {
+        let mut listener = notification.listen();
+        pending(&mut listener, &waker);
+        pending(&mut listener, &waker);
+        assert!(matches!(listener.key, Some(Key::Slot(_))));
+        notification.notify();
+        ready(&mut listener, &waker);
+    }
+    *hook.cloned.lock().unwrap() = None;
+}
+
+#[test]
+fn a_notification_while_replacing_the_slot_s_waker_completes_the_poll_without_a_wake() {
+    let notification = Notification::new();
+    let (first, first_waker) = counter();
+    let (second, second_waker) = counter();
+    let mut listener = notification.listen();
+    listener.before_replaced = Some(Box::new(|| notification.notify()));
+    ready(&mut listener, &first_waker);
+    drop(listener);
+    assert_eq!(first.0.load(Ordering::Relaxed), 0);
+    // Likewise when a registered waiter replaces its waker.
+    let mut listener = notification.listen();
+    pending(&mut listener, &first_waker);
+    listener.before_replaced = Some(Box::new(|| notification.notify()));
+    ready(&mut listener, &second_waker);
+    assert_eq!(first.0.load(Ordering::Relaxed) + second.0.load(Ordering::Relaxed), 0);
+    // The slot is free again, and holds the second waker.
+    let mut listener = notification.listen();
+    pending(&mut listener, &second_waker);
+    notification.notify();
+    assert_eq!(second.0.load(Ordering::Relaxed), 1);
+    ready(&mut listener, &second_waker);
+}
+
+#[test]
+fn a_waiter_registering_while_the_slot_s_waker_is_woken_is_listed() {
+    let notification = Arc::new(Notification::new());
+    let hook = Hook::new(&notification);
+    let waker = hook.waker();
+    let mut listener = notification.listen();
+    pending(&mut listener, &waker);
+    let (count, other) = counter();
+    let reentrant = Arc::clone(&notification);
+    let (sender, receiver) = std::sync::mpsc::channel();
+    *hook.woken.lock().unwrap() = Some(Box::new(move || {
+        let mut listener = reentrant.listen();
+        pending(&mut listener, &other);
+        sender.send(listener.key).unwrap();
+        // Leaked to stay registered for the next notification.
+        std::mem::forget(listener);
+    }));
+    notification.notify();
+    assert!(matches!(receiver.recv().unwrap(), Some(Key::Listed(..))));
+    ready(&mut listener, &waker);
+    notification.notify();
+    assert_eq!(count.0.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn a_listed_registration_reuses_an_abandoned_entry() {
+    let notification = Notification::new();
+    let (count, waker) = counter();
+    let mut holder = notification.listen();
+    pending(&mut holder, &waker);
+    let mut abandoned = notification.listen();
+    pending(&mut abandoned, &waker);
+    let mut kept = notification.listen();
+    pending(&mut kept, &waker);
+    let reused = index(&abandoned);
+    drop(abandoned);
+    let mut listener = notification.listen();
+    pending(&mut listener, &waker);
+    assert_eq!(index(&listener), reused);
+    assert_ne!(index(&kept), reused);
+    notification.notify();
+    assert_eq!(count.0.load(Ordering::Relaxed), 3);
+    for listener in [&mut holder, &mut kept, &mut listener] {
+        ready(listener, &waker);
+    }
 }
