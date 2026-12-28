@@ -141,6 +141,13 @@ impl Notification {
             waker.wake();
         }
     }
+    // Empty the slot, holding `REPLACING` or `WAKING` exclusively.
+    fn take(&self) -> Option<Waker> {
+        self.slot_vtable.store(ptr::null_mut(), Ordering::Relaxed);
+        self.slot_data.store(ptr::null_mut(), Ordering::Relaxed);
+        // SAFETY: The caller's flag makes it the slot's only user.
+        self.slot.with_mut(|slot| unsafe { &mut *slot }.take())
+    }
     // Whether the slot holds a waker which wakes the same task as `waker`.
     fn holds(&self, waker: &Waker) -> bool {
         self.slot_data.load(Ordering::Relaxed) == waker.data().cast_mut()
@@ -359,17 +366,28 @@ impl Drop for Listener<'_> {
     fn drop(&mut self) {
         match self.key {
             None => {}
-            // A wait abandoned before its notification disarms the slot and
-            // advances the generation, keeping its waker for the next wait.
+            // A wait abandoned before its notification disarms the slot,
+            // advances the generation, and takes the slot's waker out, so
+            // that a socket which outlives its waiter does not keep the
+            // waiter's task alive. It holds `REPLACING` meanwhile, which keeps
+            // waiters and notifications from the slot.
             Some(Key::Slot(generation)) => {
-                let _ = self.notification.state.fetch_update(
+                let disarmed = self.notification.state.fetch_update(
                     Ordering::AcqRel,
                     Ordering::Acquire,
                     |state| {
                         (state & GENERATION_MASK == generation)
-                            .then(|| state.wrapping_add(GENERATION) & !ARMED)
+                            .then(|| (state.wrapping_add(GENERATION) & !ARMED) | REPLACING)
                     },
                 );
+                if disarmed.is_ok() {
+                    let waker = self.notification.take();
+                    self.notification
+                        .state
+                        .fetch_and(!REPLACING, Ordering::AcqRel);
+                    // Dropped after the slot's exclusive use.
+                    drop(waker);
+                }
             }
             Some(Key::Listed(id, index)) => {
                 if self.notified() {

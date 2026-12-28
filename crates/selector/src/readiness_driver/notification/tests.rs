@@ -301,8 +301,8 @@ fn reentrant_waker_callbacks(listing: bool) {
     ready(&mut listener, Waker::noop());
     drop(listener);
 
-    // Cancellation drops its stored waker outside the lock too; the slot keeps
-    // it for the next wait.
+    // Cancellation drops its stored waker outside the lock too, and outside
+    // the slot's exclusive use.
     let mut listener = notification.listen();
     pending(&mut listener, &waker);
     let notify = Arc::clone(&notification);
@@ -488,5 +488,27 @@ fn a_listed_registration_reuses_an_abandoned_entry() {
     assert_eq!(count.0.load(Ordering::Relaxed), 3);
     for listener in [&mut holder, &mut kept, &mut listener] {
         ready(listener, &waker);
+    }
+}
+
+#[test]
+fn an_abandoned_wait_releases_its_waker() {
+    for listing in [false, true] {
+        let notification = Notification::new();
+        if listing {
+            force_listing(&notification);
+        }
+        let (count, waker) = counter();
+        let mut listener = notification.listen();
+        pending(&mut listener, &waker);
+        assert_eq!(Arc::strong_count(&count), 3);
+        drop(listener);
+        assert_eq!(Arc::strong_count(&count), 2);
+        // The slot is free and empty: the next wait clones its waker again.
+        let mut listener = notification.listen();
+        pending(&mut listener, &waker);
+        assert_eq!(Arc::strong_count(&count), 3);
+        notification.notify();
+        ready(&mut listener, &waker);
     }
 }
