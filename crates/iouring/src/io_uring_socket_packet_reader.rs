@@ -73,6 +73,9 @@ impl SocketPacketReader for IoUringSocketPacketReader<'_> {
         }
         let pool = self.pool.as_ref().unwrap();
         let mut probe = ShutdownProbe::default();
+        // Charged once, here: the receive below is polled without a budget, since its `Pending` must mean that the
+        // socket would block.
+        base_scheduler::budget::proceed().await;
         loop {
             let mut buffer = pool.acquire(cancellation).await?;
             let result = {
@@ -85,7 +88,12 @@ impl SocketPacketReader for IoUringSocketPacketReader<'_> {
                     probe,
                     cancellation,
                 ));
-                poll_fn(|context| Poll::Ready(receive.as_mut().poll(context))).await
+                poll_fn(|context| {
+                    Poll::Ready(base_scheduler::budget::unconstrained(|| {
+                        receive.as_mut().poll(context)
+                    }))
+                })
+                .await
             };
             match result {
                 Poll::Ready(result) => {

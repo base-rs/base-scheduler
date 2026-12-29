@@ -179,6 +179,12 @@ impl<const SUPPORT_OOB: bool> SocketStreamReader for TokioSocketStreamReader<'_,
         // without holding a slot; a receive which would block releases its
         // slot before waiting.
         let mut wait = self.socket.read_established();
+        // A read that attempts its receive first is charged once, here, and polls the receive below without a
+        // budget, since its `Pending` must mean that the stream would block; an established stream's readiness wait
+        // spends tokio's budget itself.
+        if !wait {
+            tokio::task::coop::consume_budget().await;
+        }
         loop {
             if wait {
                 self.scheduler
@@ -194,7 +200,7 @@ impl<const SUPPORT_OOB: bool> SocketStreamReader for TokioSocketStreamReader<'_,
                 .await?;
             let result = {
                 let bytes = buffer.as_mut();
-                let mut reading = pin!(async {
+                let mut reading = pin!(tokio::task::coop::unconstrained(async {
                     receive!(
                         self,
                         bytes.len(),
@@ -207,7 +213,7 @@ impl<const SUPPORT_OOB: bool> SocketStreamReader for TokioSocketStreamReader<'_,
                             )
                         }
                     )
-                });
+                }));
                 poll_fn(|context| Poll::Ready(reading.as_mut().poll(context))).await
             };
             match result {

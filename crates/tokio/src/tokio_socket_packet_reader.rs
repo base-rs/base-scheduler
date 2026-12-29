@@ -66,17 +66,22 @@ impl SocketPacketReader for TokioSocketPacketReader<'_> {
         }
         let pool = self.pool.as_ref().unwrap();
         let mut probe = ShutdownProbe::default();
+        // Charged once, here: the receive below is polled without a budget, since its `Pending` must mean that the
+        // socket would block.
+        tokio::task::coop::consume_budget().await;
         loop {
             let mut buffer = pool.acquire(cancellation).await?;
             let result = {
                 let mut vectors = [IoSliceMut::new(buffer.as_mut())];
-                let mut receive = pin!(self.scheduler.socket_recvmsg_poll(
-                    &self.socket,
-                    &mut vectors,
-                    SocketReceiveFlags::default(),
-                    crate::socket_io::Receive::Packet,
-                    probe,
-                    cancellation,
+                let mut receive = pin!(tokio::task::coop::unconstrained(
+                    self.scheduler.socket_recvmsg_poll(
+                        &self.socket,
+                        &mut vectors,
+                        SocketReceiveFlags::default(),
+                        crate::socket_io::Receive::Packet,
+                        probe,
+                        cancellation,
+                    )
                 ));
                 poll_fn(|context| Poll::Ready(receive.as_mut().poll(context))).await
             };

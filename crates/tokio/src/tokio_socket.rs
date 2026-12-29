@@ -533,6 +533,8 @@ impl TokioSocket {
         // Only nonempty reads on a stream that already completed a read may skip the speculative syscall. Lifecycle operations, unknown socket states, and empty reads retain immediate OS results.
         #[cfg(unix)]
         if !ready_first {
+            // An attempt that can complete at once spends tokio's budget, as its readiness waits do.
+            tokio::task::coop::consume_budget().await;
             let result = operation(self.get_ref());
             if mark_connected && result.is_ok() {
                 self.inner.connected_stream.store(true, Ordering::Relaxed);
@@ -607,19 +609,20 @@ impl TokioSocket {
     where
         Operation: FnMut(&socket2::Socket) -> io::Result<Output> + Send,
     {
-        if attempt {
-            let result = operation(self.get_ref());
-            if !matches!(&result, Err(error) if error.kind() == io::ErrorKind::WouldBlock) {
-                return result;
-            }
-        }
         let mut shutdown_seen = false;
+        let mut ready = if attempt {
+            Ok(())
+        } else {
+            self.windows_wait(interest, &mut shutdown_seen).await
+        };
+        // The first attempt can complete at once: charged once, before it.
+        tokio::task::coop::consume_budget().await;
         loop {
-            let ready = self.windows_wait(interest, &mut shutdown_seen).await;
             let result = ready.and_then(|()| operation(self.get_ref()));
             if !matches!(&result, Err(error) if error.kind() == io::ErrorKind::WouldBlock) {
                 return result;
             }
+            ready = self.windows_wait(interest, &mut shutdown_seen).await;
         }
     }
 
@@ -673,7 +676,7 @@ impl TokioSocket {
         } else {
             &self.inner.write_waiting
         };
-        // With epoll, a socket error that comes without a hangup, such as the refusal a connected datagram socket receives by ICMP, is reported as error, writable and write-closed readiness, which wakes Tokio's waiter list but not its read slot; reads on sockets other than streams therefore wait on the list, with error interest. A stream's errors ordinarily come with the hangup that wakes its read slot. Unlike the slot's `poll_ready`, the list wait charges no cooperative budget.
+        // With epoll, a socket error that comes without a hangup, such as the refusal a connected datagram socket receives by ICMP, is reported as error, writable and write-closed readiness, which wakes Tokio's waiter list but not its read slot; reads on sockets other than streams therefore wait on the list, with error interest. A stream's errors ordinarily come with the hangup that wakes its read slot.
         let datagram_read = interest == tokio::io::Interest::READABLE && !self.inner.stream;
         if datagram_read
             || waiting
@@ -684,7 +687,16 @@ impl TokioSocket {
                 interest |= tokio::io::Interest::ERROR;
             }
             loop {
-                let mut ready = registration.ready(interest).await?;
+                // The waiter list does not spend tokio's budget; spend it here only when readiness is found, as the
+                // slot's `poll_ready` does, so that waits which find it cached still give way.
+                let mut readiness = std::pin::pin!(registration.ready(interest));
+                let mut ready = std::future::poll_fn(|context| {
+                    let progress = std::task::ready!(tokio::task::coop::poll_proceed(context));
+                    let ready = std::task::ready!(readiness.as_mut().poll(context));
+                    progress.made_progress();
+                    std::task::Poll::Ready(ready)
+                })
+                .await?;
                 #[cfg(any(target_os = "linux", target_os = "android"))]
                 if interest == tokio::io::Interest::WRITABLE && stale_write_closure(ready.ready()) {
                     // Boxed, so this cold wait adds nothing to the operation's future. Its report, writability or an error, is followed by an attempt, as in `ReadyIo`, so that an error arriving while the socket can't take writes is reported rather than waited on again.

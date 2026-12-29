@@ -135,6 +135,9 @@ impl<'a, const SUPPORT_OOB: bool> ReadinessSocketStreamReader<'a, SUPPORT_OOB> {
                 };
                 let mut probe = !self.established;
                 if self.registration.is_none() {
+                    // A reader whose socket has never blocked stays here, so this attempt is charged; one that
+                    // would block registers and is charged again by `Receive`, once in the reader's life.
+                    base_scheduler::budget::proceed().await;
                     // Preserve immediate errors and retry across registration.
                     let result = receive(self.socket.get_ref());
                     if !matches!(&result, Err(error) if error.kind() == io::ErrorKind::WouldBlock) {
@@ -190,6 +193,8 @@ impl<'a, const SUPPORT_OOB: bool> ReadinessSocketStreamReader<'a, SUPPORT_OOB> {
         cancellation: &Cancellation,
         receive: impl FnMut(&socket2::Socket) -> io::Result<T> + Send,
     ) -> OperationResult<T> {
+        // A peek of received bytes completes at once: charged once, before it.
+        base_scheduler::budget::proceed().await;
         #[cfg(unix)]
         if let (Some(group), Some(registration)) = (&self.scheduler.readiness, &self.registration) {
             let mut receive = receive;
@@ -315,6 +320,7 @@ where
                 }
                 continue;
             }
+            std::task::ready!(base_scheduler::budget::poll_proceed(cx));
             this.probe = false;
             match (this.receive)(this.socket) {
                 Ok(count) => {
@@ -359,6 +365,7 @@ impl<const SUPPORT_OOB: bool> SocketStreamReader for ReadinessSocketStreamReader
                     .buffer_pool(BufferPoolOptions::new(2, 64 * 1024))?,
             );
         }
+        base_scheduler::budget::proceed().await;
         loop {
             #[cfg(unix)]
             if self.wait_first() {
@@ -377,7 +384,11 @@ impl<const SUPPORT_OOB: bool> SocketStreamReader for ReadinessSocketStreamReader
                 let mut reading = pin!(self.read_with(capacity, cancellation, |socket| {
                     socket_io::recv_poll(socket, bytes, SocketReceiveFlags::default())
                 }));
-                poll_fn(|context| Poll::Ready(reading.as_mut().poll(context))).await
+                // The budget is spent once, above: a `Pending` here must mean that the socket would block.
+                poll_fn(|context| {
+                    Poll::Ready(base_scheduler::budget::unconstrained(|| reading.as_mut().poll(context)))
+                })
+                .await
             };
             match result {
                 Poll::Ready(result) => {

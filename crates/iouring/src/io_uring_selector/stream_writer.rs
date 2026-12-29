@@ -456,6 +456,8 @@ impl<B: IoBuf> IoUringStreamWriter<B> {
         if let Err(error) = self.wait(cancellation).await {
             return Err((error, buffer));
         }
+        // A send that the socket takes whole completes the submission at once: charged before it.
+        base_scheduler::budget::proceed().await;
         if let Err(error) = selector.check_open() {
             return Err((error.into(), buffer));
         }

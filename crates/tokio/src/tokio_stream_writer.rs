@@ -51,6 +51,8 @@ impl<B> TokioStreamWriter<'_, B> {
         &self,
         mut send: impl FnMut(&socket2::Socket) -> io::Result<usize> + Send,
     ) -> OperationResult<usize> {
+        // The send can complete at once: charged once, before the checks, so that they follow any give-way.
+        tokio::task::coop::consume_budget().await;
         self.scheduler.check_socket(&self.socket)?;
         match send(self.socket.get_ref()) {
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
@@ -205,6 +207,9 @@ impl<B: IoBuf> SocketStreamWriter for TokioStreamWriter<'_, B> {
         if let Err(error) = self.state.flush(cancellation).await {
             return Err((error, buffer));
         }
+        // A send that the socket takes whole completes the submission at once: charged before it, and before the
+        // checks, so that they follow any give-way.
+        tokio::task::coop::consume_budget().await;
         if let Err(error) = cancellation.check() {
             return Err((error.into(), buffer));
         }

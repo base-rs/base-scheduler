@@ -44,6 +44,8 @@ impl TokioScheduler {
         cancellation: &Cancellation,
         mut operation: impl FnMut(&Socket) -> io::Result<Output> + Send,
     ) -> OperationResult<Output> {
+        // The attempt can complete at once: charged once, before the checks, so that they follow any give-way.
+        tokio::task::coop::consume_budget().await;
         self.check_socket(socket)?;
         match socket.attempt(interest, &mut operation) {
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {

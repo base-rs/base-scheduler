@@ -46,6 +46,9 @@ impl ReadinessSelector {
         mut operation: impl FnMut(&Socket, &mut Input) -> io::Result<Output> + Send,
     ) -> (OperationResult<Output>, Input) {
         let result = async {
+            // Its first attempt can complete at once: charged once, before the checks, so that they follow any
+            // give-way.
+            base_scheduler::budget::proceed().await;
             cancellation.check()?;
             self.check_open()?;
             self.cancellable(
@@ -87,6 +90,8 @@ impl ReadinessSelector {
         cancellation: &Cancellation,
         mut operation: impl FnMut(&Socket) -> io::Result<T> + Send,
     ) -> OperationResult<T> {
+        // Its first attempt can complete at once: charged once, before the check, so that it follows any give-way.
+        base_scheduler::budget::proceed().await;
         self.check_open()?;
         match self.attempt(retained, socket, interest, &mut operation) {
             Ok(result) => result.map_err(Into::into),

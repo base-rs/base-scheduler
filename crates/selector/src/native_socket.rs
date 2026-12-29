@@ -246,6 +246,7 @@ impl NativeSocket {
     where
         Operation: FnMut(&socket2::Socket) -> io::Result<Output> + Send,
     {
+        base_scheduler::budget::proceed().await;
         // Preserve immediate progress/errors.
         let result = operation(self.get_ref());
         if !matches!(&result, Err(error) if error.kind() == io::ErrorKind::WouldBlock) {

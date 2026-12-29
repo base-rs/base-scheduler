@@ -101,6 +101,8 @@ impl<'scheduler, B> ReadinessSocketStreamWriter<'scheduler, B> {
         let scheduler = self.scheduler;
         let mut wait_before_retry = false;
         if scheduler.readiness.is_some() {
+            // The send can complete at once: charged once, before the checks, so that they follow any give-way.
+            base_scheduler::budget::proceed().await;
             cancellation.check()?;
             scheduler.check_open()?;
             let direction = self
@@ -295,6 +297,9 @@ impl<B: IoBuf> SocketStreamWriter for ReadinessSocketStreamWriter<'_, B> {
         if let Err(error) = self.wait(cancellation).await {
             return Err((error, buffer));
         }
+        // A submission whose predecessor's output is complete is accepted at once, and its output proceeds on a
+        // blocking thread, outside any budget: charged before the checks, so that they follow any give-way.
+        base_scheduler::budget::proceed().await;
         if let Err(error) = cancellation.check() {
             return Err((error.into(), buffer));
         }

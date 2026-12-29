@@ -19,7 +19,7 @@ pub trait Clock: Send + Sync {
 
     /// Wait until an absolute deadline, or until cancellation is observed.
     ///
-    /// Futures are lazy. Pre-cancelled waits return cancellation without registering a timer, including for elapsed deadlines. Otherwise an elapsed deadline can complete immediately; no scheduler yield is promised. Once waiting, expiry wins if expiry and cancellation are observed together. Dropping the future releases its timer registration.
+    /// Futures are lazy. Pre-cancelled waits return cancellation without registering a timer, including for elapsed deadlines. Otherwise an elapsed deadline completes without waiting; the workspace's backends charge it one unit of their cooperative budget ([`crate::budget`], or Tokio's on the Tokio adapter), and, refused by a spent budget, it gives way once. Once waiting, expiry wins if expiry and cancellation are observed together. Dropping the future releases its timer registration.
     fn sleep_until(
         &self,
         deadline: Instant,
@@ -48,7 +48,7 @@ pub trait Clock: Send + Sync {
     ///
     /// The operation is polled first on every poll and wins if both it and the timer are ready, including with a zero duration. The timer starts when the operation first returns `Pending`; an immediately ready operation reads no clock and registers no timer. Constructing an unpolled timeout polls neither future.
     ///
-    /// Expiry returns [`TimeoutError::Elapsed`]; timer failures, including an unrepresentable deadline, return [`TimeoutError::Clock`]. The losing future is dropped before returning. Expiry or timer failure drops the operation without requesting cooperative cancellation or awaiting backend retirement. Accepted I/O can continue after abandonment; callers remain responsible for protocol state and cleanup. This wrapper cannot preempt a long-running poll.
+    /// Expiry returns [`TimeoutError::Elapsed`]; timer failures, including an unrepresentable deadline, return [`TimeoutError::Clock`]. The losing future is dropped before returning. Expiry or timer failure drops the operation without requesting cooperative cancellation or awaiting backend retirement. Accepted I/O can continue after abandonment; callers remain responsible for protocol state and cleanup. This wrapper cannot preempt a long-running poll. The timer is polled outside the [cooperative budget](crate::budget), so a timeout still fires around an operation that returns `Pending` only because the task's budget is spent. On the Tokio adapter, a timer already due still spends Tokio's own budget, so after its operation has given way it fires at most one poll later.
     ///
     /// ```
     /// use base_scheduler::{Clock, TimeoutError};
@@ -173,7 +173,8 @@ where
             Poll::Pending => {
                 let polled = loop {
                     match timer.as_mut().as_pin_mut() {
-                        Some(timer) => break timer.poll(context),
+                        // The operation may have given way because the task's budget is spent; the timer must still fire.
+                        Some(timer) => break crate::budget::unconstrained(|| timer.poll(context)),
                         None => timer.set(Some(start())),
                     }
                 };

@@ -92,11 +92,21 @@ impl<S: Selector> Timers for NativeScheduler<S> {
             .into());
         }
         let mut cancelled = pin!(cancellation.cancelled());
+        let mut first = true;
         let result = poll_fn(|context| {
             let now = self.now();
             if now >= deadline {
+                // A deadline that has passed by the first poll completes without waiting, so it spends the budget.
+                // Refused, it gives way once and completes when polled again, so that it still fires beside an
+                // operation that spends the budget on every poll.
+                if std::mem::take(&mut first)
+                    && base_scheduler::budget::poll_proceed(context).is_pending()
+                {
+                    return Poll::Pending;
+                }
                 return Poll::Ready(Ok(()));
             }
+            first = false;
             if cancelled.as_mut().poll(context).is_ready() {
                 return Poll::Ready(Err(base_scheduler::Cancelled.into()));
             }

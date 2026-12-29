@@ -125,6 +125,8 @@ impl<B: IoBuf> RecvMsgMultishot<B> {
         &mut self,
         cancellation: &Cancellation,
     ) -> OperationResult<Option<IoUringReceiveMessage<B>>> {
+        // A queued message completes the receive at once, however many the ring has queued: charged once, before it.
+        base_scheduler::budget::proceed().await;
         let mut cancelled = pin!(cancellation.cancelled());
         loop {
             // Completed batches need no listener registration. Listen and recheck only when the queue is empty, closing the race with completion publication.

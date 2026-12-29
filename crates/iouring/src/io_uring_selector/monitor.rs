@@ -258,6 +258,8 @@ impl IoUringSelector {
         cancellation: &Cancellation,
         mut operation: impl FnMut(&RegisteredSocket) -> io::Result<T> + Send,
     ) -> OperationResult<T> {
+        // Its first attempt is a syscall that can complete at once: charged once, before it.
+        base_scheduler::budget::proceed().await;
         let state = monitor.as_ref();
         let registration = state.registration();
         let mut route = None;
@@ -423,6 +425,8 @@ impl IoUringSelector {
                 })
                 .await;
         }
+        // Charged once, before its first attempt; `monitor_io` charges the urgent-data path above.
+        base_scheduler::budget::proceed().await;
         let state = monitor.as_ref();
         let registration = state.registration();
         let mut route = None;

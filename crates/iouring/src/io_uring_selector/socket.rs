@@ -142,6 +142,9 @@ impl IoUringSelector {
         operations: &mut crate::operation_state::OperationState,
         cancellation: &Cancellation,
     ) -> BufferResult<B> {
+        // A ready socket completes the write at once, so it is charged first: before the checks, so that they follow
+        // any give-way, and before `check_idle`, since no suspension may separate it from `begin`.
+        base_scheduler::budget::proceed().await;
         if let Err(error) = cancellation.check() {
             return (Err(error.into()), buffer);
         }
