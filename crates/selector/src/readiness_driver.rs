@@ -297,6 +297,15 @@ impl Registration {
             Interest::Writable => &self.writable,
         }
     }
+    // Every writable edge advances the generation, even when readiness is
+    // already set: a would-block's clear then fails against it, so another
+    // operation on this direction is not left waiting.
+    // `an_edge_during_another_operations_would_block_reaches_both_writers`
+    // drives two operations through this.
+    #[inline]
+    pub(crate) fn publish_writable(&self) {
+        self.writable.publish();
+    }
 }
 
 // Kept exclusively by NativeSocket aliases, before their native owner in drop
@@ -480,7 +489,7 @@ impl DriverState {
                 registration.readable.publish();
             }
             if event.writable {
-                registration.writable.publish();
+                registration.publish_writable();
             }
         }
         Ok(())
