@@ -25,11 +25,13 @@ const BUSY: usize = ARMED | REPLACING | WAKING;
 // that one has completed its wait. It wraps after 2^60 notifications, or 2^28
 // with 32-bit words: a slot listener kept after its wait completed, through
 // that many notifications, would then take a later generation for its own.
-// So a waiter replacing or abandoning the slot also requires the slot to be
-// armed and free, as it always is for its own unwrapped generation, and a
-// wrap can at worst lose that listener's wake, never share the slot.
+// So a waiter replacing, releasing or abandoning the slot also requires the
+// slot to be armed, and free while it takes it, as it always is for its own
+// unwrapped generation. A wrap can then at worst lose a wake, the stale
+// listener's or the slot's current waiter's, or complete the current
+// waiter's wait spuriously; it never shares the slot or leaks a waker.
 const GENERATION: usize = 16;
-const GENERATION_MASK: usize = !(GENERATION - 1);
+pub(super) const GENERATION_MASK: usize = !(GENERATION - 1);
 
 pub(super) struct Entry {
     id: usize,
@@ -152,11 +154,12 @@ impl Notification {
         self.slot.with_mut(|slot| unsafe { &mut *slot }.take())
     }
     // Whether the slot holds a waker which wakes the same task as `waker`. Its
-    // armed waiter alone writes it, so only that waiter's answer is stable.
+    // armed waiter alone fills it, so only that waiter's answer is stable.
     // Equal data and vtable are taken to wake the same task, as `will_wake`
     // and tokio take them. Another waiter's equal waker can be read here only
-    // while that waiter is armed: if it is this one's task, its claim came
-    // before this poll, which then observes the notification it awaited.
+    // once that waiter has claimed the slot: if it is this one's task, that
+    // claim came before this poll, which then observes the notification it
+    // awaited.
     fn holds(&self, waker: &Waker) -> bool {
         self.slot_data.load(Ordering::Relaxed) == waker.data().cast_mut()
             && ptr::eq(self.slot_vtable.load(Ordering::Relaxed), waker.vtable())
@@ -261,7 +264,8 @@ impl Listener<'_> {
         let released = notification
             .state
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |state| {
-                (state & GENERATION_MASK == generation).then_some(state & !REPLACING)
+                (state & (GENERATION_MASK | ARMED) == generation | ARMED)
+                    .then_some(state & !REPLACING)
             });
         let (result, left) = match released {
             Ok(_) => (Poll::Pending, None),

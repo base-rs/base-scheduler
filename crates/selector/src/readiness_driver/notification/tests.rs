@@ -3,7 +3,7 @@
 
 use super::{
     Listener, Notification,
-    implementation::{ARMED, Key, REPLACING, WAKING},
+    implementation::{ARMED, GENERATION_MASK, Key, REPLACING, WAKING},
 };
 use std::{
     io,
@@ -548,4 +548,43 @@ fn a_notification_while_replacing_leaves_the_slot_empty() {
     assert_eq!(Arc::strong_count(&count), 2);
     drop(listener);
     assert_eq!(Arc::strong_count(&count), 2);
+}
+
+// A slot listener whose key names the current generation, as one kept
+// through a wrapped generation would, polled or dropped while the slot's
+// waiter replaces its waker: the slot stays that waiter's, so the
+// notification wakes its new waker, and nothing keeps a waker afterwards.
+#[test]
+fn a_listener_with_a_wrapped_generation_never_shares_the_slot() {
+    for abandon in [false, true] {
+        let notification = Notification::new();
+        let (first, first_waker) = counter();
+        let (second, second_waker) = counter();
+        let (stale_count, stale_waker) = counter();
+        let mut listener = notification.listen();
+        pending(&mut listener, &first_waker);
+        let mut stale = notification.listen();
+        stale.key = Some(Key::Slot(
+            notification.state.load(Ordering::Relaxed) & GENERATION_MASK,
+        ));
+        listener.before_replaced = Some(Box::new(move || {
+            // The slot is busy, so the stale listener takes its wait as
+            // completed, and its drop leaves the slot alone.
+            if !abandon {
+                ready(&mut stale, &stale_waker);
+            }
+            drop(stale);
+        }));
+        pending(&mut listener, &second_waker);
+        notification.notify();
+        assert_eq!(
+            [&first, &second, &stale_count].map(|count| count.0.load(Ordering::Relaxed)),
+            [0, 1, 0]
+        );
+        ready(&mut listener, &second_waker);
+        drop((listener, first_waker, second_waker));
+        for count in [&first, &second, &stale_count] {
+            assert_eq!(Arc::strong_count(count), 1);
+        }
+    }
 }

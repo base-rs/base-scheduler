@@ -330,3 +330,35 @@ fn two_notifications_racing_a_replacement_lose_no_wake() {
         released(&second);
     });
 }
+
+// A slot listener whose key names the current generation, as one kept
+// through a wrapped generation would, polled and dropped while the slot's
+// waiter polls with a new waker: either may lose the other's wake, but they
+// never use the slot at once, and nothing keeps a waker afterwards.
+#[test]
+fn a_listener_with_a_wrapped_generation_never_shares_the_slot() {
+    loom::model(|| {
+        let notification = Arc::new(Notification::new());
+        let (first, first_waker) = counter();
+        let mut listener = notification.listen();
+        assert!(!poll(&mut listener, &first_waker));
+        let generation = notification.state.load(Ordering::Relaxed) & implementation::GENERATION_MASK;
+        let (stale_count, stale_waker) = counter();
+        let stale = {
+            let notification = Arc::clone(&notification);
+            let stale_waker = stale_waker.clone();
+            thread::spawn(move || {
+                let mut stale = notification.listen();
+                stale.key = Some(implementation::Key::Slot(generation));
+                poll(&mut stale, &stale_waker);
+            })
+        };
+        let (second, second_waker) = counter();
+        poll(&mut listener, &second_waker);
+        stale.join().unwrap();
+        drop(listener);
+        released(&first);
+        released(&second);
+        released(&stale_count);
+    });
+}
