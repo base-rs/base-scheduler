@@ -40,6 +40,19 @@ Prepare a release with `cargo bake cargo:release:patch` (or `minor`, `major`, or
 
 See [releases.md](releases.md) for the full release history.
 
+### v0.9.2
+
+- Send 64 KiB through the default send buffer in the Tokio admission recheck test, so that it no longer waits on delayed acknowledgements. ([#208](https://github.com/base-rs/base-scheduler/pull/208))
+- Say in the design and context documents that the worker's timer pass, driver turn and heartbeat are in `work`, where #193 moved them. ([#207](https://github.com/base-rs/base-scheduler/pull/207))
+- Keep a readiness direction's first waiter in a slot which needs no lock, and take its waker out when it wakes. ([#205](https://github.com/base-rs/base-scheduler/pull/205))
+- Hold a timeout's operation once and poll it in place. ([#204](https://github.com/base-rs/base-scheduler/pull/204))
+- Publish readiness with one read-modify-write. ([#203](https://github.com/base-rs/base-scheduler/pull/203))
+- Update base-project to 0.2.0 and bake-cargo to 0.16.0. ([#201](https://github.com/base-rs/base-scheduler/pull/201))
+- Pass a timed epoll wait's deadline to `epoll_pwait2`, falling back to `epoll_pwait` rounded up to whole milliseconds, drop the readiness driver's timerfd, and give Native's Linux worker threads 1 ns of timer slack. ([#202](https://github.com/base-rs/base-scheduler/pull/202))
+- Update base-project to 0.1.20, bake-test to 0.4.3 and bake to 0.30.1. ([#199](https://github.com/base-rs/base-scheduler/pull/199))
+- Publish each release when its pull request merges, using Bake Cargo 0.15.0. ([#198](https://github.com/base-rs/base-scheduler/pull/198))
+- Have Native's stall monitor watch affine workers while any is awake, so that idle workers no longer wake to watch the tasks they keep. ([#196](https://github.com/base-rs/base-scheduler/pull/196))
+
 ### v0.9.1
 
 - Spend less on each worker wake: poll a registered readiness listener with the waker it registered without cloning it, inline the turn's expired-timer check, and hold the worker's local context for its whole loop. ([#193](https://github.com/base-rs/base-scheduler/pull/193))
@@ -63,15 +76,6 @@ See [releases.md](releases.md) for the full release history.
 - Require base-buffer 0.5 and hand out its `OwnedBuffer` from pools and owned reads, providing pool slots through its `Provider` and deleting the leases, `ReceiveBuffer` and `IoUringBuffer`. ([#191](https://github.com/base-rs/base-scheduler/pull/191))
 - Wake a `Cancellation`'s waiters after releasing its locks, so that a waker may poll or drop any wait within `wake`. ([#190](https://github.com/base-rs/base-scheduler/pull/190))
 - Consolidate each crate's integration tests into one suite per subsystem, with shared helpers. ([#189](https://github.com/base-rs/base-scheduler/pull/189))
-
-### v0.8.1
-
-- Require base-buffer 0.4.1, whose pool wakes its waiters after releasing their list, and narrow the waker rule to waits on a cancellation signal's event. ([#187](https://github.com/base-rs/base-scheduler/pull/187))
-- Spare an affine Native worker's wakes for a watcher while an idle worker watches it, bounding each watcher's park by half the stall threshold. ([#186](https://github.com/base-rs/base-scheduler/pull/186))
-- Find Native's idle workers by their sleeping flags rather than keeping a shared count of them. ([#185](https://github.com/base-rs/base-scheduler/pull/185))
-- Keep each Native worker's sleeping flag apart from the flags other workers search, and wake only workers that are sleeping. ([#184](https://github.com/base-rs/base-scheduler/pull/184))
-- Let a selector worker declare itself affine, so that Native keeps the tasks its turns wake on its worker unless that worker stalls. ([#183](https://github.com/base-rs/base-scheduler/pull/183))
-- Build Native and the selector lifecycle traits without the readiness selector, so that a selector from another crate can drive Native on targets such as Hermit. ([#182](https://github.com/base-rs/base-scheduler/pull/182))
 
 <!-- bake-readme:releases:end -->
 
