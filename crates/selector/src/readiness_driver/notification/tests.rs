@@ -204,10 +204,15 @@ struct Hook {
     cloned: Mutex<Option<Callback>>,
     dropped: Mutex<Option<Callback>>,
     woken: Mutex<Option<Callback>>,
+    // The slot's exclusive flags, which no callback may run under. A test
+    // which forces listing holds `WAKING` for good, so then only `REPLACING`.
+    exclusive: usize,
 }
 impl Hook {
     fn new(notification: &Arc<Notification>) -> Arc<Self> {
+        let forced = notification.state.load(Ordering::Relaxed) & WAKING != 0;
         Arc::new(Self {
+            exclusive: if forced { REPLACING } else { REPLACING | WAKING },
             notification: Arc::clone(notification),
             cloned: Mutex::new(None),
             dropped: Mutex::new(None),
@@ -220,9 +225,9 @@ impl Hook {
             "waker callback under notifier lock"
         );
         assert_eq!(
-            self.notification.state.load(Ordering::Relaxed) & REPLACING,
+            self.notification.state.load(Ordering::Relaxed) & self.exclusive,
             0,
-            "waker callback while replacing the slot's waker"
+            "waker callback within the slot's exclusive use"
         );
         let callback = callback.lock().unwrap().take();
         if let Some(callback) = callback {

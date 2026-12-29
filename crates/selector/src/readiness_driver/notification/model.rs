@@ -270,3 +270,63 @@ fn a_waiter_racing_another_s_abandoned_wait_is_woken() {
         released(&count);
     });
 }
+
+// Two notifications at once, as a publication and a closing driver group's
+// make: each clears `ARMED` in its one read-modify-write, which admits only
+// the first to the slot, so its waiter is woken once, completes, and leaves
+// nothing holding its waker.
+#[test]
+fn two_notifications_at_once_wake_the_slot_s_waiter_once() {
+    loom::model(|| {
+        let notification = Arc::new(Notification::new());
+        let (count, waker) = counter();
+        let mut listener = notification.listen();
+        assert!(!poll(&mut listener, &waker));
+        let notifiers: Vec<_> = (0..2)
+            .map(|_| {
+                let notification = Arc::clone(&notification);
+                thread::spawn(move || notification.notify())
+            })
+            .collect();
+        for notifier in notifiers {
+            notifier.join().unwrap();
+        }
+        assert_eq!(woken(&count), 1);
+        assert!(poll(&mut listener, &waker));
+        drop(listener);
+        released(&count);
+    });
+}
+
+// And while the waiter replaces its waker: the slot's waiter is woken at most
+// once, by whichever waker the notifications found armed, or observes them.
+#[test]
+fn two_notifications_racing_a_replacement_lose_no_wake() {
+    // Three threads: the bound keeps the model to a second, rather than
+    // more than a minute unbounded, which also passes.
+    let mut builder = loom::model::Builder::new();
+    builder.preemption_bound = Some(3);
+    builder.check(|| {
+        let notification = Arc::new(Notification::new());
+        let (first, first_waker) = counter();
+        let mut listener = notification.listen();
+        assert!(!poll(&mut listener, &first_waker));
+        let notifiers: Vec<_> = (0..2)
+            .map(|_| {
+                let notification = Arc::clone(&notification);
+                thread::spawn(move || notification.notify())
+            })
+            .collect();
+        let (second, second_waker) = counter();
+        let completed = poll(&mut listener, &second_waker);
+        for notifier in notifiers {
+            notifier.join().unwrap();
+        }
+        assert!(woken(&first) + woken(&second) <= 1);
+        assert!(completed || woken(&second) == 1, "the new waker was not woken");
+        assert!(poll(&mut listener, &second_waker));
+        drop(listener);
+        released(&first);
+        released(&second);
+    });
+}

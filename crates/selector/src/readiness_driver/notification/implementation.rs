@@ -12,8 +12,9 @@ use std::{
 
 // The slot's waiter is registered, and a notification wakes its waker.
 pub(super) const ARMED: usize = 1;
-// The slot's waiter is writing the slot's waker. A notification then wakes
-// nothing, as that waiter, being polled, observes it.
+// Held by the slot's waiter while it writes or empties the slot. A
+// notification then wakes nothing: a polling waiter observes its generation,
+// and an abandoning one needs no wake.
 pub(super) const REPLACING: usize = 2;
 // A notification is waking the slot's waker, which no waiter may replace.
 pub(super) const WAKING: usize = 4;
@@ -21,7 +22,10 @@ pub(super) const WAKING: usize = 4;
 const LISTED: usize = 8;
 const BUSY: usize = ARMED | REPLACING | WAKING;
 // Notifications advance the generation, by which the slot's waiter tells
-// that one has completed its wait.
+// that one has completed its wait. It wraps after 2^60 notifications, or 2^28
+// with 32-bit words, as the readiness word's generation does: a waiter could
+// mistake a later generation for its own only if, woken, it went that many
+// notifications of its direction without being polled or dropped.
 const GENERATION: usize = 16;
 const GENERATION_MASK: usize = !(GENERATION - 1);
 
@@ -50,7 +54,7 @@ pub(crate) struct Notification {
     pub(super) state: AtomicUsize,
     // Used only by the waiter holding `REPLACING`, or the notification
     // holding `WAKING`, each exclusively. Empty unless a waiter is armed in it
-    // or holds `REPLACING`.
+    // or holds `REPLACING`, or a notification holds `WAKING`.
     slot: UnsafeCell<Option<Waker>>,
     // The slot's waker's identity, which its waiter compares with its own
     // without reading the slot. A null vtable means the slot is empty.
@@ -147,6 +151,9 @@ impl Notification {
     }
     // Whether the slot holds a waker which wakes the same task as `waker`. Its
     // armed waiter alone writes it, so only that waiter's answer is stable.
+    // Equal data and vtable are taken to wake the same task, as `will_wake`
+    // and tokio take them: a waiter whose wake went to an equal waker of
+    // another's is woken all the same.
     fn holds(&self, waker: &Waker) -> bool {
         self.slot_data.load(Ordering::Relaxed) == waker.data().cast_mut()
             && ptr::eq(self.slot_vtable.load(Ordering::Relaxed), waker.vtable())
@@ -386,7 +393,7 @@ impl Drop for Listener<'_> {
                     let waker = self.notification.take();
                     self.notification
                         .state
-                        .fetch_and(!REPLACING, Ordering::AcqRel);
+                        .fetch_and(!REPLACING, Ordering::Release);
                     // Dropped after the slot's exclusive use.
                     drop(waker);
                 }

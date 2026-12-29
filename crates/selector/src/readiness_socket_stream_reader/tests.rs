@@ -1022,7 +1022,9 @@ fn a_finished_task_s_waker_is_released_while_its_socket_stays_open() {
         drop(reading);
         drop(reader);
         drop(waker);
-        assert_eq!(task.0.load(Ordering::Relaxed), usize::from(!abandoned));
+        // A spurious would-block can wake a completed read more than once.
+        let wakes = task.0.load(Ordering::Relaxed);
+        assert!(if abandoned { wakes == 0 } else { wakes >= 1 });
         let released = Arc::downgrade(&task);
         drop(task);
         assert!(
