@@ -417,6 +417,98 @@ pub async fn empty_datagrams_are_not_closed<S>(
     writer.close().await.unwrap();
 }
 
+/// How long a read waits for a closed port's refusal. ICMP over loopback arrives at once, so a read still pending after this means no refusal came.
+const REFUSAL: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Why a read waiting for a refusal may see none.
+const NO_REFUSAL: &str = "no refusal arrived within 5 s: another socket may have taken the closed port, or the system's ICMP rate limit may have dropped the refusal";
+
+/// A cancellation that a helper thread cancels `REFUSAL` after this call, or as soon as the returned sender is dropped, after which nothing waits on it.
+fn refusal_deadline() -> (Cancellation, std::sync::mpsc::Sender<()>) {
+    let token = Cancellation::new();
+    let (done, finished) = std::sync::mpsc::channel::<()>();
+    let cancel = token.clone();
+    std::thread::spawn(move || {
+        let _ = finished.recv_timeout(REFUSAL);
+        cancel.cancel();
+    });
+    (token, done)
+}
+
+/// Connect `receiver` to a port that was just closed, on its own address.
+async fn connect_to_a_closed_port<S: SocketLocalAddress + SocketConnect>(
+    scheduler: &S,
+    receiver: &S::Socket,
+) {
+    let local = scheduler.socket_local_address(receiver).unwrap();
+    let closed = {
+        let free = std::net::UdpSocket::bind(SocketAddress::new(local.ip(), 0)).unwrap();
+        free.local_addr().unwrap()
+    };
+    scheduler
+        .socket_connect(receiver, closed, &Cancellation::never())
+        .await
+        .unwrap();
+}
+
+/// The refusal the system reports for a datagram sent to a closed port: `ConnectionRefused`, or `ConnectionReset` on Windows.
+fn refusal() -> io::ErrorKind {
+    #[cfg(windows)]
+    let refusal = io::ErrorKind::ConnectionReset;
+    #[cfg(not(windows))]
+    let refusal = io::ErrorKind::ConnectionRefused;
+    refusal
+}
+
+/// A read into a buffer, pending on a socket connected to a closed port, fails with the refusal the system reports for a datagram sent there: `ConnectionRefused`, or `ConnectionReset` on Windows.
+pub async fn a_pending_read_fails_with_a_closed_peer_port_s_refusal<S>(
+    scheduler: &S,
+    _sender: &S::Socket,
+    receiver: &S::Socket,
+) where
+    S: SocketPacketReading + SocketPacketWriting + SocketLocalAddress + SocketConnect,
+    S::Socket: 'static,
+{
+    let never = Cancellation::never();
+    connect_to_a_closed_port(scheduler, receiver).await;
+    let mut reader = scheduler.socket_packet_reader(receiver).unwrap();
+    let mut writer = scheduler.socket_packet_writer(receiver).unwrap();
+    let mut bytes = [0; 8];
+    {
+        let (deadline, _done) = refusal_deadline();
+        let mut read = pin!(reader.read_into(&mut bytes, &deadline));
+        assert!(poll_once(read.as_mut()).await.is_none());
+        writer.write(b"refused", None, &never).await.unwrap();
+        assert_eq!(read.await.unwrap_err().kind(), refusal(), "{NO_REFUSAL}");
+    }
+    writer.close().await.unwrap();
+    reader.close().await.unwrap();
+}
+
+/// A pooled read, pending on a socket connected to a closed port, fails with the refusal the system reports for a datagram sent there: `ConnectionRefused`, or `ConnectionReset` on Windows.
+pub async fn a_pending_pooled_read_fails_with_a_closed_peer_port_s_refusal<S>(
+    scheduler: &S,
+    _sender: &S::Socket,
+    receiver: &S::Socket,
+) where
+    S: SocketPacketReading + SocketPacketWriting + SocketLocalAddress + SocketConnect,
+    S::Socket: 'static,
+{
+    let never = Cancellation::never();
+    connect_to_a_closed_port(scheduler, receiver).await;
+    let mut reader = scheduler.socket_packet_reader(receiver).unwrap();
+    let mut writer = scheduler.socket_packet_writer(receiver).unwrap();
+    {
+        let (deadline, _done) = refusal_deadline();
+        let mut read = pin!(reader.read(&deadline));
+        assert!(poll_once(read.as_mut()).await.is_none());
+        writer.write(b"refused", None, &never).await.unwrap();
+        assert_eq!(read.await.err().unwrap().kind(), refusal(), "{NO_REFUSAL}");
+    }
+    writer.close().await.unwrap();
+    reader.close().await.unwrap();
+}
+
 /// After a write shutdown, each write form fails with `BrokenPipe` at once, sending nothing.
 pub async fn writes_after_a_write_shutdown_fail_with_broken_pipe<S>(
     scheduler: &S,
@@ -491,6 +583,12 @@ macro_rules! socket_packet_io_tests {
             },
             empty_datagrams_are_not_closed => |scheduler, sender, receiver| {
                 $crate::socket_packet_io::empty_datagrams_are_not_closed(scheduler, sender, receiver).await;
+            },
+            a_pending_read_fails_with_a_closed_peer_port_s_refusal => |scheduler, sender, receiver| {
+                $crate::socket_packet_io::a_pending_read_fails_with_a_closed_peer_port_s_refusal(scheduler, sender, receiver).await;
+            },
+            a_pending_pooled_read_fails_with_a_closed_peer_port_s_refusal => |scheduler, sender, receiver| {
+                $crate::socket_packet_io::a_pending_pooled_read_fails_with_a_closed_peer_port_s_refusal(scheduler, sender, receiver).await;
             },
             writes_after_a_write_shutdown_fail_with_broken_pipe => |scheduler, sender, receiver| {
                 $crate::socket_packet_io::writes_after_a_write_shutdown_fail_with_broken_pipe(scheduler, sender, receiver).await;
