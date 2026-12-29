@@ -5,6 +5,7 @@
 
 pub mod address_resolution;
 pub mod blocking;
+pub mod budget;
 pub mod clock;
 pub mod file;
 pub mod file_advice;
@@ -30,6 +31,7 @@ mod address_resolution_tests;
 mod blocking_admission_tests;
 mod blocking_fixture;
 mod blocking_tests;
+mod budget_tests;
 mod clock_fixture;
 mod clock_tests;
 mod file_advice_fixture;

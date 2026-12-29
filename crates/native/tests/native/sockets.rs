@@ -6,6 +6,7 @@ use base_scheduler::*;
 use base_scheduler_conformance::socket;
 use base_scheduler_native::{NativeOptions, NativeScheduler, NativeSocket, TaskPlacement};
 use futures_lite::future::block_on;
+use std::future::Future;
 
 mod selector_packet_handles {
     use super::*;
@@ -53,19 +54,35 @@ fn run_stream(
     domain: SocketDomain,
     test: impl AsyncFnOnce(&NativeScheduler, &NativeSocket, &NativeSocket) + Send + 'static,
 ) {
-    run_stream_on(scheduler, domain, test);
+    run_stream_on(scheduler, domain, Poller::Foreign, test);
+}
+
+// Who polls a case: another executor's `block_on`, which sets no budget, or the scheduler's own, whose root polls
+// each carry its budget.
+#[derive(Clone, Copy)]
+enum Poller {
+    Foreign,
+    Scheduler,
+}
+
+fn poll_case<F: Future>(scheduler: &NativeScheduler, poller: Poller, case: F) -> F::Output {
+    match poller {
+        Poller::Foreign => block_on(case),
+        Poller::Scheduler => scheduler.block_on(case),
+    }
 }
 
 fn run_stream_on(
     build: fn() -> NativeScheduler,
     domain: SocketDomain,
+    poller: Poller,
     test: impl AsyncFnOnce(&NativeScheduler, &NativeSocket, &NativeSocket) + Send + 'static,
 ) {
     watchdog(move || {
         let scheduler = build();
         let (client, server) = block_on(socket::stream_pair(&scheduler, domain));
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            block_on(test(&scheduler, &client, &server))
+            poll_case(&scheduler, poller, test(&scheduler, &client, &server))
         }));
         block_on(async {
             if result.is_ok() {
@@ -80,16 +97,47 @@ fn run_stream_on(
     });
 }
 
+// The budget suites below poll each case on `block_on`'s root; a worker's task polls carry the budget too, under
+// either placement.
+#[test]
+fn worker_tasks_give_way_after_their_budget() {
+    worker_tasks_give_way(scheduler);
+}
+
+#[test]
+fn exclusive_worker_tasks_give_way_after_their_budget() {
+    worker_tasks_give_way(exclusive_scheduler);
+}
+
+fn worker_tasks_give_way(build: fn() -> NativeScheduler) {
+    watchdog(move || {
+        let scheduler = build();
+        let (client, server) = block_on(socket::stream_pair(&scheduler, SocketDomain::Ipv4));
+        scheduler.scope(async |scope| {
+            let budget = base_scheduler_conformance::budget::due_sleeps(&scheduler);
+            scope.spawn(budget).unwrap().await.unwrap();
+            let budget = base_scheduler_conformance::budget::stream_writes(&scheduler, &client);
+            scope.spawn(budget).unwrap().await.unwrap();
+        });
+        block_on(async {
+            scheduler.socket_close(client).await.unwrap();
+            scheduler.socket_close(server).await.unwrap();
+            scheduler.shutdown().await;
+        });
+    });
+}
+
 fn run_datagram(
     domain: SocketDomain,
     test: impl AsyncFnOnce(&NativeScheduler, &NativeSocket, &NativeSocket) + Send + 'static,
 ) {
-    run_datagram_on(scheduler, domain, test);
+    run_datagram_on(scheduler, domain, Poller::Foreign, test);
 }
 
 fn run_datagram_on(
     build: fn() -> NativeScheduler,
     domain: SocketDomain,
+    poller: Poller,
     test: impl AsyncFnOnce(&NativeScheduler, &NativeSocket, &NativeSocket) + Send + 'static,
 ) {
     watchdog(move || {
@@ -128,7 +176,7 @@ fn run_datagram_on(
             (sender, receiver)
         });
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            block_on(test(&scheduler, &sender, &receiver))
+            poll_case(&scheduler, poller, test(&scheduler, &sender, &receiver))
         }));
         block_on(async {
             if result.is_ok() {
@@ -198,6 +246,32 @@ mod ipv4 {
     mod datagrams {
         use super::*;
         base_scheduler_conformance::socket_datagram_tests!(run: run_datagram_case);
+    }
+    fn run_budget_stream_case(
+        test: impl AsyncFnOnce(&NativeScheduler, &NativeSocket, &NativeSocket) + Send + 'static,
+    ) {
+        run_stream_on(scheduler, SocketDomain::Ipv4, Poller::Scheduler, test);
+    }
+    fn run_budget_datagram_case(
+        test: impl AsyncFnOnce(&NativeScheduler, &NativeSocket, &NativeSocket) + Send + 'static,
+    ) {
+        run_datagram_on(scheduler, SocketDomain::Ipv4, Poller::Scheduler, test);
+    }
+    mod budget_streams {
+        use super::*;
+        base_scheduler_conformance::budget_stream_tests!(run: run_budget_stream_case);
+    }
+    mod budget_timers {
+        use super::*;
+        base_scheduler_conformance::budget_timer_tests!(run: run_budget_stream_case);
+    }
+    mod budget_datagrams {
+        use super::*;
+        base_scheduler_conformance::budget_datagram_tests!(run: run_budget_datagram_case);
+    }
+    mod budget_packet_batches {
+        use super::*;
+        base_scheduler_conformance::budget_packet_batch_tests!(run: run_budget_datagram_case);
     }
 }
 
@@ -399,12 +473,22 @@ mod exclusive {
     fn run_stream_case(
         test: impl AsyncFnOnce(&NativeScheduler, &NativeSocket, &NativeSocket) + Send + 'static,
     ) {
-        run_stream_on(exclusive_scheduler, SocketDomain::Ipv4, test);
+        run_stream_on(
+            exclusive_scheduler,
+            SocketDomain::Ipv4,
+            Poller::Foreign,
+            test,
+        );
     }
     fn run_datagram_case(
         test: impl AsyncFnOnce(&NativeScheduler, &NativeSocket, &NativeSocket) + Send + 'static,
     ) {
-        run_datagram_on(exclusive_scheduler, SocketDomain::Ipv4, test);
+        run_datagram_on(
+            exclusive_scheduler,
+            SocketDomain::Ipv4,
+            Poller::Foreign,
+            test,
+        );
     }
     mod borrowed_scalar {
         use super::*;

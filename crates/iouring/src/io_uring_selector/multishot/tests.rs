@@ -140,6 +140,52 @@ fn empty_datagrams_truncation_and_exhaustion_preserve_message_boundaries() {
 }
 
 #[test]
+fn queued_messages_give_way_when_the_budget_is_spent() {
+    let (selector, mut driver) = pair(2);
+    let socket = block_on(async {
+        let never = Cancellation::never();
+        let socket = selector
+            .socket_open(SocketDomain::Ipv4, SocketType::Datagram, None, &never)
+            .await
+            .unwrap();
+        selector
+            .socket_bind(&socket, "127.0.0.1:0".parse().unwrap(), &never)
+            .await
+            .unwrap();
+        socket
+    });
+    let sender = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    // One message more than a budget, all queued before the first receive.
+    let length = base_scheduler::budget::BUDGET_COUNT as usize + 1;
+    let mut receiving = receiver(&selector, &socket, length as u16, 4);
+    for _ in 0..length {
+        sender.send_to(b"a", socket.local_addr().unwrap()).unwrap();
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while receiving.statistics().messages < length as u64 {
+        driver.turn(Some(Duration::from_millis(1))).unwrap();
+        assert!(std::time::Instant::now() < deadline);
+    }
+    let never = Cancellation::never();
+    let mut context = Context::from_waker(std::task::Waker::noop());
+    let count = base_scheduler::budget::budget(|| {
+        let mut count = 0;
+        while let Poll::Ready(message) = pin!(receiving.receive(&never)).poll(&mut context) {
+            assert_eq!(message.unwrap().unwrap().payload(), b"a");
+            count += 1;
+        }
+        count
+    });
+    assert_eq!(count, length - 1);
+    // Giving way is not waiting: the last message is still queued.
+    let last = block_on(receiving.receive(&never)).unwrap().unwrap();
+    assert_eq!(last.payload(), b"a");
+    drop(last);
+    drive(&mut driver, receiving.close()).unwrap();
+    drain(&selector, &mut driver);
+}
+
+#[test]
 fn shutdown_during_buffer_exhaustion_retires_without_a_transport_error() {
     let (selector, mut driver) = pair(2);
     let (sender, socket) = block_on(base_scheduler_conformance::socket::stream_pair(
