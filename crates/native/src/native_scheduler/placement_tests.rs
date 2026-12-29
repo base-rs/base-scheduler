@@ -658,3 +658,79 @@ fn the_default_selectors_options_choose_the_placement() {
         assert_eq!(NativeExecutorOptions::default().placement, WorkStealing);
     });
 }
+
+// Remote wakes racing a worker going to sleep (`design/worker-progress.md`). Under exclusive placement a wake wakes only the task's own worker, and only that worker looks at its inbox, so no other worker's search would hide a lost wake. A task waits on worker 0 again and again; each time, once it has registered its waker, another thread wakes it after a delay that grows from none to a few microseconds and starts again, sweeping the window in which worker 0 advertises sleep, checks its inbox and waits. Alternate wakes come from the root thread and from a task on worker 1. A lost wake hangs, and fails at the watchdog.
+#[test]
+fn exclusive_remote_wakes_racing_a_worker_going_to_sleep_are_not_lost() {
+    for affine in [false, true] {
+        test_support::run(move || {
+            let (scheduler, _events) = build(2, Exclusive, affine);
+            race(&scheduler, &format!("affine: {affine}"));
+        });
+    }
+    test_support::run(|| {
+        let scheduler = Arc::new(
+            NativeScheduler::with_options(NativeOptions {
+                worker_count: 2,
+                placement: Exclusive,
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        race(&scheduler, "the default selector");
+    });
+}
+
+const RACES: usize = 20_000;
+
+fn race(scheduler: &Arc<NativeScheduler>, configuration: &str) {
+    for iteration in 0..RACES {
+        let fired = Arc::new(AtomicBool::new(false));
+        let slot = Arc::new(Mutex::new(None::<Waker>));
+        let (registered, registration) = mpsc::channel();
+        let own = Arc::clone(scheduler);
+        let task = {
+            let fired = Arc::clone(&fired);
+            let slot = Arc::clone(&slot);
+            scheduler
+                .spawn_on_worker(0, async move {
+                    poll_fn(|context| {
+                        if fired.load(Ordering::Acquire) {
+                            return Poll::Ready(own.current_worker());
+                        }
+                        *slot.lock().unwrap() = Some(context.waker().clone());
+                        let _ = registered.send(());
+                        Poll::Pending
+                    })
+                    .await
+                })
+                .unwrap()
+        };
+        step(format!(
+            "waiting for race {iteration} to register, with {configuration}"
+        ));
+        registration.recv().unwrap();
+        for _ in 0..(iteration % 64) * 16 {
+            std::hint::spin_loop();
+        }
+        fired.store(true, Ordering::Release);
+        let waker = slot.lock().unwrap().take().unwrap();
+        let waking = if iteration % 2 == 0 {
+            waker.wake();
+            None
+        } else {
+            Some(
+                scheduler
+                    .spawn_on_worker(1, async move { waker.wake() })
+                    .unwrap(),
+            )
+        };
+        step(format!("joining race {iteration}, with {configuration}"));
+        assert_eq!(block_on(task).unwrap(), Some(0), "race {iteration}");
+        if let Some(waking) = waking {
+            block_on(waking).unwrap();
+        }
+    }
+    step(format!("shutting down, with {configuration}"));
+    block_on(scheduler.shutdown());
+}
