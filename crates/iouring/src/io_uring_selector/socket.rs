@@ -8,13 +8,38 @@ pub(super) fn retain_socket(socket: &impl SocketSource) -> RegisteredSocket {
     socket.retain_socket()
 }
 
-// O_NONBLOCK sockets can complete with EAGAIN. Retire that attempt before waiting for readiness and retrying on the operation's original ring. No borrowed payload reaches the readiness service.
+/// What an operation's `WouldBlock` completions become in place of readiness waits, asked only on that waiting path.
+pub(super) trait WouldBlock<T> {
+    /// State kept from the operation's first `WouldBlock` on, made only then.
+    type State;
+    /// The state at the operation's first `WouldBlock`.
+    fn begin(&self) -> Self::State;
+    /// A result to complete with instead of waiting, or `None` to wait.
+    fn complete(&self, state: &mut Self::State, socket: &impl SocketSource) -> Option<T>;
+}
+
+/// Every `WouldBlock` completion waits for readiness.
+pub(super) struct Wait;
+
+impl<T> WouldBlock<T> for Wait {
+    type State = ();
+    #[inline(always)]
+    fn begin(&self) {}
+    #[inline(always)]
+    fn complete(&self, _state: &mut (), _socket: &impl SocketSource) -> Option<T> {
+        None
+    }
+}
+
+// O_NONBLOCK sockets can complete with EAGAIN. Retire that attempt before waiting for readiness and retrying on the operation's original ring, unless `would_block` completes the operation instead. No borrowed payload reaches the readiness service.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn retry_operation<B, T, O, F>(
     selector: &IoUringSelector,
     controller: &Arc<Controller>,
     socket: &impl SocketSource,
     mut buffers: B,
     mut operation: O,
+    would_block: impl WouldBlock<T>,
     interest: Interest,
     cancellation: &Cancellation,
 ) -> (io::Result<T>, B)
@@ -23,7 +48,29 @@ where
     O: FnMut(B) -> F,
     F: Future<Output = (io::Result<T>, B)>,
 {
+    // The probe's state, made at the first `WouldBlock`, and whether the next attempt waits first.
+    let mut state = None;
+    let mut wait = false;
     loop {
+        if wait {
+            let state = state.get_or_insert_with(|| would_block.begin());
+            if let Some(result) = would_block.complete(state, socket) {
+                return (Ok(result), buffers);
+            }
+            let (result, returned) = selector
+                .wait_ready_owned(
+                    Arc::clone(controller),
+                    socket,
+                    buffers,
+                    interest,
+                    cancellation,
+                )
+                .await;
+            buffers = returned;
+            if let Err(error) = result {
+                return (Err(error.into()), buffers);
+            }
+        }
         if let Err(error) = cancellation.check() {
             return (
                 Err(io::Error::new(io::ErrorKind::Interrupted, error)),
@@ -33,22 +80,8 @@ where
         let (result, returned) = operation(buffers).await;
         buffers = returned;
         match result {
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                let (result, returned) = selector
-                    .wait_ready_owned(
-                        Arc::clone(controller),
-                        socket,
-                        buffers,
-                        interest,
-                        cancellation,
-                    )
-                    .await;
-                buffers = returned;
-                if let Err(error) = result {
-                    return (Err(error.into()), buffers);
-                }
-            }
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => wait = true,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => wait = false,
             result => return (result, buffers),
         }
     }
@@ -78,6 +111,7 @@ impl IoUringSelector {
                     cancellation,
                 )
             },
+            Wait,
             Interest::Readable,
             cancellation,
         )
@@ -132,6 +166,7 @@ impl IoUringSelector {
                     cancellation,
                 )
             },
+            Wait,
             Interest::Writable,
             cancellation,
         )

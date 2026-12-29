@@ -372,7 +372,7 @@ unsafe fn recv_vectors(
     receive: Receive,
 ) -> io::Result<SocketReceiveResult> {
     // SAFETY: try_init provides address storage and length initialized to capacity. The syscall fills only this storage and the control storage, writes initialized payload within supplied ranges, and retains no pointers after return.
-    let ((bytes, truncated, control_truncated, ecn, segment_size), address) = unsafe {
+    let ((bytes, truncated, control_truncated, ecn, segment_size, closed), address) = unsafe {
         SockAddr::try_init(|address, length| {
             #[cfg(unix)]
             {
@@ -402,16 +402,23 @@ unsafe fn recv_vectors(
                     )
                 };
                 #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
-                let (ecn, segment_size) = {
-                    let _ = receive;
-                    (None, None)
-                };
+                let (ecn, segment_size) = (None, None);
+                // Linux and Android report a read shutdown as `WouldBlock`, which `ShutdownProbe` resolves; Apple systems and FreeBSD return an empty receive from no sender, as an empty datagram from an unnamed sender also is, which only a socket that names every sender rules out. Other systems keep their own behaviour.
+                #[cfg(any(target_vendor = "apple", target_os = "freebsd"))]
+                let closed = receive == Receive::Packet
+                    && bytes == 0
+                    && header.msg_namelen == 0
+                    && reads_shut_down(socket)
+                    && names_every_sender(socket);
+                #[cfg(not(any(target_vendor = "apple", target_os = "freebsd")))]
+                let (closed, _) = (false, receive);
                 Ok((
                     bytes,
                     header.msg_flags & libc::MSG_TRUNC != 0,
                     control_truncated,
                     ecn,
                     segment_size,
+                    closed,
                 ))
             }
             #[cfg(windows)]
@@ -429,11 +436,17 @@ unsafe fn recv_vectors(
                     ptr::null_mut(),
                     None,
                 );
-                let _ = receive;
                 match result_count(result as isize) {
-                    Ok(_) => Ok((bytes as usize, false, false, None, None)),
+                    Ok(_) => Ok((bytes as usize, false, false, None, None, false)),
                     Err(error) if error.raw_os_error() == Some(WSAEMSGSIZE) => {
-                        Ok((bytes as usize, true, false, None, None))
+                        Ok((bytes as usize, true, false, None, None, false))
+                    }
+                    // Windows refuses every receive after a read shutdown, even of datagrams it has queued.
+                    Err(error)
+                        if receive == Receive::Packet
+                            && error.raw_os_error() == Some(WSAESHUTDOWN) =>
+                    {
+                        Ok((0, false, false, None, None, true))
                     }
                     Err(error) => Err(error),
                 }
@@ -447,7 +460,128 @@ unsafe fn recv_vectors(
         control_truncated,
         ecn,
         segment_size,
+        closed,
     })
+}
+
+/// What a packet receive returns in place of a `WouldBlock` that found the socket's reads shut down.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(crate) trait Closed {
+    fn closed() -> Self;
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+impl Closed for SocketReceiveResult {
+    fn closed() -> Self {
+        SocketReceiveResult {
+            closed: true,
+            ..SocketReceiveResult::default()
+        }
+    }
+}
+
+/// A batch receive's count of messages.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+impl Closed for usize {
+    fn closed() -> Self {
+        0
+    }
+}
+
+/// Whether the socket's reads are shut down, from a zero-timeout `poll`: Linux, Android and FreeBSD report `POLLRDHUP`, and Apple systems, whose `poll` derives its events from kqueue, `POLLHUP` for a read filter's `EV_EOF`. A failed `poll` reports reads open, so the receive waits as it otherwise would.
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "freebsd",
+    target_vendor = "apple"
+))]
+pub(crate) fn reads_shut_down(socket: &Socket) -> bool {
+    #[cfg(not(target_vendor = "apple"))]
+    const HANGUP: libc::c_short = libc::POLLRDHUP;
+    #[cfg(target_vendor = "apple")]
+    const HANGUP: libc::c_short = libc::POLLHUP;
+    let mut descriptor = libc::pollfd {
+        fd: socket.as_raw_fd(),
+        events: libc::POLLIN | HANGUP,
+        revents: 0,
+    };
+    // SAFETY: One initialized pollfd, retained through a zero-timeout poll; no pointer is retained.
+    let result = unsafe { libc::poll(&mut descriptor, 1, 0) };
+    result > 0 && descriptor.revents & HANGUP != 0
+}
+
+/// Whether every datagram the socket receives names its sender, so that an empty receive from no sender can only be the end of input: true of IPv4 and IPv6 datagram and raw sockets, whose protocols all report the source address. Others, such as an imported Unix domain socket, can deliver an empty datagram from an unnamed sender.
+#[cfg(any(target_vendor = "apple", target_os = "freebsd"))]
+fn names_every_sender(socket: &Socket) -> bool {
+    matches!(
+        socket.r#type().map(libc::c_int::from),
+        Ok(libc::SOCK_DGRAM | libc::SOCK_RAW)
+    )
+        && matches!(
+            socket.local_addr().map(|address| i32::from(address.family())),
+            Ok(libc::AF_INET | libc::AF_INET6)
+        )
+}
+
+/// Completes a packet receive as closed once the socket's reads are shut down. On Linux and Android such a receive returns `WouldBlock` with nothing queued while readiness keeps reporting the socket readable, so its wait would wake at once, every time. An operation's first `WouldBlock` is taken at its word; a later one means a wake found no datagram, and only then does [`reads_shut_down`] ask the system. Other systems report the shutdown in the receive itself.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ShutdownProbe {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    woken: bool,
+    /// It found the reads shut down, which no later event undoes, so a `WouldBlock` since then has nothing left that was queued at the shutdown.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    shut: bool,
+}
+
+impl ShutdownProbe {
+    /// A probe for an operation that has already waited, so that its next `WouldBlock` asks.
+    pub(crate) fn woken() -> Self {
+        Self {
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            woken: true,
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            shut: false,
+        }
+    }
+
+    /// Pass `result` on, or `T::closed()` in place of a `WouldBlock` once the socket's reads are found shut down. A datagram can arrive between a `WouldBlock` and the `poll` that follows it, before a concurrent shutdown that the `poll` sees, and Linux still delivers it, so the `WouldBlock` that finds the shutdown stands, and the operation's next attempt, which the scheduler makes at once while read closure stays reported, decides: a datagram, or a `WouldBlock` that leaves nothing queued at the shutdown. A probe of a receive that succeeds costs no more than the test of its result.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[inline]
+    pub(crate) fn check<T: Closed>(
+        &mut self,
+        socket: &Socket,
+        result: io::Result<T>,
+    ) -> io::Result<T> {
+        if let Err(error) = result {
+            return match self.failed(socket, error) {
+                Ok(()) => Ok(T::closed()),
+                Err(error) => Err(error),
+            };
+        }
+        result
+    }
+
+    /// Pass `result` on: other systems report a read shutdown in the receive itself.
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    #[inline]
+    pub(crate) fn check<T>(&mut self, socket: &Socket, result: io::Result<T>) -> io::Result<T> {
+        let _ = socket;
+        result
+    }
+
+    /// `Ok` for a `WouldBlock` once the socket's reads are found shut down, else the error, remembering a shutdown that this `WouldBlock` finds. Out of line, so that a receive which succeeds pays for no more than the test of its result.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cold]
+    #[inline(never)]
+    fn failed(&mut self, socket: &Socket, error: io::Error) -> io::Result<()> {
+        if error.kind() == io::ErrorKind::WouldBlock {
+            if self.shut {
+                return Ok(());
+            }
+            self.shut = std::mem::replace(&mut self.woken, true) && reads_shut_down(socket);
+        }
+        Err(error)
+    }
 }
 
 #[cfg(unix)]

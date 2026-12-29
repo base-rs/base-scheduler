@@ -129,6 +129,7 @@ impl SocketStreamReader for Reader<'_> {
                 control_truncated: false,
                 ecn: None,
                 segment_size: None,
+                closed: false,
             }),
             buffers,
         )

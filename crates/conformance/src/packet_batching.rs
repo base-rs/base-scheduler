@@ -8,6 +8,7 @@ use base_scheduler::*;
 use futures_lite::future::poll_once;
 use std::{
     io::{self, IoSliceMut},
+    net::Shutdown,
     pin::pin,
 };
 
@@ -543,6 +544,119 @@ where
     assert_eq!((filled, &slot[..results[0].bytes]), (1, &b"next"[..]));
     writer.close().await.unwrap();
     reader.close().await.unwrap();
+}
+
+/// Connect the fixture's receiver to its sender, as systems require before a shutdown, and shut down its reads.
+async fn shut_down_reads<F: PacketBatchFixture>(fixture: &F)
+where
+    F::Scheduler: SocketConnect + SocketShutdown,
+{
+    connect_receiver(fixture).await;
+    fixture
+        .scheduler()
+        .socket_shutdown(fixture.receiver(), Shutdown::Read)
+        .await
+        .unwrap();
+}
+
+async fn connect_receiver<F: PacketBatchFixture>(fixture: &F)
+where
+    F::Scheduler: SocketConnect,
+{
+    fixture
+        .scheduler()
+        .socket_connect(fixture.receiver(), fixture.sender_address(), &never())
+        .await
+        .unwrap();
+}
+
+/// After a read shutdown, a batch read completes at once with no slots filled, as do later ones.
+pub async fn reads_return_zero_after_a_read_shutdown<F: PacketBatchFixture>(fixture: &F)
+where
+    F::Scheduler: SocketConnect + SocketShutdown,
+    <F::Scheduler as SocketOperation>::Socket: 'static,
+{
+    shut_down_reads(fixture).await;
+    let mut reader = fixture
+        .scheduler()
+        .socket_packet_batch_reader(fixture.receiver(), 2)
+        .unwrap();
+    let (mut first, mut second) = ([0; 8], [0; 8]);
+    let mut results = [ReceivedPacketBatch::default(); 2];
+    for _ in 0..2 {
+        let filled = reader
+            .read_batches(
+                &mut [IoSliceMut::new(&mut first), IoSliceMut::new(&mut second)],
+                &mut results,
+                &never(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(filled, 0);
+    }
+    reader.close().await.unwrap();
+}
+
+/// A batch read pending when the socket's reads shut down completes with no slots filled. Windows reports the shutdown to no read already waiting, so this case is not built there.
+#[cfg(not(windows))]
+pub async fn a_pending_read_returns_zero_at_a_read_shutdown<F: PacketBatchFixture>(fixture: &F)
+where
+    F::Scheduler: SocketConnect + SocketShutdown,
+    <F::Scheduler as SocketOperation>::Socket: 'static,
+{
+    connect_receiver(fixture).await;
+    let scheduler = fixture.scheduler();
+    let mut reader = scheduler
+        .socket_packet_batch_reader(fixture.receiver(), 1)
+        .unwrap();
+    let mut slot = [0; 8];
+    let mut results = [ReceivedPacketBatch::default()];
+    let never = never();
+    {
+        let mut slots = [IoSliceMut::new(&mut slot)];
+        let mut reading = pin!(reader.read_batches(&mut slots, &mut results, &never));
+        assert!(
+            poll_once(&mut reading).await.is_none(),
+            "a read on a quiet socket completed"
+        );
+        scheduler
+            .socket_shutdown(fixture.receiver(), Shutdown::Read)
+            .await
+            .unwrap();
+        assert_eq!(reading.await.unwrap(), 0);
+    }
+    reader.close().await.unwrap();
+}
+
+/// After a write shutdown, a batch write fails with `BrokenPipe` at once, sending nothing.
+pub async fn writes_after_a_write_shutdown_fail_with_broken_pipe<F: PacketBatchFixture>(fixture: &F)
+where
+    F::Scheduler: SocketConnect + SocketShutdown,
+    <F::Scheduler as SocketOperation>::Socket: 'static,
+{
+    let scheduler = fixture.scheduler();
+    scheduler
+        .socket_connect(fixture.sender(), fixture.destination(), &never())
+        .await
+        .unwrap();
+    scheduler
+        .socket_shutdown(fixture.sender(), Shutdown::Write)
+        .await
+        .unwrap();
+    let mut writer = scheduler
+        .socket_packet_batch_writer(fixture.sender(), 4)
+        .unwrap();
+    let payload = [0; 32];
+    for batch in [
+        PacketBatch::datagram(b"after", None),
+        PacketBatch::new(&payload, 8, None),
+    ] {
+        rejected(
+            writer.write_batches(&[batch], &never()).await,
+            io::ErrorKind::BrokenPipe,
+        );
+    }
+    writer.close().await.unwrap();
 }
 
 /// Transfers with a cancelled cancellation return `Cancelled` before sending or receiving anything; closed handles refuse transfers with `BrokenPipe`, and close may be repeated.

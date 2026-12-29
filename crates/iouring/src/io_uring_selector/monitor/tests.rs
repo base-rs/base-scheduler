@@ -1579,6 +1579,7 @@ fn datagram_boundaries_including_empty_messages_reuse_one_registration() {
                 &mut buffers,
                 SocketReceiveFlags::default(),
                 crate::retained_socket::Receive::Packet,
+                crate::retained_socket::ShutdownProbe::default(),
                 &never,
             ));
             assert!(receive.as_mut().poll(&mut context).is_pending());
@@ -2325,4 +2326,36 @@ fn broad_tcp_wake_hints_are_not_urgent_and_closure_remains_sticky() {
     registration.clear_readiness(registration.readiness.load(Ordering::Acquire));
     registration.notify(libc::POLLIN as i32);
     assert_ne!(registration.readiness.load(Ordering::Acquire) & URGENT, 0);
+}
+
+// Read closure set before an operation, as a `POLLERR` leaves it, spends the
+// retries before the first wait; the wake that a read shutdown then brings
+// must still give the `ShutdownProbe` the `WouldBlock` that finds the
+// shutdown and the one that reports it.
+#[test]
+fn each_wait_grants_a_retry_on_read_closure() {
+    let (selector, driver) = IoUringSelector::new(options()).unwrap();
+    let worker = driver.enter();
+    let waker = worker.waker();
+    let mut context = Context::from_waker(&waker);
+    let (socket, _peer) = sockets(&selector);
+    let mut monitor = selector.socket_monitor(&socket, Interest::Readable);
+    let inspect = monitor.retained();
+    inspect.registration().notify(libc::POLLERR as i32);
+    let attempts = AtomicUsize::new(0);
+    let never = Cancellation::never();
+    {
+        let mut read = pin!(
+            selector.monitor_io(&mut monitor, Interest::Readable, &never, |_| {
+                attempts.fetch_add(1, Ordering::Relaxed);
+                Err::<(), _>(io::ErrorKind::WouldBlock.into())
+            })
+        );
+        assert!(read.as_mut().poll(&mut context).is_pending());
+        assert_eq!(attempts.load(Ordering::Relaxed), 3);
+        assert!(read.as_mut().poll(&mut context).is_pending());
+        assert_eq!(attempts.load(Ordering::Relaxed), 5);
+    }
+    drop(monitor);
+    drop(worker);
 }

@@ -98,6 +98,7 @@ fn portable_metadata_and_empty_payloads_use_the_same_message_contract() {
                 control_truncated: false,
                 ecn: address.map(|_| base_scheduler::Ecn::Ect0),
                 segment_size: address.map(|_| 1200),
+                closed: false,
             },
             payload,
         ));

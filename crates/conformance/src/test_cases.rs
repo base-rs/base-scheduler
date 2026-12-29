@@ -5,8 +5,9 @@
 #[doc(hidden)]
 #[macro_export]
 macro_rules! __conformance_test_cases {
-    ($run:path; $($name:ident => |$($argument:ident),+| $body:block),+ $(,)?) => {
+    ($run:path; $($(#[$attribute:meta])* $name:ident => |$($argument:ident),+| $body:block),+ $(,)?) => {
         $(
+            $(#[$attribute])*
             #[test]
             fn $name() {
                 $run(async |$($argument),+| $body);

@@ -2,6 +2,7 @@
 // Copyright, 2026, by Samuel Williams.
 
 use crate::socket_batch_io::{self, BatchReceiver};
+use crate::socket_io::ShutdownProbe;
 use crate::{Interest, TokioScheduler, TokioSocket};
 use base_scheduler::{
     Cancellation, OperationResult, ReceivedPacketBatch, SocketPacketBatchReader, SocketType,
@@ -54,9 +55,11 @@ impl SocketPacketBatchReader for TokioSocketPacketBatchReader<'_> {
             return Ok(0);
         }
         let receiver = &mut self.receiver;
+        let mut probe = ShutdownProbe::default();
         self.scheduler
             .socket_io_eager(&self.socket, Interest::Readable, cancellation, |socket| {
-                receiver.receive(socket, slots, results)
+                let result = receiver.receive(socket, slots, results);
+                probe.check(socket, result)
             })
             .await
     }

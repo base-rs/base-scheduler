@@ -18,6 +18,10 @@ macro_rules! socket_tests {
             shutdown_and_eof => |scheduler, sender, receiver| {
                 $crate::socket::shutdown(scheduler, sender, receiver).await;
             },
+            reads_after_a_read_shutdown_end_the_stream => |scheduler, sender, receiver| {
+                let _ = sender;
+                $crate::socket::reads_after_a_read_shutdown_end_the_stream(scheduler, receiver).await;
+            },
             pending_read_cancellation => |scheduler, sender, receiver| {
                 let _ = sender;
                 $crate::socket::pending_read_cancellation(scheduler, receiver).await;

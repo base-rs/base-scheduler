@@ -11,7 +11,7 @@ use crate::{Ecn, IoBuf, SocketAddressView};
 /// use base_scheduler::{OwnedSocketReceiveMessage, SocketAddressView, SocketReceiveMessage, SocketReceiveResult};
 /// let message = OwnedSocketReceiveMessage::new(SocketReceiveResult {
 ///     bytes: 1, address: Some("127.0.0.1:1234".parse().unwrap()),
-///     truncated: false, control_truncated: false, ecn: None, segment_size: None,
+///     truncated: false, control_truncated: false, ecn: None, segment_size: None, closed: false,
 /// }, vec![0]);
 /// let address = message.address().unwrap();
 /// let payload = message.into_payload();

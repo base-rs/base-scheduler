@@ -140,3 +140,67 @@ fn oversized_native_messages_are_rejected_before_accessing_payload_pages() {
     drop(retained);
     block_on(selector.socket_close(socket)).unwrap();
 }
+
+#[test]
+fn a_datagram_queued_before_the_probe_finds_the_shutdown_is_received() {
+    let peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let receiver = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    receiver.connect(peer.local_addr().unwrap()).unwrap();
+    peer.send_to(b"late", receiver.local_addr().unwrap())
+        .unwrap();
+    let socket = registered(receiver);
+    socket.get_ref().shutdown(std::net::Shutdown::Read).unwrap();
+    let mut bytes = [0; 8];
+    let mut probe = ShutdownProbe::woken();
+    // A `WouldBlock` from before the datagram arrived finds the shutdown, and stands.
+    let error = probe
+        .check(&socket, Err(io::ErrorKind::WouldBlock.into()), closed)
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+    let result = probe
+        .check(
+            &socket,
+            recvmsg(
+                &socket,
+                &mut [IoSliceMut::new(&mut bytes)],
+                SocketReceiveFlags::default(),
+                Receive::Packet,
+            ),
+            closed,
+        )
+        .unwrap();
+    assert_eq!((result.bytes, result.closed), (4, false));
+    assert_eq!(&bytes[..4], b"late");
+}
+
+#[test]
+fn a_would_block_after_the_probe_finds_the_shutdown_is_closed() {
+    let peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let receiver = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    receiver.connect(peer.local_addr().unwrap()).unwrap();
+    let socket = registered(receiver);
+    socket.get_ref().shutdown(std::net::Shutdown::Read).unwrap();
+    let mut probe = ShutdownProbe::woken();
+    let _ = probe.check(&socket, Err(io::ErrorKind::WouldBlock.into()), closed);
+    assert!(
+        probe
+            .check(&socket, Err(io::ErrorKind::WouldBlock.into()), closed)
+            .unwrap()
+            .closed
+    );
+}
+
+#[test]
+fn an_error_other_than_would_block_passes_through_the_probe() {
+    let receiver = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let socket = registered(receiver);
+    let mut probe = ShutdownProbe::woken();
+    let error = probe
+        .check(
+            &socket,
+            Err(io::ErrorKind::ConnectionRefused.into()),
+            closed,
+        )
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::ConnectionRefused);
+}

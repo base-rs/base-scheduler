@@ -16,13 +16,13 @@ pub trait SocketPacketReader: Send {
     /// The owned message returned by [`read`](Self::read), whose payload is pooled receive storage.
     type Message: SocketReceiveMessageMut<Payload = OwnedBuffer>;
 
-    /// Receive independently owned storage. `None` means the reader has been closed. Retained messages remain valid after subsequent reads, pool replacement, and close. Pool exhaustion waits with cancellation.
+    /// Receive independently owned storage. `None` means the reader has been closed, or the socket's reads are shut down, as `SocketReceiveResult::closed` describes; an empty datagram is `Some`. Retained messages remain valid after subsequent reads, pool replacement, and close. Pool exhaustion waits with cancellation.
     fn read(
         &mut self,
         cancellation: &Cancellation,
     ) -> impl Future<Output = OperationResult<Option<Self::Message>>> + Send;
 
-    /// Receive one packet into reused borrowed storage. A short buffer truncates that packet; no subsequent read recovers its discarded suffix. An empty packet returns zero bytes successfully.
+    /// Receive one packet into reused borrowed storage. A short buffer truncates that packet; no subsequent read recovers its discarded suffix. An empty packet returns zero bytes successfully; once the socket's reads are shut down, reads return zero bytes with `closed` set, here and in every other form that returns a `SocketReceiveResult`.
     fn read_into(
         &mut self,
         buffer: &mut [u8],

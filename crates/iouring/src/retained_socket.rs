@@ -133,6 +133,7 @@ pub(crate) fn recvmsg(
         control_truncated,
         ecn: ecn::parse(&control.0[..control_length], control_truncated),
         segment_size: ecn::segment_size(&control.0[..control_length]),
+        closed: false,
     })
 }
 /// Send every given vector. A stream writer passes only its window ([`vectors::stream_slices`]), while `recvmsg` applies the window itself for a stream receive.
@@ -195,6 +196,100 @@ fn send_flags(flags: SocketSendFlags) -> i32 {
 fn recv_flags(flags: SocketReceiveFlags) -> i32 {
     if flags.peek { libc::MSG_PEEK } else { 0 }
 }
+/// The result of a packet receive that found the socket's reads shut down.
+pub(crate) fn closed() -> SocketReceiveResult {
+    SocketReceiveResult {
+        closed: true,
+        ..SocketReceiveResult::default()
+    }
+}
+
+/// Whether the socket's reads are shut down, from a zero-timeout `poll` reporting `POLLRDHUP`. A failed `poll` reports reads open, so the receive waits as it otherwise would.
+pub(crate) fn reads_shut_down(socket: &impl AsRawFd) -> bool {
+    let mut descriptor = libc::pollfd {
+        fd: socket.as_raw_fd(),
+        events: libc::POLLIN | libc::POLLRDHUP,
+        revents: 0,
+    };
+    // SAFETY: One initialized pollfd, retained through a zero-timeout poll; no pointer is retained.
+    let result = unsafe { libc::poll(&mut descriptor, 1, 0) };
+    result > 0 && descriptor.revents & libc::POLLRDHUP != 0
+}
+
+/// Whether every datagram the socket receives names its sender, so that an empty receive from no sender can only be the end of input: true of IPv4 and IPv6 datagram and raw sockets, whose protocols (UDP, UDP-Lite, ping, L2TP and raw IP) all report the source address. Others, such as an imported Unix domain socket or DCCP, can deliver an empty datagram from an unnamed sender.
+pub(crate) fn names_every_sender(socket: &impl AsRawFd) -> bool {
+    let option = |name| {
+        let mut value: libc::c_int = 0;
+        let mut length = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        // SAFETY: One initialized integer and its length, retained through the call; no pointer is retained.
+        let result = unsafe {
+            libc::getsockopt(
+                socket.as_raw_fd(),
+                libc::SOL_SOCKET,
+                name,
+                (&raw mut value).cast(),
+                &mut length,
+            )
+        };
+        (result == 0).then_some(value)
+    };
+    matches!(
+        option(libc::SO_TYPE),
+        Some(libc::SOCK_DGRAM | libc::SOCK_RAW)
+    ) && matches!(
+        option(libc::SO_DOMAIN),
+        Some(libc::AF_INET | libc::AF_INET6)
+    )
+}
+
+/// Completes a packet receive as closed once the socket's reads are shut down: such a receive returns `WouldBlock` with nothing queued while readiness keeps reporting the socket readable. An operation's first `WouldBlock` is taken at its word; a later one means a wake found no datagram, and only then does [`reads_shut_down`] ask the system.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ShutdownProbe {
+    woken: bool,
+    /// It found the reads shut down, which no later event undoes, so a `WouldBlock` since then has nothing left that was queued at the shutdown.
+    shut: bool,
+}
+
+impl ShutdownProbe {
+    /// A probe for an operation that has already waited, so that its next `WouldBlock` asks.
+    pub(crate) fn woken() -> Self {
+        Self {
+            woken: true,
+            shut: false,
+        }
+    }
+
+    /// Pass `result` on, or `closed()` in place of a `WouldBlock` once the socket's reads are found shut down. A datagram can arrive between a `WouldBlock` and the `poll` that follows it, before a concurrent shutdown that the `poll` sees, and Linux still delivers it, so the `WouldBlock` that finds the shutdown stands, and the operation's next attempt, which the scheduler makes at once while read closure stays reported, decides: a datagram, or a `WouldBlock` that leaves nothing queued at the shutdown. A probe of a receive that succeeds costs no more than the test of its result.
+    #[inline]
+    pub(crate) fn check<T>(
+        &mut self,
+        socket: &impl AsRawFd,
+        result: io::Result<T>,
+        closed: impl FnOnce() -> T,
+    ) -> io::Result<T> {
+        match result {
+            Ok(value) => Ok(value),
+            Err(error) => match self.failed(socket.as_raw_fd(), error) {
+                Ok(()) => Ok(closed()),
+                Err(error) => Err(error),
+            },
+        }
+    }
+
+    /// `Ok` for a `WouldBlock` once the socket's reads are found shut down, else the error, remembering a shutdown that this `WouldBlock` finds. Out of line, so that a receive which succeeds pays for no more than the test of its result.
+    #[cold]
+    #[inline(never)]
+    fn failed(&mut self, socket: std::os::fd::RawFd, error: io::Error) -> io::Result<()> {
+        if error.kind() == io::ErrorKind::WouldBlock {
+            if self.shut {
+                return Ok(());
+            }
+            self.shut = std::mem::replace(&mut self.woken, true) && reads_shut_down(&socket);
+        }
+        Err(error)
+    }
+}
+
 #[inline]
 fn result_count(result: isize) -> io::Result<usize> {
     if result >= 0 {

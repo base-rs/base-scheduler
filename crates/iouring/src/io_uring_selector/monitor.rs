@@ -254,6 +254,7 @@ impl IoUringSelector {
         let mut route = None;
         let mut wait = Wait::new(registration);
         let mut cancelled = pin!(cancellation.cancelled());
+        let mut retries = 0;
         poll_fn(|context| {
             loop {
                 cancellation.check()?;
@@ -263,11 +264,21 @@ impl IoUringSelector {
                 match operation(state.socket()) {
                     Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                         registration.clear_readiness(readiness);
+                        // Read closure is reported once and stays set. A packet receive whose reads are shut down returns `WouldBlock`, and would then park for good, so it is retried twice before its first wait and once after each wait: its `ShutdownProbe` finds the shutdown at one `WouldBlock` and reports it closed at the next. Retries spent before the shutdown, on closure set earlier, such as by a `POLLERR`, must not leave the wake that the shutdown brings without one. Any other operation parks after those retries.
+                        if interest == Interest::Readable
+                            && readiness & READ_CLOSED != 0
+                            && retries < 2
+                        {
+                            retries += 1;
+                            continue;
+                        }
                         // Retain the original route until this operation completes. A wake retries the syscall before touching readiness bookkeeping.
                         let controller = route.get_or_insert_with(|| self.route_ref());
                         if cancelled.as_mut().poll(context).is_ready() {
                             return Poll::Ready(Err(base_scheduler::Cancelled.into()));
                         }
+                        // Set before the wait, since a wake polls again from the top of the loop.
+                        retries = 1;
                         std::task::ready!(
                             self.poll_monitor_wait(monitor, controller, &mut wait, context)
                         )?;
@@ -412,10 +423,17 @@ impl IoUringSelector {
         buffers: &mut [std::io::IoSliceMut<'_>],
         flags: SocketReceiveFlags,
         receive: crate::retained_socket::Receive,
+        mut probe: crate::retained_socket::ShutdownProbe,
         cancellation: &Cancellation,
     ) -> OperationResult<SocketReceiveResult> {
         self.monitor_io(monitor, Interest::Readable, cancellation, |socket| {
-            crate::retained_socket::recvmsg(socket, buffers, flags, receive)
+            let result = crate::retained_socket::recvmsg(socket, buffers, flags, receive);
+            match receive {
+                crate::retained_socket::Receive::Packet => {
+                    probe.check(socket, result, crate::retained_socket::closed)
+                }
+                crate::retained_socket::Receive::Stream => result,
+            }
         })
         .await
     }

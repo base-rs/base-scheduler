@@ -298,6 +298,7 @@ impl<const SUPPORT_OOB: bool> SocketStreamReader for TokioSocketStreamReader<'_,
                     buffers,
                     flags,
                     crate::socket_io::Receive::Stream,
+                    crate::socket_io::ShutdownProbe::default(),
                     cancellation,
                 )
                 .await;
