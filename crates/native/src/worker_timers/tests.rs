@@ -32,8 +32,17 @@ impl ClockFixture for NativeScheduler {
 }
 
 fn run(test: impl AsyncFnOnce(&NativeScheduler) + Send + 'static) {
+    run_on(test_support::scheduler, test);
+}
+fn run_exclusive(test: impl AsyncFnOnce(&NativeScheduler) + Send + 'static) {
+    run_on(test_support::exclusive_scheduler, test);
+}
+fn run_on(
+    build: fn() -> NativeScheduler,
+    test: impl AsyncFnOnce(&NativeScheduler) + Send + 'static,
+) {
     test_support::run(move || {
-        let scheduler = test_support::scheduler();
+        let scheduler = build();
         *scheduler.tasks.shared.paused.lock().unwrap() = Some(Instant::now());
         let result =
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| block_on(test(&scheduler))));
@@ -46,6 +55,10 @@ fn run(test: impl AsyncFnOnce(&NativeScheduler) + Send + 'static) {
 
 mod conformance {
     base_scheduler_conformance::clock_tests!(run: super::run);
+}
+// The same, under exclusive placement (`design/exclusive-placement.md`, requirement 5).
+mod exclusive_conformance {
+    base_scheduler_conformance::clock_tests!(run: super::run_exclusive);
 }
 
 mod worker_conformance {

@@ -1,10 +1,12 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
+use crate::TaskPlacement;
+
 /// Independent limits for executor workers, blocking operations, and timers. Cleanup has its own worker and bounded queue.
 #[derive(Clone, Copy, Debug)]
 pub struct NativeOptions {
-    /// Number of work-stealing task workers. Must be nonzero.
+    /// Number of task workers. Must be nonzero.
     pub worker_count: usize,
     /// Number of threads that run blocking operations, started together on first blocking use. Must be nonzero.
     pub blocking_operation_thread_count: usize,
@@ -12,8 +14,10 @@ pub struct NativeOptions {
     pub blocking_operation_queue_length_limit: usize,
     /// Reserve at least this many simultaneous timer registrations per worker. Must be nonzero. A full owning queue returns `WouldBlock`; spare capacity on other workers is not borrowed.
     pub timer_capacity: usize,
-    /// Rescue timers, and tasks queued on an affine selector worker, stranded behind a stuck worker; see `NativeExecutorOptions::stall_rescue`. Enabled by default.
+    /// Rescue timers stranded behind a stuck worker, and under `TaskPlacement::WorkStealing` tasks queued on an affine selector worker; see `NativeExecutorOptions::stall_rescue`. Enabled by default.
     pub stall_rescue: bool,
+    /// Whether tasks may move to idle workers; see `NativeExecutorOptions::placement`. `TaskPlacement::WorkStealing` by default.
+    pub placement: TaskPlacement,
 }
 impl Default for NativeOptions {
     fn default() -> Self {
@@ -23,6 +27,7 @@ impl Default for NativeOptions {
             blocking_operation_queue_length_limit: 64,
             timer_capacity: 1024,
             stall_rescue: true,
+            placement: TaskPlacement::WorkStealing,
         }
     }
 }

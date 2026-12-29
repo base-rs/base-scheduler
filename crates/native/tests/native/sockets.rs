@@ -4,7 +4,7 @@
 use crate::support::watchdog;
 use base_scheduler::*;
 use base_scheduler_conformance::socket;
-use base_scheduler_native::{NativeOptions, NativeScheduler, NativeSocket};
+use base_scheduler_native::{NativeOptions, NativeScheduler, NativeSocket, TaskPlacement};
 use futures_lite::future::block_on;
 
 mod selector_packet_handles {
@@ -38,12 +38,31 @@ fn scheduler() -> NativeScheduler {
     .unwrap()
 }
 
+// Four workers under exclusive placement, so that a socket's operations and their wakes cross workers that take nothing from each other (`design/exclusive-placement.md`, requirement 5).
+fn exclusive_scheduler() -> NativeScheduler {
+    NativeScheduler::with_options(NativeOptions {
+        worker_count: 4,
+        blocking_operation_thread_count: 1,
+        placement: TaskPlacement::Exclusive,
+        ..Default::default()
+    })
+    .unwrap()
+}
+
 fn run_stream(
     domain: SocketDomain,
     test: impl AsyncFnOnce(&NativeScheduler, &NativeSocket, &NativeSocket) + Send + 'static,
 ) {
+    run_stream_on(scheduler, domain, test);
+}
+
+fn run_stream_on(
+    build: fn() -> NativeScheduler,
+    domain: SocketDomain,
+    test: impl AsyncFnOnce(&NativeScheduler, &NativeSocket, &NativeSocket) + Send + 'static,
+) {
     watchdog(move || {
-        let scheduler = scheduler();
+        let scheduler = build();
         let (client, server) = block_on(socket::stream_pair(&scheduler, domain));
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             block_on(test(&scheduler, &client, &server))
@@ -65,8 +84,16 @@ fn run_datagram(
     domain: SocketDomain,
     test: impl AsyncFnOnce(&NativeScheduler, &NativeSocket, &NativeSocket) + Send + 'static,
 ) {
+    run_datagram_on(scheduler, domain, test);
+}
+
+fn run_datagram_on(
+    build: fn() -> NativeScheduler,
+    domain: SocketDomain,
+    test: impl AsyncFnOnce(&NativeScheduler, &NativeSocket, &NativeSocket) + Send + 'static,
+) {
     watchdog(move || {
-        let scheduler = scheduler();
+        let scheduler = build();
         let never = Cancellation::never();
         let local: SocketAddress = match domain {
             SocketDomain::Ipv4 => "127.0.0.1:0",
@@ -365,4 +392,34 @@ fn long_scatters_read_a_prefix_and_keep_readiness_after_filling_their_window() {
         )
         .await;
     });
+}
+
+mod exclusive {
+    use super::*;
+    fn run_stream_case(
+        test: impl AsyncFnOnce(&NativeScheduler, &NativeSocket, &NativeSocket) + Send + 'static,
+    ) {
+        run_stream_on(exclusive_scheduler, SocketDomain::Ipv4, test);
+    }
+    fn run_datagram_case(
+        test: impl AsyncFnOnce(&NativeScheduler, &NativeSocket, &NativeSocket) + Send + 'static,
+    ) {
+        run_datagram_on(exclusive_scheduler, SocketDomain::Ipv4, test);
+    }
+    mod borrowed_scalar {
+        use super::*;
+        base_scheduler_conformance::socket_poll_tests!(run: run_stream_case);
+    }
+    mod scalar {
+        use super::*;
+        base_scheduler_conformance::socket_tests!(run: run_stream_case);
+    }
+    mod messages {
+        use super::*;
+        base_scheduler_conformance::socket_message_tests!(run: run_stream_case);
+    }
+    mod datagrams {
+        use super::*;
+        base_scheduler_conformance::socket_datagram_tests!(run: run_datagram_case);
+    }
 }

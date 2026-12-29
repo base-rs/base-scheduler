@@ -69,6 +69,16 @@ pub(crate) fn scheduler_with_rescue(stall_rescue: bool) -> crate::NativeSchedule
     })
     .unwrap()
 }
+// Four workers under exclusive placement, for the conformance suites: tasks spread over the workers, and none taken by another.
+pub(crate) fn exclusive_scheduler() -> crate::NativeScheduler {
+    crate::NativeScheduler::with_options(crate::NativeOptions {
+        worker_count: 4,
+        blocking_operation_thread_count: 4,
+        placement: crate::TaskPlacement::Exclusive,
+        ..Default::default()
+    })
+    .unwrap()
+}
 
 pub(crate) struct Gate {
     entered: mpsc::Sender<()>,

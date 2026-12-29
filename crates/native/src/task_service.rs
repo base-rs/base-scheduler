@@ -2,7 +2,7 @@
 // Copyright, 2026, by Samuel Williams.
 
 use crate::{
-    NativeScopedTask, NativeTask,
+    NativeScopedTask, NativeTask, TaskPlacement,
     native_task::TaskFuture,
     thread,
     worker::{self, WorkerState},
@@ -75,6 +75,8 @@ pub(crate) struct Shared {
     pub(crate) timer_next: AtomicUsize,
     // Whether stalled workers' timers are rescued; `NativeExecutorOptions::stall_rescue`.
     pub(crate) rescue: bool,
+    // Whether every task stays on its worker; `TaskPlacement::Exclusive`. Fixed before the workers start.
+    pub(crate) exclusive: bool,
     // Whether any worker's selector worker is affine, so that the stall monitor needs to watch (`design/selector-affinity.md`) and the steal search to check; set as workers enter their drivers.
     pub(crate) affine: std::sync::atomic::AtomicBool,
     pub(crate) monitor: crate::monitor::Monitor,
@@ -147,6 +149,7 @@ impl Shared {
             admission: Mutex::new(0),
             timer_next: AtomicUsize::new(0),
             rescue,
+            exclusive: false,
             affine: std::sync::atomic::AtomicBool::new(false),
             monitor: crate::monitor::Monitor::new(rescue),
             #[cfg(test)]
@@ -196,12 +199,25 @@ impl Shared {
         }
         self.monitor.unpark();
     }
+    /// This state, with tasks placed as `placement` says, before it is shared with any worker.
+    pub(crate) fn placed(mut self, placement: TaskPlacement) -> Self {
+        self.exclusive = placement == TaskPlacement::Exclusive;
+        self
+    }
     pub(crate) fn wake_idle(&self, preferred: usize) {
         std::sync::atomic::fence(Ordering::SeqCst);
         self.wake_sleeping(preferred);
     }
     /// `wake_idle` for a caller that has issued its fence: each worker's flag, as `wake_if_sleeping` needs it after the fence, the preferred one's first, then the others' from the one after it, so that wakers that miss it do not all wake, and write the flag of, the same worker.
+    ///
+    /// Under exclusive placement, only the preferred worker's, since no other would take its tasks, and none for a `preferred` that names no worker, as a batch that wakes an idle worker to share it does (`run_ready_batch`).
     pub(crate) fn wake_sleeping(&self, preferred: usize) {
+        if self.exclusive {
+            if let Some(worker) = self.workers.get(preferred) {
+                worker.wake_if_sleeping();
+            }
+            return;
+        }
         let count = self.workers.len();
         let start = preferred.min(count);
         let _ = (start..start + count)
@@ -223,12 +239,13 @@ impl TaskService {
         worker_count: usize,
         timer_capacity: usize,
         rescue: bool,
+        placement: TaskPlacement,
     ) -> io::Result<Self> {
         let queues: Vec<_> = (0..worker_count)
             .map(|_| std::array::from_fn(|_| Worker::new_fifo()))
             .collect();
         let service = Self {
-            shared: Arc::new(Shared::new(&queues, timer_capacity, rescue)),
+            shared: Arc::new(Shared::new(&queues, timer_capacity, rescue).placed(placement)),
         };
         for (identifier, queue) in queues.into_iter().enumerate() {
             let shared = Arc::clone(&service.shared);
@@ -245,12 +262,13 @@ impl TaskService {
         drivers: Vec<D>,
         timer_capacity: usize,
         rescue: bool,
+        placement: TaskPlacement,
     ) -> io::Result<Self> {
         let queues: Vec<_> = (0..drivers.len())
             .map(|_| std::array::from_fn(|_| Worker::new_fifo()))
             .collect();
         let service = Self {
-            shared: Arc::new(Shared::new(&queues, timer_capacity, rescue)),
+            shared: Arc::new(Shared::new(&queues, timer_capacity, rescue).placed(placement)),
         };
         // Without rescue there is no monitor to host.
         let host = drivers
@@ -302,14 +320,46 @@ impl TaskService {
         F: Future + Send + 'static,
         F::Output: Send + 'static,
     {
+        self.admit(future, None)
+    }
+    /// Spawn a task preferring worker `target`, as `NativeScheduler::spawn_on_worker` describes, leaving `spawn`'s turn where it was.
+    pub(crate) fn spawn_on_worker<F>(
+        &self,
+        target: usize,
+        future: F,
+    ) -> Result<NativeTask<F::Output>, SpawnError>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        let count = self.shared.workers.len();
+        assert!(
+            target < count,
+            "worker {target} is not below the worker count, {count}"
+        );
+        self.admit(future, Some(target))
+    }
+    // Register a task preferring `target`, or the next worker in turn, and schedule it there as its first wake.
+    fn admit<F>(
+        &self,
+        future: F,
+        target: Option<usize>,
+    ) -> Result<NativeTask<F::Output>, SpawnError>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
         let mut admission = self.shared.admission.lock().unwrap();
         if self.shared.closed.load(Ordering::Acquire) {
             drop(admission);
             return Err(SpawnError::SchedulerClosed);
         }
-        // Choose placement before the first poll can attach persistent I/O state. Later wakes follow the task's last polling worker, except that a worker's driver turn keeps the tasks it wakes, and idle workers can still steal it.
-        let worker = *admission;
-        *admission = (worker + 1) % self.shared.workers.len();
+        // Choose placement before the first poll can attach persistent I/O state. Later wakes follow the task's last polling worker, except that a worker's driver turn keeps the tasks it wakes, and, under work stealing, idle workers can still take it.
+        let worker = target.unwrap_or_else(|| {
+            let worker = *admission;
+            *admission = (worker + 1) % self.shared.workers.len();
+            worker
+        });
         // Publish ownership while admission is locked, before close can let the workers exit.
         self.shared.remaining.fetch_add(1, Ordering::Release);
         let registration = TaskRegistration {

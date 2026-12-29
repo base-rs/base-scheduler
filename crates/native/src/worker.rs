@@ -243,14 +243,16 @@ pub(crate) fn current(shared: &Arc<Shared>) -> Option<usize> {
 
 pub(crate) fn schedule(shared: &Arc<Shared>, runnable: Runnable) {
     let mut preferred = runnable.metadata().worker.load(Ordering::Relaxed);
+    // Under exclusive placement a stuck mark moves no task: a task woken for a stuck worker waits for it.
+    let exclusive = shared.exclusive;
     let remote = CURRENT_WORKER.with(|current| {
         let current = current.borrow();
         if let Some(worker) = current.as_ref() {
-            // A worker of the same scheduler keeps the task when it is the preferred worker, or when the preferred worker is stuck and cannot run it. It also keeps a task woken by its own driver turn: the registration or ring operation that woke the task belongs to this worker, so after a steal, routing to the last poller would make every later event of that task a remote push, and often a wake, until it was stolen back.
+            // A worker of the same scheduler keeps the task when it is the preferred worker, or, under work stealing, when the preferred worker is stuck and cannot run it. It also keeps a task woken by its own driver turn: the registration or ring operation that woke the task belongs to this worker, so after a steal, routing to the last poller would make every later event of that task a remote push, and often a wake, until it was stolen back; and under exclusive placement, the task reaches the worker that owns its I/O at its first such wake. A rescue never runs inside a driver turn: the pre-park check runs before the idle turn, and a monitor host may not run passes on a worker (`MonitorHost::start`).
             if std::ptr::eq(worker.scheduler.as_ptr(), Arc::as_ptr(shared))
                 && (preferred == worker.identifier
                     || DRIVING.get()
-                    || shared.workers[preferred].stuck().is_some())
+                    || (!exclusive && shared.workers[preferred].stuck().is_some()))
             {
                 preferred = worker.identifier;
                 worker.ready().push(runnable);
@@ -261,8 +263,8 @@ pub(crate) fn schedule(shared: &Arc<Shared>, runnable: Runnable) {
     });
     let kept = remote.is_none();
     if let Some(runnable) = remote {
-        // Otherwise skip a stuck preferred worker's inbox, which is searched only after every other worker runs out of local work.
-        if shared.workers[preferred].stuck().is_some() {
+        // Otherwise skip a stuck preferred worker's inbox, which is searched only after every other worker runs out of local work; but not under exclusive placement, where nothing else would search it.
+        if !exclusive && shared.workers[preferred].stuck().is_some() {
             preferred = unstuck(shared, preferred);
         }
         shared.workers[preferred].incoming.push(runnable);
@@ -278,9 +280,14 @@ pub(crate) fn schedule(shared: &Arc<Shared>, runnable: Runnable) {
     }
 }
 
-/// After worker `identifier`, on its own thread, pushed tasks into its own local queues: wake an idle worker, `preferred` first, as `wake_idle` does, to take them. An affine worker keeps them while it reaches turn boundaries, and wakes no idle worker for them unless the monitor has marked it stuck, which opens its queues to any. With rescue on, the first tasks it keeps since it last stored itself asleep have the monitor watch it, waking the monitor if it is not watching (`Monitor::watch`), however the worker was woken. The fence pairs with the one the monitor issues when it stops watching: either its look then sees these tasks, or this sees it stopped.
+/// After worker `identifier`, on its own thread, pushed tasks into its own local queues: wake an idle worker, `preferred` first, as `wake_idle` does, to take them. An affine worker keeps them while it reaches turn boundaries, and wakes no idle worker for them unless the monitor has marked it stuck, which opens its queues to any. With rescue on, the first tasks it keeps since it last stored itself asleep have the monitor watch it, waking the monitor if it is not watching (`Monitor::watch`), however the worker was woken. The fence pairs with the one the monitor issues when it stops watching: either its look then sees these tasks, or this sees it stopped. Under exclusive placement, whether or not the worker is affine, no other worker may take them, so none is woken and the monitor does not watch.
 fn wake_for_local(shared: &Shared, identifier: usize, preferred: usize) {
     let worker = &shared.workers[identifier];
+    if shared.exclusive {
+        // Its own flag is cleared, as a wake would have, as in an idle turn that wakes its own tasks.
+        worker.wake_if_sleeping();
+        return;
+    }
     if worker.affine.load(Ordering::Relaxed) {
         // Its own flag is cleared, as a wake would have, as in an idle turn that wakes its own tasks, so that a remote wake looks for a worker that is idle instead.
         worker.wake_if_sleeping();
@@ -325,8 +332,8 @@ fn search(shared: &Shared, local: &LocalWorker, iteration: usize) -> Steal<Runna
     if let Some(runnable) = local.ready().pop() {
         return Steal::Success(runnable);
     }
-    // Every queued or currently polled runnable holds an existing outstanding token. A racing publication still follows the idle fence, recheck, and wake protocol.
-    if shared.workers.len() == 1 || !shared.has_runnables() {
+    // Every queued or currently polled runnable holds an existing outstanding token. A racing publication still follows the idle fence, recheck, and wake protocol. Under exclusive placement a worker takes nothing from another.
+    if shared.workers.len() == 1 || shared.exclusive || !shared.has_runnables() {
         return search_result(retry);
     }
     // In a scheduler without affine workers, one load here spares one per victim below.

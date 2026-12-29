@@ -2,7 +2,7 @@
 
 A work-stealing executor composed with native I/O selectors for Base's explicit scheduler capabilities. Applications select this implementation; libraries depend only on `base-scheduler`.
 
-Tasks run on worker-local queues with remote inboxes and work stealing. The default `ReadinessSelector` supplies one socket readiness driver per task worker. On Linux and Android, workers own epoll instances, and on macOS, kqueues; other edge-capable platforms use `polling`, with independent `async-io` progress retained where edge polling is unavailable. Files, address resolution, and blocking closures use a separate bounded pool; accepted cleanup has an independent pool. Monotonic sleeps use reserved timer storage from `base-scheduler-timers`.
+Tasks run on worker-local queues with remote inboxes and, by default, work stealing; under exclusive placement (`TaskPlacement::Exclusive`), each task stays on its worker. The default `ReadinessSelector` supplies one socket readiness driver per task worker. On Linux and Android, workers own epoll instances, and on macOS, kqueues; other edge-capable platforms use `polling`, with independent `async-io` progress retained where edge polling is unavailable. Files, address resolution, and blocking closures use a separate bounded pool; accepted cleanup has an independent pool. Monotonic sleeps use reserved timer storage from `base-scheduler-timers`.
 
 ## Usage
 
@@ -29,7 +29,11 @@ Operation futures receive the scheduler and cancellation explicitly. Task handle
 
 Sockets have no scheduler-instance affinity. Finish outstanding operations before exclusive close. TCP resources imported from the standard library must remain nonblocking through any external aliases.
 
-`NativeOptions` configures executor workers, the threads that run blocking operations and how many admitted operations wait for them, and timer slots per worker. A full owning timer queue returns `WouldBlock`, even if another worker has capacity; a closed scheduler returns `BrokenPipe` for pending clock and socket operations.
+`NativeOptions` configures executor workers, the threads that run blocking operations and how many admitted operations wait for them, timer slots per worker, and task placement. A full owning timer queue returns `WouldBlock`, even if another worker has capacity; a closed scheduler returns `BrokenPipe` for pending clock and socket operations.
+
+## Task placement
+
+By default (`TaskPlacement::WorkStealing`), idle workers take tasks queued on busy ones. `TaskPlacement::Exclusive` keeps every task on its worker instead: a task moves only when another worker's I/O driver wakes it, to that worker, which owns its I/O, and a task queued behind a busy or stuck worker waits for it. Stall rescue then still fires a stuck worker's timers, but moves no task. It suits a selector whose workers own their I/O, where moving a task does not move its I/O. `NativeScheduler::spawn_on_worker` spawns a task on a chosen worker, and `current_worker` names the calling worker; see [exclusive placement](../../design/exclusive-placement.md).
 
 ## Worker timers
 

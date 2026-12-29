@@ -266,8 +266,8 @@ impl State {
     // One awake that has held tasks in its local queues for `STALL` at one heartbeat, as the looks have seen it, is marked stuck, which opens its queues to every idle worker, and an idle worker is woken to take them, at each look while it holds any. A mark ends with the worker's next turn or sleep, at the next look. While any is awake or holds tasks, the monitor watches, looking again within `LOOK`. The tasks a worker keeps do not wake the monitor then, only the first since it slept, if the monitor is not watching (`wake_for_local`): so it stops watching only after two looks, at successive passes, find every affine worker asleep without tasks, storing its flag clear, then a fence, then the look, so that either the look sees a task pushed meanwhile, or its pusher sees the flag clear and wakes the monitor.
     pub(crate) fn look(&mut self, shared: &Arc<Shared>, now: u64) -> (u64, bool) {
         let watching = &shared.monitor.watching;
-        // A scheduler without affine workers skips this after one load.
-        if !shared.affine.load(Ordering::Relaxed) {
+        // A scheduler without affine workers skips this after one load, and so does one under exclusive placement, where no mark opens a worker's queues; its timer pass still marks a worker whose timers stall, and rescues them.
+        if shared.exclusive || !shared.affine.load(Ordering::Relaxed) {
             return (NO_DEADLINE, false);
         }
         let mut newly = false;
