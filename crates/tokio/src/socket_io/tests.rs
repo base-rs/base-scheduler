@@ -768,13 +768,19 @@ fn a_stream_receive_reports_no_sender_address() {
 #[cfg(unix)]
 #[test]
 fn unix_datagram_receives_report_no_sender_address() {
-    let directory =
-        std::env::temp_dir().join(format!("base-scheduler-tokio-{}", std::process::id()));
-    std::fs::create_dir_all(&directory).unwrap();
-    let receiver_path = directory.join("receiver");
-    let named_path = directory.join("named");
-    let _ = std::fs::remove_file(&receiver_path);
-    let _ = std::fs::remove_file(&named_path);
+    // Removes the sockets' directory however the test ends.
+    struct Directory(std::path::PathBuf);
+    impl Drop for Directory {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    // Short names, to stay within the 104 bytes macOS allows a socket path.
+    let directory = Directory(std::env::temp_dir().join(format!("bst-{}", std::process::id())));
+    let _ = std::fs::remove_dir_all(&directory.0);
+    std::fs::create_dir(&directory.0).unwrap();
+    let receiver_path = directory.0.join("r");
+    let named_path = directory.0.join("n");
     let receiver = std::os::unix::net::UnixDatagram::bind(&receiver_path).unwrap();
     let named = std::os::unix::net::UnixDatagram::bind(&named_path).unwrap();
     let unnamed = std::os::unix::net::UnixDatagram::unbound().unwrap();
@@ -794,5 +800,4 @@ fn unix_datagram_receives_report_no_sender_address() {
         .unwrap();
         assert_eq!((result.bytes, result.address), (3, None));
     }
-    std::fs::remove_dir_all(&directory).unwrap();
 }

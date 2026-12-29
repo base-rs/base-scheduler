@@ -368,7 +368,7 @@ unsafe fn recv_vectors(
     // `SockAddr::try_init`, written out: an instance of that generic is placed in a codegen unit of socket2's module, which may not be this function's, and then can't be inlined here.
     let mut storage = SockAddrStorage::zeroed();
     let mut capacity = storage.size_of();
-    let receive = |address: *mut SockAddrStorage, length: *mut socklen_t| -> io::Result<_> {
+    let receive_into = |address: *mut SockAddrStorage, length: *mut socklen_t| -> io::Result<_> {
         // SAFETY: As `try_init` would, the caller passes zeroed address storage and its length initialized to capacity. The syscall fills only this storage and the control storage, writes initialized payload within supplied ranges, and retains no pointers after return.
         unsafe {
             #[cfg(unix)]
@@ -448,7 +448,7 @@ unsafe fn recv_vectors(
         }
     };
     let (bytes, truncated, control_truncated, ecn, segment_size, closed) =
-        receive(&mut storage, &mut capacity)?;
+        receive_into(&mut storage, &mut capacity)?;
     // SAFETY: The receive wrote at most `capacity` bytes of its socket's own address family into the storage.
     let address = unsafe { SockAddr::new(storage, capacity) };
     Ok(SocketReceiveResult {

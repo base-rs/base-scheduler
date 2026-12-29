@@ -632,10 +632,8 @@ impl TokioSocket {
                 let mut ready = registration.ready(interest).await?;
                 #[cfg(any(target_os = "linux", target_os = "android"))]
                 if interest == tokio::io::Interest::WRITABLE && stale_write_closure(ready.ready()) {
-                    drop(ready);
-                    // Boxed, so this cold wait adds nothing to the operation's future.
+                    // Boxed, so this cold wait adds nothing to the operation's future. Its report, writability or an error, is followed by an attempt, as in `ReadyIo`, so that an error arriving while the socket can't take writes is reported rather than waited on again.
                     Box::pin(self.inner.rescue()).await?;
-                    continue;
                 }
                 if let Ok(result) = ready.try_io(|_| operation(self.inner.get_ref())) {
                     self.inner
