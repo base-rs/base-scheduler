@@ -455,7 +455,8 @@ fn admission_rechecks_cancellation_and_shutdown_after_retiring_the_previous_owne
                     SocketDomain::Ipv4,
                 )
                 .await;
-                sender.get_ref().set_send_buffer_size(4096).unwrap();
+                // The default send buffer usually takes this in one send. A small one made each loopback segment wait about 40 ms for the peer's delayed acknowledgement; a short send only adds readiness waits, which the reader thread drains.
+                let length = 64 * 1024;
                 let peer = receiver.get_ref().try_clone().unwrap();
                 peer.set_nonblocking(false).unwrap();
                 peer.set_read_timeout(Some(std::time::Duration::from_secs(5)))
@@ -475,7 +476,7 @@ fn admission_rechecks_cancellation_and_shutdown_after_retiring_the_previous_owne
                 writer
                     .submit(
                         RetiringBuffer {
-                            bytes: vec![6; 8 * 1024 * 1024],
+                            bytes: vec![6; length],
                             retired: Some(action),
                         },
                         &never,
@@ -498,7 +499,7 @@ fn admission_rechecks_cancellation_and_shutdown_after_retiring_the_previous_owne
                     );
                     let reader = std::thread::spawn(move || {
                         let mut peer = std::net::TcpStream::from(peer);
-                        let mut bytes = vec![0; 8 * 1024 * 1024];
+                        let mut bytes = vec![0; length];
                         std::io::Read::read_exact(&mut peer, &mut bytes).unwrap();
                         assert!(bytes.iter().all(|byte| *byte == 6));
                     });
