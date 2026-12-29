@@ -166,13 +166,24 @@ impl Direction {
         self.tick.load(Ordering::Acquire)
     }
     pub(crate) fn publish(&self) {
-        // Increment the generation before publishing readiness. A racing clear
-        // can at most cause a spurious retry, never erase this notification.
-        self.tick.fetch_add(8, Ordering::AcqRel);
+        self.publish_with(0);
+    }
+    // One read-modify-write advances the generation, sets readiness and any
+    // sticky `flags`. A racing clear compares the exact value it observed, so
+    // it fails against this one and can at most cause a spurious retry, never
+    // erase this notification.
+    // `try_update` is newer than the supported Rust 1.88 toolchain.
+    #[allow(deprecated)]
+    fn publish_with(&self, flags: usize) {
+        let (Ok(previous) | Err(previous)) =
+            self.tick
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |tick| {
+                    Some(tick.wrapping_add(8) | 1 | flags)
+                });
         // A wait registers only after observing this bit clear, so the
         // publication which sets it wakes every pending wait. Repeated edges
         // on an already ready direction have no waiter to notify.
-        if self.tick.fetch_or(1, Ordering::AcqRel) & 1 == 0 {
+        if previous & 1 == 0 {
             self.changed.notify();
         }
     }
@@ -181,19 +192,12 @@ impl Direction {
         // Publish the byte hint before advancing the event generation. A
         // concurrent reader either sees this hint or fails its generation clear.
         self.available.store(available, Ordering::Release);
-        if read_closed {
-            self.tick.fetch_or(2, Ordering::Release);
-        }
-        self.publish();
+        self.publish_with(usize::from(read_closed) << 1);
     }
     #[cfg(any(target_os = "linux", target_os = "android"))]
     fn publish_readable(&self, read_closed: bool, urgent: bool) {
         // These conditions stay sticky even when ordinary readiness is cleared.
-        let flags = (usize::from(read_closed) << 1) | (usize::from(urgent) << 2);
-        if flags != 0 {
-            self.tick.fetch_or(flags, Ordering::Release);
-        }
-        self.publish();
+        self.publish_with((usize::from(read_closed) << 1) | (usize::from(urgent) << 2));
     }
     pub(crate) fn clear_after_read<const SUPPORT_OOB: bool>(
         &self,
