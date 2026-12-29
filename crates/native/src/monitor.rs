@@ -495,6 +495,11 @@ impl Passes {
         let Some(shared) = self.shared.upgrade().filter(|shared| !shared.finished()) else {
             return MonitorWait::Finished;
         };
+        // A pass schedules the tasks it rescues as a thread outside the executor does; on one of its workers, exclusive placement would keep them there.
+        debug_assert!(
+            crate::worker::current(&shared).is_none(),
+            "a monitor pass must not run on its scheduler's workers (`MonitorHost::start`)"
+        );
         #[cfg(test)]
         if let Some(gate) = self.gate.take() {
             gate.wait();
