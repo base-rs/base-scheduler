@@ -177,7 +177,10 @@ impl<B: IoBuf> WriteRequest<B> {
                 self.multishot.set(false);
                 Step::Rejected
             }
-            Step::Armed | Step::Watching if result == -libc::EINTR => Step::Armed,
+            // An interrupted poll, or one that ends as a send would, waits again rather than sending from a step that doesn't count what it sent.
+            Step::Armed | Step::Watching if result == -libc::EINTR || result == -libc::EAGAIN => {
+                Step::Armed
+            }
             Step::Armed | Step::Watching if result >= 0 => Step::Stopped,
             // Its final completion ends the poll, whether its cancellation or something else ended it first.
             Step::Stopping if !more => Step::Stopped,

@@ -927,6 +927,24 @@ fn an_interrupted_multishot_poll_is_armed_again() {
 }
 
 #[test]
+fn a_multishot_poll_that_ends_with_eagain_is_armed_again() {
+    let (selector, driver) = pair(16);
+    let (sender, receiver) = stream(&selector);
+    for watching in [false, true] {
+        let (mut request, _shared) = armed(&selector, &sender);
+        if watching {
+            request.more(libc::POLLERR as i32, MORE);
+        }
+        request.completion(-libc::EAGAIN, 0);
+        assert_eq!(request.step.get(), Step::Armed);
+        assert_eq!(request.retry(-libc::EAGAIN), Some(true));
+        assert_eq!(request.entry().get_opcode() as u8, opcode::PollAdd::CODE);
+        retire(&driver, request);
+    }
+    close(&selector, sender, receiver);
+}
+
+#[test]
 fn a_multishot_poll_cancelled_by_its_write_s_cancellation_retires_the_write() {
     let (selector, driver) = pair(16);
     let (sender, receiver) = stream(&selector);
