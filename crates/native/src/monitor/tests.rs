@@ -273,7 +273,6 @@ fn a_deadline_raised_during_a_pass_runs_it_again() {
     let shared = shared(1, true);
     let probe = Arc::new(Probe::default());
     let mut state = State::new(&shared);
-    let now = at(&shared, Duration::ZERO);
     // The pass reads an overdue deadline on a sleeping worker, which then leaves idle, collects it and publishes a later one before the plan is stored.
     let due = expired_timer(&shared, 0, &probe);
     let later = worker_timers::register(
@@ -282,8 +281,13 @@ fn a_deadline_raised_during_a_pass_runs_it_again() {
         Waker::noop().clone(),
     )
     .unwrap();
+    // Read after the expired timer's deadline was published, so at least the grace period past it, however long that took.
+    let now = at(&shared, Duration::from_nanos(STALL));
     shared.workers[0].set_sleeping(true);
-    state.pass(&shared, now);
+    // The sleeping worker's overdue deadline is looked at again a period later.
+    assert_eq!(state.pass(&shared, now), now + PERIOD);
+    // The sleeping worker is left to collect its overdue deadline, so the plan covers none.
+    assert_eq!(shared.monitor.next.load(Ordering::Relaxed), NO_DEADLINE);
     shared.workers[0].set_sleeping(false);
     worker_timers::expire(&shared, 0, &mut worker_timers::buffer(), false);
     let raised = shared.workers[0].timers.deadline.load(Ordering::Relaxed);

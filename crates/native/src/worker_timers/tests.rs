@@ -585,6 +585,8 @@ fn inserting_without_lowering_the_published_deadline_is_caught() {
 fn a_closed_queue_with_timers_makes_its_owner_wait_no_longer() {
     let queues = [std::array::from_fn(|_| crossbeam_deque::Worker::new_fifo())];
     let shared = Arc::new(Shared::new(&queues, 8, true));
+    let monitor = Arc::new(Probe::default());
+    shared.monitor.register(Waker::from(Arc::clone(&monitor)));
     let earlier = register(
         &shared,
         now(&shared) + Duration::from_secs(60),
@@ -597,12 +599,16 @@ fn a_closed_queue_with_timers_makes_its_owner_wait_no_longer() {
         Waker::noop().clone(),
     )
     .unwrap();
+    // Only the earlier registration lowered the published deadline, and so woke the monitor.
+    assert_eq!(monitor.0.load(Ordering::SeqCst), 1);
     // Release leaves the earlier deadline published; the idle timeout refreshes it to the later one, which is earlier than the monitor's plan and so wakes it.
     drop(earlier);
     assert!(timeout(&shared, 0).unwrap() > Duration::from_secs(3000));
+    assert_eq!(monitor.0.load(Ordering::SeqCst), 2);
     // Closure publishes the remaining timers as due, which also offers them to the stall monitor.
     close(&shared, 0);
     assert_eq!(shared.workers[0].timers.deadline.load(Ordering::Relaxed), 0);
+    assert_eq!(monitor.0.load(Ordering::SeqCst), 3);
     assert_eq!(timeout(&shared, 0), Some(Duration::ZERO));
     drop(pending);
     assert_eq!(timeout(&shared, 0), None);
