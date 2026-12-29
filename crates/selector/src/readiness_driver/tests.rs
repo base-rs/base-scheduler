@@ -57,6 +57,33 @@ fn notification_during_syscall_survives_would_block_clear() {
     assert_eq!(direction.snapshot() & 1, 0);
 }
 
+// End of stream (bit 1) and urgent data (bit 2) stay set through repeated
+// edges and would-block clears; only readiness (bit 0) is cleared, and only
+// the edge which sets it wakes waits.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[test]
+fn readable_publication_keeps_end_of_stream_and_urgent_data_sticky() {
+    let direction = Direction::new();
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    let mut listener = direction.changed.listen();
+    assert!(listener.poll(&mut cx).is_pending());
+    direction.publish_readable(true, true);
+    assert_eq!(direction.snapshot() & 7, 7);
+    assert!(listener.poll(&mut cx).is_ready());
+    drop(listener);
+    // A repeated edge advances the generation, keeps both flags and wakes
+    // nothing.
+    let mut listener = direction.changed.listen();
+    assert!(listener.poll(&mut cx).is_pending());
+    let ready = direction.snapshot();
+    direction.publish_readable(false, false);
+    assert_eq!(direction.snapshot(), ready.wrapping_add(8));
+    assert!(listener.poll(&mut cx).is_pending());
+    // A would-block clears readiness alone.
+    direction.clear(direction.snapshot());
+    assert_eq!(direction.snapshot() & 7, 6);
+}
+
 #[test]
 fn concurrent_registration_of_the_same_socket_reuses_one_live_record() {
     let (selector, _workers) = setup(2);
