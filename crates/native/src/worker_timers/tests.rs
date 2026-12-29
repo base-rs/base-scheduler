@@ -608,6 +608,40 @@ fn a_closed_queue_with_timers_makes_its_owner_wait_no_longer() {
     assert_eq!(timeout(&shared, 0), None);
 }
 
+// A timer pass that fires a due timer and publishes the next, later deadline wakes the stall monitor when that deadline is still earlier than the monitor's plan. With no monitor thread here, the plan stays at no deadline, so the pass must wake it, whatever the timing.
+#[test]
+fn a_timer_pass_that_publishes_a_deadline_earlier_than_the_monitors_plan_wakes_it() {
+    let queues = [std::array::from_fn(|_| crossbeam_deque::Worker::new_fifo())];
+    let shared = Arc::new(Shared::new(&queues, 8, true));
+    let monitor = Arc::new(Probe::default());
+    shared.monitor.register(Waker::from(Arc::clone(&monitor)));
+    let fired = Arc::new(Probe::default());
+    let due = register(
+        &shared,
+        now(&shared) - Duration::from_secs(10),
+        Waker::from(Arc::clone(&fired)),
+    )
+    .unwrap();
+    let pending = register(
+        &shared,
+        now(&shared) + Duration::from_secs(3600),
+        Waker::noop().clone(),
+    )
+    .unwrap();
+    // Registering the due timer lowered the published deadline and woke the monitor; the later one lowered nothing.
+    let woken = monitor.0.load(Ordering::SeqCst);
+    assert_eq!(woken, 1);
+    let published = || shared.workers[0].timers.deadline.load(Ordering::Relaxed);
+    let before = published();
+    assert_eq!(expire(&shared, 0, &mut buffer(), false), 1);
+    assert_eq!(fired.0.load(Ordering::SeqCst), 1);
+    // The pass published the later deadline, which the monitor's plan does not cover, and woke it once more.
+    assert!(published() > before && published() != NO_DEADLINE);
+    assert_eq!(monitor.0.load(Ordering::SeqCst), woken + 1);
+    drop(due);
+    drop(pending);
+}
+
 // The turn of worker 0 when it fired this waker, and whether it was idle then.
 struct TurnProbe {
     shared: Arc<Shared>,
