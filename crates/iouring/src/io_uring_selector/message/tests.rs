@@ -644,6 +644,18 @@ fn a_packet_receive_after_a_read_shutdown_completes_as_closed_on_the_running_ker
     drain(&selector, &mut driver);
 }
 
+/// Linux 7.3's empty completion, whatever the kernel: with nothing to receive again, the receive completes as closed.
+#[test]
+fn a_packet_receive_completing_empty_after_a_read_shutdown_completes_as_closed() {
+    let (selector, mut driver) = pair(2);
+    let (socket, _peer) = shut_down(&selector, &mut driver);
+    let _receives = RingReceives::new(RingReceive::Empty);
+    let (result, buffers) = receive_packet(&selector, &mut driver, &socket);
+    assert_eq!(result.unwrap(), crate::retained_socket::closed());
+    assert_eq!(buffers, [vec![0; 4]]);
+    drain(&selector, &mut driver);
+}
+
 /// Linux 7.0's `EAGAIN` completion, whatever the kernel: the probe completes the receive as closed.
 #[test]
 fn a_packet_receive_completing_with_would_block_after_a_read_shutdown_completes_as_closed() {
@@ -673,7 +685,7 @@ fn a_datagram_queued_as_a_would_block_completion_finds_the_shutdown_is_received(
     drain(&selector, &mut driver);
 }
 
-/// Linux 7.0's `EAGAIN` completion, whatever the kernel: a stream receive has no probe, so it waits for data.
+/// Linux 7.0's `EAGAIN` completion, whatever the kernel: a stream receive waits for data after it.
 #[test]
 fn a_stream_receive_completing_with_would_block_waits_for_data() {
     use std::io::Write;

@@ -597,7 +597,8 @@ where
     reader.close().await.unwrap();
 }
 
-/// A batch read pending when the socket's reads shut down completes with no slots filled. Windows reports the shutdown to no read already waiting, so the generated test is ignored there.
+/// A batch read pending when the socket's reads shut down completes with no slots filled. Windows reports the shutdown to no read already waiting, so this case is not built there, and the generated test is an ignored stand-in that carries the reason.
+#[cfg(not(windows))]
 pub async fn a_pending_read_returns_zero_at_a_read_shutdown<F: PacketBatchFixture>(fixture: &F)
 where
     F::Scheduler: SocketConnect + SocketShutdown,

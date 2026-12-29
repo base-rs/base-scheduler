@@ -35,7 +35,7 @@ macro_rules! packet_batch_tests {
             reads_return_zero_after_a_read_shutdown => |fixture| {
                 $crate::packet_batching::reads_return_zero_after_a_read_shutdown(fixture).await;
             },
-            #[cfg_attr(windows, ignore = "Windows reports a read shutdown to no read already waiting; see `SocketShutdown::socket_shutdown`")]
+            #[cfg(not(windows))]
             a_pending_read_returns_zero_at_a_read_shutdown => |fixture| {
                 $crate::packet_batching::a_pending_read_returns_zero_at_a_read_shutdown(fixture).await;
             },
@@ -43,6 +43,11 @@ macro_rules! packet_batch_tests {
                 $crate::packet_batching::writes_after_a_write_shutdown_fail_with_broken_pipe(fixture).await;
             },
         }
+        // A stand-in until reads waiting at a read shutdown are woken on Windows; that change removes it and builds the real case there.
+        #[cfg(windows)]
+        #[test]
+        #[ignore = "Windows reports a read shutdown to no read already waiting; see `SocketShutdown::socket_shutdown`"]
+        fn a_pending_read_returns_zero_at_a_read_shutdown() {}
     };
 }
 
