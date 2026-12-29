@@ -278,7 +278,7 @@ impl NativeSocket {
     ///
     /// Every vector is passed, as for a packet, even on a stream socket: more than the system's vector limit (`IOV_MAX`, 1024 on Linux and macOS) fails with `EMSGSIZE` rather than receiving into a prefix. A stream reader caps its scatter instead.
     ///
-    /// It reports a read shutdown as a packet receive does where the system does so in the receive itself, so on a stream socket `closed` can be set too on Windows, after a read shutdown, which otherwise fails with `WSAESHUTDOWN`. On Linux and Android a datagram socket's read shutdown that leaves nothing to receive returns `WouldBlock`, since only a reader's wait tells it apart, while a stream socket's returns zero bytes, the end of the stream.
+    /// It reports a read shutdown as a packet receive does where the system does so in the receive itself, so on a stream socket `closed` can be set too on Windows, after a read shutdown, where a stream reader's receive instead ends the stream. On Linux and Android a datagram socket's read shutdown that leaves nothing to receive returns `WouldBlock`, since only a reader's wait tells it apart, while a stream socket's returns zero bytes, the end of the stream.
     #[inline]
     pub fn try_recvmsg(
         &self,

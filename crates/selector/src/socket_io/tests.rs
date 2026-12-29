@@ -349,22 +349,22 @@ fn missing_control_storage_reports_discarded_packet_metadata() {
 
 #[cfg(windows)]
 #[test]
-fn stream_receive_preserves_shutdown_errors() {
+fn stream_receive_after_a_read_shutdown_ends_the_stream() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let socket =
         Socket::from(std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap());
     let (_peer, _) = listener.accept().unwrap();
     socket.set_nonblocking(true).unwrap();
     socket.shutdown(std::net::Shutdown::Read).unwrap();
-    let error = IoVectors::new()
+    let result = IoVectors::new()
         .recv(
             &socket,
             &mut [vec![0; 1]],
             SocketReceiveFlags::default(),
             Receive::Stream,
         )
-        .unwrap_err();
-    assert_eq!(error.raw_os_error(), Some(WSAESHUTDOWN));
+        .unwrap();
+    assert_eq!(result, SocketReceiveResult::default());
 }
 
 #[test]

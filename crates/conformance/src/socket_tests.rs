@@ -22,6 +22,10 @@ macro_rules! socket_tests {
                 let _ = sender;
                 $crate::socket::reads_after_a_read_shutdown_end_the_stream(scheduler, receiver).await;
             },
+            a_pending_read_ends_the_stream_at_a_read_shutdown => |scheduler, sender, receiver| {
+                let _ = sender;
+                $crate::socket::a_pending_read_ends_the_stream_at_a_read_shutdown(scheduler, receiver).await;
+            },
             pending_read_cancellation => |scheduler, sender, receiver| {
                 let _ = sender;
                 $crate::socket::pending_read_cancellation(scheduler, receiver).await;

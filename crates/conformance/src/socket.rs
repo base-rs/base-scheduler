@@ -234,7 +234,7 @@ pub async fn shutdown<S: SocketTestScheduler + SocketShutdown>(
     assert_eq!(returned.as_ptr() as usize, target_allocation);
 }
 
-/// A stream read after the reader's own read shutdown, with nothing queued, ends the stream rather than waiting. Windows instead refuses reads after a read shutdown, with `BrokenPipe`, so the check runs on Unix.
+/// A stream read after the reader's own read shutdown, with nothing queued, ends the stream rather than waiting or failing.
 pub async fn reads_after_a_read_shutdown_end_the_stream<S: SocketTestScheduler + SocketShutdown>(
     scheduler: &S,
     receiver: &S::Socket,
@@ -245,10 +245,33 @@ pub async fn reads_after_a_read_shutdown_end_the_stream<S: SocketTestScheduler +
         .await
         .unwrap();
     let (result, _) = crate::io::socket_read(scheduler, receiver, vec![0; 4], &never).await;
-    #[cfg(unix)]
     assert_eq!(result.unwrap(), 0);
-    #[cfg(windows)]
-    let _ = result;
+}
+
+/// A stream read pending when the reader's own read side shuts down ends the stream.
+pub async fn a_pending_read_ends_the_stream_at_a_read_shutdown<
+    S: SocketTestScheduler + SocketShutdown,
+>(
+    scheduler: &S,
+    receiver: &S::Socket,
+) {
+    let never = Cancellation::never();
+    let mut reading = pin!(crate::io::socket_read(
+        scheduler,
+        receiver,
+        vec![0; 4],
+        &never
+    ));
+    assert!(
+        poll_once(&mut reading).await.is_none(),
+        "quiet stream read unexpectedly completed"
+    );
+    scheduler
+        .socket_shutdown(receiver, Shutdown::Read)
+        .await
+        .unwrap();
+    let (result, _) = reading.await;
+    assert_eq!(result.unwrap(), 0);
 }
 
 /// Cancel a pending read on a quiet stream and check that initialized bytes and allocation identity survive.
