@@ -365,6 +365,34 @@ fn runtime_shutdown_wakes_both_reserved_and_concurrent_waiters() {
     assert!(!descriptor.inner.read_waiting.load(Ordering::Acquire));
 }
 
+/// Runtime shutdown ends both a write holding the polling waker and a concurrent write on the waiter list with an error, and releases the waker.
+#[cfg(unix)]
+#[test]
+fn runtime_shutdown_wakes_both_reserved_and_concurrent_writers() {
+    use futures_lite::future::{block_on, poll_once};
+    let runtime = runtime();
+    let (native, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+    let descriptor = TokioSocket::new(
+        runtime.handle(),
+        socket2::Socket::from(std::os::fd::OwnedFd::from(native)),
+    )
+    .unwrap();
+    while crate::socket_io::send(descriptor.get_ref(), &[0; 4096]).is_ok() {}
+    let mut first = Box::pin(descriptor.io(Interest::Writable, |socket| {
+        crate::socket_io::send(socket, &[1; 4096])
+    }));
+    let mut second = Box::pin(descriptor.io(Interest::Writable, |socket| {
+        crate::socket_io::send(socket, &[1; 4096])
+    }));
+    assert!(block_on(poll_once(&mut first)).is_none());
+    assert!(block_on(poll_once(&mut second)).is_none());
+    assert!(descriptor.inner.write_waiting.load(Ordering::Acquire));
+    drop(runtime);
+    assert!(block_on(first).is_err());
+    assert!(block_on(second).is_err());
+    assert!(!descriptor.inner.write_waiting.load(Ordering::Acquire));
+}
+
 #[cfg(unix)]
 #[test]
 fn established_stream_reads_only_retry_stale_readiness_once() {
@@ -1385,6 +1413,506 @@ fn eager_attempts_clear_cached_readiness_before_waiting() {
             }
             scheduler.socket_close(socket).await.unwrap();
             scheduler.shutdown().await;
+        });
+    });
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+thread_local! {
+    pub(super) static DUPLICATE_ERROR: std::cell::Cell<Option<io::ErrorKind>> = const { std::cell::Cell::new(None) };
+}
+
+/// A waker that records that it was woken.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+struct Woken(std::sync::atomic::AtomicBool);
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+impl std::task::Wake for Woken {
+    fn wake(self: Arc<Self>) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn woken() -> (Arc<Woken>, std::task::Waker) {
+    let woken = Arc::new(Woken(std::sync::atomic::AtomicBool::new(false)));
+    (Arc::clone(&woken), std::task::Waker::from(woken))
+}
+
+/// Poll `future` after each wake until it completes, for at most five seconds.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn finish<F: std::future::Future + Unpin>(
+    future: &mut F,
+    woken: &Woken,
+    waker: &std::task::Waker,
+) -> F::Output {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if woken.0.swap(false, Ordering::AcqRel)
+            && let std::task::Poll::Ready(output) =
+                std::pin::Pin::new(&mut *future).poll(&mut std::task::Context::from_waker(waker))
+        {
+            return output;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the operation was never woken to complete"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// A registered Unix datagram socket whose error, `ECONNRESET` from its peer disconnecting with one of its datagrams queued, epoll reported as error with writability, and was then taken by a pending read; its send buffer is then filled. Returns it, its peer, and its address.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn reset_and_full() -> (
+    TokioSocket,
+    std::os::unix::net::UnixDatagram,
+    std::os::unix::net::SocketAddr,
+) {
+    #[cfg(target_os = "android")]
+    use std::os::android::net::SocketAddrExt;
+    #[cfg(target_os = "linux")]
+    use std::os::linux::net::SocketAddrExt;
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let name = |tag: &str| {
+        std::os::unix::net::SocketAddr::from_abstract_name(format!(
+            "base-scheduler-tokio-{}-{}-{tag}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ))
+        .unwrap()
+    };
+    let (address, peer_address) = (name("local"), name("peer"));
+    let peer = std::os::unix::net::UnixDatagram::bind_addr(&peer_address).unwrap();
+    let local = std::os::unix::net::UnixDatagram::bind_addr(&address).unwrap();
+    local.connect_addr(&peer_address).unwrap();
+    peer.connect_addr(&address).unwrap();
+    let descriptor = TokioSocket::new(
+        crate::test_support::runtime().handle(),
+        socket2::Socket::from(std::os::fd::OwnedFd::from(local)),
+    )
+    .unwrap();
+    let mut buffer = [0; 16];
+    let mut reading = Box::pin(descriptor.io(Interest::Readable, |socket| {
+        crate::socket_io::recv(socket, &mut buffer)
+    }));
+    let (flag, waker) = woken();
+    assert!(
+        reading
+            .as_mut()
+            .poll(&mut std::task::Context::from_waker(&waker))
+            .is_pending()
+    );
+    crate::socket_io::send(descriptor.get_ref(), b"x").unwrap();
+    let unspecified = libc::sockaddr {
+        sa_family: libc::AF_UNSPEC as libc::sa_family_t,
+        sa_data: [0; 14],
+    };
+    // SAFETY: A live sockaddr of the length passed.
+    let disconnected = unsafe {
+        libc::connect(
+            std::os::fd::AsRawFd::as_raw_fd(&peer),
+            &unspecified,
+            size_of::<libc::sockaddr>() as libc::socklen_t,
+        )
+    };
+    assert_eq!(disconnected, 0);
+    assert_eq!(
+        finish(&mut reading, &flag, &waker).unwrap_err().kind(),
+        io::ErrorKind::ConnectionReset
+    );
+    drop(reading);
+    let ready = futures_lite::future::block_on(
+        descriptor
+            .inner
+            .registration
+            .get()
+            .unwrap()
+            .ready(tokio::io::Interest::WRITABLE),
+    )
+    .unwrap()
+    .ready();
+    assert!(
+        ready.is_write_closed(),
+        "the error was reported as write closure"
+    );
+    while crate::socket_io::send(descriptor.get_ref(), &[0; 100]).is_ok() {}
+    (descriptor, peer, address)
+}
+
+/// Read every datagram queued at `peer`.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn drain(peer: &std::os::unix::net::UnixDatagram) {
+    peer.set_nonblocking(true).unwrap();
+    while peer.recv(&mut [0; 100]).is_ok() {}
+}
+
+/// A counting send of one 100-byte datagram.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn counted_send(
+    attempts: &std::sync::atomic::AtomicUsize,
+) -> impl FnMut(&socket2::Socket) -> io::Result<usize> + Send + '_ {
+    move |socket| {
+        attempts.fetch_add(1, Ordering::Relaxed);
+        crate::socket_io::send(socket, &[1; 100])
+    }
+}
+
+/// The inode of `socket`'s file.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn inode(socket: &TokioSocket) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(format!(
+        "/proc/self/fd/{}",
+        std::os::fd::AsRawFd::as_raw_fd(socket)
+    ))
+    .unwrap()
+    .ino()
+}
+
+/// The epoll entries, across this process's epoll instances, and the open descriptors that refer to the socket file with `inode`.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn registrations_and_descriptors(inode: u64) -> (usize, usize) {
+    // mio's registry clones its epoll descriptor, so one instance can appear under several descriptors; count each entry once, by its descriptor number.
+    let (mut entries, mut descriptors) = (std::collections::HashSet::new(), 0);
+    for entry in std::fs::read_dir("/proc/self/fd").unwrap().flatten() {
+        let Ok(target) = std::fs::read_link(entry.path()) else {
+            continue;
+        };
+        if target.to_str() == Some(&format!("socket:[{inode}]")) {
+            descriptors += 1;
+        } else if target.to_str() == Some("anon_inode:[eventpoll]") {
+            let information = std::fs::read_to_string(format!(
+                "/proc/self/fdinfo/{}",
+                entry.file_name().to_str().unwrap()
+            ))
+            .unwrap_or_default();
+            entries.extend(
+                information
+                    .lines()
+                    .filter(|line| {
+                        line.starts_with("tfd:") && line.contains(&format!(" ino:{inode:x} "))
+                    })
+                    .map(|line| line.split_whitespace().nth(1).map(str::to_owned)),
+            );
+        }
+    }
+    (entries.len(), descriptors)
+}
+
+/// After a socket error that epoll reported as write closure, a write that would block parks until the socket can take writes, whether it holds the polling waker or waits on the waiter list.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[test]
+fn a_write_that_would_block_after_a_socket_error_parks_until_the_socket_can_take_writes() {
+    crate::test_support::run(|| {
+        for reserved in [false, true] {
+            let (descriptor, peer, _) = reset_and_full();
+            descriptor
+                .inner
+                .write_waiting
+                .store(reserved, Ordering::Release);
+            let attempts = std::sync::atomic::AtomicUsize::new(0);
+            let mut writing = Box::pin(descriptor.io(Interest::Writable, counted_send(&attempts)));
+            let (flag, waker) = woken();
+            assert!(
+                writing
+                    .as_mut()
+                    .poll(&mut std::task::Context::from_waker(&waker))
+                    .is_pending()
+            );
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(
+                !flag.0.load(Ordering::Acquire),
+                "nothing woke the parked write"
+            );
+            // The direct attempt, and the attempt at the writability that the error came with.
+            assert_eq!(attempts.load(Ordering::Relaxed), 2);
+            drain(&peer);
+            assert_eq!(finish(&mut writing, &flag, &waker).unwrap(), 100);
+            assert_eq!(attempts.load(Ordering::Relaxed), 3);
+            descriptor
+                .inner
+                .write_waiting
+                .store(false, Ordering::Release);
+        }
+    });
+}
+
+/// After a socket error that epoll reported as write closure, a wait for writability on a socket whose send buffer is full parks until the socket can take writes.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[test]
+fn a_writability_wait_after_a_socket_error_parks_until_the_socket_can_take_writes() {
+    crate::test_support::run(|| {
+        let (descriptor, peer, _) = reset_and_full();
+        // A write's `WouldBlock` clears the writability that the error came with, as it would before such a wait.
+        assert!(
+            descriptor
+                .attempt(Interest::Writable, &mut |socket| crate::socket_io::send(
+                    socket, &[1; 100]
+                ))
+                .is_err()
+        );
+        let mut waiting = Box::pin(descriptor.wait(Interest::Writable));
+        let (flag, waker) = woken();
+        assert!(
+            waiting
+                .as_mut()
+                .poll(&mut std::task::Context::from_waker(&waker))
+                .is_pending()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(
+            !flag.0.load(Ordering::Acquire),
+            "nothing woke the parked wait"
+        );
+        drain(&peer);
+        finish(&mut waiting, &flag, &waker).unwrap();
+    });
+}
+
+/// A write that would block on a socket that never had an error waits on its own registration, without a fresh one.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[test]
+fn a_write_that_would_block_without_a_socket_error_waits_without_a_fresh_registration() {
+    crate::test_support::run(|| {
+        let (native, peer) = std::os::unix::net::UnixDatagram::pair().unwrap();
+        let descriptor = TokioSocket::new(
+            crate::test_support::runtime().handle(),
+            socket2::Socket::from(std::os::fd::OwnedFd::from(native)),
+        )
+        .unwrap();
+        while crate::socket_io::send(descriptor.get_ref(), &[0; 100]).is_ok() {}
+        let attempts = std::sync::atomic::AtomicUsize::new(0);
+        let mut writing = Box::pin(descriptor.io(Interest::Writable, counted_send(&attempts)));
+        let (flag, waker) = woken();
+        assert!(
+            writing
+                .as_mut()
+                .poll(&mut std::task::Context::from_waker(&waker))
+                .is_pending()
+        );
+        assert_eq!(registrations_and_descriptors(inode(&descriptor)), (1, 1));
+        drain(&peer);
+        assert_eq!(finish(&mut writing, &flag, &waker).unwrap(), 100);
+    });
+}
+
+/// While a write waits on a fresh registration after a socket error, a pending read on the socket receives what arrives, and a second pending write parks too; both writes then complete once the socket can take writes.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[test]
+fn a_pending_read_and_a_second_write_complete_undisturbed_while_a_write_waits_after_a_socket_error()
+{
+    crate::test_support::run(|| {
+        let (descriptor, peer, address) = reset_and_full();
+        let (first_attempts, second_attempts) = (
+            std::sync::atomic::AtomicUsize::new(0),
+            std::sync::atomic::AtomicUsize::new(0),
+        );
+        let mut first = Box::pin(descriptor.io(Interest::Writable, counted_send(&first_attempts)));
+        let mut second =
+            Box::pin(descriptor.io(Interest::Writable, counted_send(&second_attempts)));
+        let mut buffer = [0; 16];
+        let mut reading = Box::pin(descriptor.io(Interest::Readable, |socket| {
+            crate::socket_io::recv(socket, &mut buffer)
+        }));
+        let (first_flag, first_waker) = woken();
+        let (second_flag, second_waker) = woken();
+        let (read_flag, read_waker) = woken();
+        assert!(
+            first
+                .as_mut()
+                .poll(&mut std::task::Context::from_waker(&first_waker))
+                .is_pending()
+        );
+        assert!(
+            second
+                .as_mut()
+                .poll(&mut std::task::Context::from_waker(&second_waker))
+                .is_pending()
+        );
+        assert!(
+            reading
+                .as_mut()
+                .poll(&mut std::task::Context::from_waker(&read_waker))
+                .is_pending()
+        );
+        assert_eq!(registrations_and_descriptors(inode(&descriptor)), (3, 3));
+        peer.send_to_addr(b"data", &address).unwrap();
+        assert_eq!(finish(&mut reading, &read_flag, &read_waker).unwrap(), 4);
+        drop(reading);
+        assert_eq!(&buffer[..4], b"data");
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(
+            (
+                first_attempts.load(Ordering::Relaxed),
+                second_attempts.load(Ordering::Relaxed)
+            ),
+            (2, 1),
+            "the read woke neither write to retry"
+        );
+        drain(&peer);
+        assert_eq!(finish(&mut first, &first_flag, &first_waker).unwrap(), 100);
+        assert_eq!(
+            finish(&mut second, &second_flag, &second_waker).unwrap(),
+            100
+        );
+        assert_eq!(registrations_and_descriptors(inode(&descriptor)), (1, 1));
+    });
+}
+
+/// Dropping a write while it waits on a fresh registration after a socket error removes that registration from epoll and closes its duplicate descriptor, whether the write held the polling waker or waited on the waiter list.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[test]
+fn dropping_a_write_waiting_after_a_socket_error_leaves_no_epoll_entry_or_duplicate() {
+    crate::test_support::run(|| {
+        for reserved in [false, true] {
+            let (descriptor, _peer, _) = reset_and_full();
+            descriptor
+                .inner
+                .write_waiting
+                .store(reserved, Ordering::Release);
+            let attempts = std::sync::atomic::AtomicUsize::new(0);
+            let mut writing = Box::pin(descriptor.io(Interest::Writable, counted_send(&attempts)));
+            let (_flag, waker) = woken();
+            assert!(
+                writing
+                    .as_mut()
+                    .poll(&mut std::task::Context::from_waker(&waker))
+                    .is_pending()
+            );
+            assert_eq!(registrations_and_descriptors(inode(&descriptor)), (2, 2));
+            drop(writing);
+            assert_eq!(registrations_and_descriptors(inode(&descriptor)), (1, 1));
+            descriptor
+                .inner
+                .write_waiting
+                .store(false, Ordering::Release);
+        }
+    });
+}
+
+/// Closing a socket whose write was forgotten while it waited on a fresh registration after a socket error also deregisters and closes that registration's duplicate, so no descriptor of the socket's file stays open.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[test]
+fn closing_a_socket_whose_write_was_forgotten_while_it_waited_after_a_socket_error_closes_its_file()
+{
+    crate::test_support::run(|| {
+        let (descriptor, peer, _) = reset_and_full();
+        let attempts = std::sync::atomic::AtomicUsize::new(0);
+        {
+            let mut writing = Box::pin(descriptor.io(Interest::Writable, counted_send(&attempts)));
+            let (_flag, waker) = woken();
+            assert!(
+                writing
+                    .as_mut()
+                    .poll(&mut std::task::Context::from_waker(&waker))
+                    .is_pending()
+            );
+            std::mem::forget(writing);
+        }
+        let file = inode(&descriptor);
+        assert_eq!(registrations_and_descriptors(file), (2, 2));
+        descriptor.into_close()().unwrap();
+        assert_eq!(registrations_and_descriptors(file), (0, 0));
+        drop(peer);
+    });
+}
+
+/// A write that would block after a socket error fails with the error of duplicating the descriptor for its fresh registration, whether it held the polling waker or waited on the waiter list.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[test]
+fn a_write_whose_descriptor_cannot_be_duplicated_after_a_socket_error_fails_with_that_error() {
+    crate::test_support::run(|| {
+        for reserved in [false, true] {
+            let (descriptor, _peer, _) = reset_and_full();
+            descriptor
+                .inner
+                .write_waiting
+                .store(reserved, Ordering::Release);
+            let attempts = std::sync::atomic::AtomicUsize::new(0);
+            DUPLICATE_ERROR.with(|slot| slot.set(Some(io::ErrorKind::OutOfMemory)));
+            let result = futures_lite::future::block_on(
+                descriptor.io(Interest::Writable, counted_send(&attempts)),
+            );
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::OutOfMemory);
+            descriptor
+                .inner
+                .write_waiting
+                .store(false, Ordering::Release);
+        }
+    });
+}
+
+/// A write waiting on a fresh registration after a socket error fails with a second socket error that arrives while it waits, whether it holds the polling waker or waits on the waiter list.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[test]
+fn a_write_waiting_after_a_socket_error_fails_with_a_second_error() {
+    crate::test_support::run(|| {
+        for reserved in [false, true] {
+            let (descriptor, peer, address) = reset_and_full();
+            descriptor
+                .inner
+                .write_waiting
+                .store(reserved, Ordering::Release);
+            let attempts = std::sync::atomic::AtomicUsize::new(0);
+            let mut writing = Box::pin(descriptor.io(Interest::Writable, counted_send(&attempts)));
+            let (flag, waker) = woken();
+            assert!(
+                writing
+                    .as_mut()
+                    .poll(&mut std::task::Context::from_waker(&waker))
+                    .is_pending()
+            );
+            // Disconnecting again, with this socket's datagrams queued, resets it again.
+            peer.connect_addr(&address).unwrap();
+            let unspecified = libc::sockaddr {
+                sa_family: libc::AF_UNSPEC as libc::sa_family_t,
+                sa_data: [0; 14],
+            };
+            // SAFETY: A live sockaddr of the length passed.
+            let disconnected = unsafe {
+                libc::connect(
+                    std::os::fd::AsRawFd::as_raw_fd(&peer),
+                    &unspecified,
+                    size_of::<libc::sockaddr>() as libc::socklen_t,
+                )
+            };
+            assert_eq!(disconnected, 0);
+            assert_eq!(
+                finish(&mut writing, &flag, &waker).unwrap_err().kind(),
+                io::ErrorKind::ConnectionReset
+            );
+            descriptor
+                .inner
+                .write_waiting
+                .store(false, Ordering::Release);
+        }
+    });
+}
+
+/// A pending read on an established stream keeps the read waker reserved, so another read can't take it, until the read is dropped.
+#[cfg(unix)]
+#[test]
+fn a_pending_established_read_keeps_the_read_waker_reserved_until_dropped() {
+    use base_scheduler::*;
+    use futures_lite::future::{block_on, poll_once};
+    crate::test_support::run(|| {
+        block_on(async {
+            let scheduler = crate::test_support::scheduler();
+            let (native, mut peer) = tcp_pair();
+            let socket = TokioSocket::new(&scheduler.runtime, native.into()).unwrap();
+            let mut reader = scheduler.socket_stream_reader(&socket).unwrap();
+            establish(&mut reader, &mut peer).await;
+            let mut buffer = [0; 8];
+            let mut reading = Box::pin(socket.established_read().unwrap().read(
+                |native| crate::socket_io::recv(native, &mut buffer),
+                |_| false,
+            ));
+            assert!(poll_once(&mut reading).await.is_none());
+            assert!(socket.inner.read_waiting.load(Ordering::Acquire));
+            assert!(socket.established_read().is_none());
+            drop(reading);
+            assert!(!socket.inner.read_waiting.load(Ordering::Acquire));
         });
     });
 }

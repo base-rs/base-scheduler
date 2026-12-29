@@ -17,6 +17,49 @@ pub(crate) struct RegisteredSocket {
     read_waiting: AtomicBool,
     write_waiting: AtomicBool,
     registration: tokio::sync::OnceCell<tokio::io::unix::AsyncFd<Arc<socket2::Socket>>>,
+    /// The fresh registration on which the write holding the polling waker waits while `registration` reports write closure that the socket no longer has; see `stale_write_closure`.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    rescue: Rescue,
+}
+
+/// One registration of a duplicate of the socket's descriptor, owned by whichever write holds the polling waker. Each swap hands over the box whole, so taking and returning it needs no lock.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[derive(Debug, Default)]
+struct Rescue(std::sync::atomic::AtomicPtr<tokio::io::unix::AsyncFd<socket2::Socket>>);
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+impl Rescue {
+    fn own(
+        pointer: *mut tokio::io::unix::AsyncFd<socket2::Socket>,
+    ) -> Option<Box<tokio::io::unix::AsyncFd<socket2::Socket>>> {
+        // SAFETY: Every non-null pointer in the slot came from `Box::into_raw` in `put`, and each swap that returns it removes it from the slot, so it is owned once.
+        (!pointer.is_null()).then(|| unsafe { Box::from_raw(pointer) })
+    }
+
+    fn take(&self) -> Option<Box<tokio::io::unix::AsyncFd<socket2::Socket>>> {
+        Self::own(self.0.swap(std::ptr::null_mut(), Ordering::Acquire))
+    }
+
+    fn put(&self, registration: Box<tokio::io::unix::AsyncFd<socket2::Socket>>) {
+        drop(Self::own(
+            self.0.swap(Box::into_raw(registration), Ordering::AcqRel),
+        ));
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+impl Drop for Rescue {
+    fn drop(&mut self) {
+        // Dropping the registration deregisters the duplicate before closing it, so no epoll entry outlives its descriptor.
+        drop(self.take());
+    }
+}
+
+/// With epoll (Linux, Android), mio reports a socket error that comes with writability, or alone, as write closure, and Tokio keeps write closure for good. The error itself is consumed by the next syscall, after which the socket can take writes again, so a write that would block while its registration reports write closure without writability would find that readiness at once at every retry. Such a write waits on a fresh registration of a duplicate of the descriptor, which starts from the socket's present state, and retries once it reports. This works around tokio-rs/tokio#5550, Tokio's readiness that an `EPOLLERR` sets and nothing clears, and can go once that is fixed. kqueue (macOS, FreeBSD) marks write closure only at `EV_EOF`, which a socket error doesn't bring, so its readiness needs no rescue.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn stale_write_closure(ready: tokio::io::Ready) -> bool {
+    // `Ready::is_writable` also counts write closure, so test the writability bit itself.
+    ready.is_write_closed() && (ready & tokio::io::Ready::WRITABLE).is_empty()
 }
 
 #[cfg(unix)]
@@ -33,6 +76,8 @@ impl RegisteredSocket {
             read_waiting: AtomicBool::new(false),
             write_waiting: AtomicBool::new(false),
             registration: tokio::sync::OnceCell::new(),
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            rescue: Rescue::default(),
         }
     }
 
@@ -69,6 +114,9 @@ impl RegisteredSocket {
     }
 
     fn into_inner(self) -> socket2::Socket {
+        // The rescue's duplicate would keep the socket open past its close.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        drop(self.rescue);
         drop(self.registration);
         Arc::try_unwrap(self.socket).expect("socket registration releases its private socket owner")
     }
@@ -91,6 +139,52 @@ impl RegisteredSocket {
                 .map_err(io::Error::from)
             })
             .await
+    }
+
+    /// A registration, for writability only, of a duplicate of the descriptor.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cold]
+    fn fresh_registration(&self) -> io::Result<tokio::io::unix::AsyncFd<socket2::Socket>> {
+        let _scope = self.runtime.enter();
+        let duplicate = self.socket.try_clone();
+        // A per-thread, one-shot test shim makes a failed duplication deterministic.
+        #[cfg(test)]
+        let duplicate = tests::DUPLICATE_ERROR
+            .with(|slot| slot.take())
+            .map_or(duplicate, |error| Err(error.into()));
+        let duplicate = duplicate?;
+        // SAFETY: The registration owns its duplicate alone and closes it only when dropped, after deregistering it.
+        unsafe {
+            tokio::io::unix::AsyncFd::register_with_interest(
+                duplicate,
+                tokio::io::Interest::WRITABLE,
+            )
+        }
+        .map_err(io::Error::from)
+    }
+
+    /// Wait on a fresh registration until the socket can take writes or reports an error; see `stale_write_closure`. The registration is dropped as it reports, so each wait starts again from the socket's state.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    async fn rescue(&self) -> io::Result<()> {
+        let registration = self.fresh_registration()?;
+        // The registration is this wait's alone, so its polling waker is too. Polling it, rather than awaiting `writable`, keeps the list wait the only caller of Tokio's readiness future, which it then inlines.
+        std::future::poll_fn(|context| registration.poll_write_ready(context).map_ok(drop)).await
+    }
+
+    /// `rescue` for the write holding the polling waker, whose registration waits in `self.rescue` between polls.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cold]
+    #[inline(never)]
+    fn poll_rescue(&self, context: &mut std::task::Context<'_>) -> std::task::Poll<io::Result<()>> {
+        let registration = match self.rescue.take() {
+            Some(registration) => registration,
+            None => Box::new(self.fresh_registration()?),
+        };
+        let polled = registration.poll_write_ready(context).map_ok(drop);
+        if polled.is_pending() {
+            self.rescue.put(registration);
+        }
+        polled
     }
 }
 
@@ -124,19 +218,27 @@ impl<'a> EstablishedRead<'a> {
         Operation: FnMut(&socket2::Socket) -> io::Result<Output>,
         Drained: Fn(&Output) -> bool,
     {
+        let EstablishedRead {
+            inner,
+            registration,
+            waiter,
+        } = self;
+        // The read keeps the reservation; its drop releases it.
+        std::mem::forget(waiter);
         ReadyIo {
-            inner: self.inner,
-            registration: self.registration,
+            inner,
+            registration,
             readable: true,
             operation,
             mark_connected: false,
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            rescuing: false,
             drained,
-            _waiter: self.waiter,
         }
     }
 }
 
-/// The reserved-waiter readiness loop: one compact future, so a pending operation retains only borrows, its closure and the reservation.
+/// The reserved-waiter readiness loop: one compact future, so a pending operation retains only borrows and its closure. It holds the reservation of its direction's polling waker, which its drop releases.
 #[cfg(unix)]
 pub(crate) struct ReadyIo<'a, Operation, Drained> {
     inner: &'a RegisteredSocket,
@@ -144,8 +246,26 @@ pub(crate) struct ReadyIo<'a, Operation, Drained> {
     readable: bool,
     operation: Operation,
     mark_connected: bool,
+    /// Whether this write's wait is in `RegisteredSocket::rescue`.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    rescuing: bool,
     drained: Drained,
-    _waiter: PollWaiter<'a>,
+}
+
+#[cfg(unix)]
+impl<Operation, Drained> Drop for ReadyIo<'_, Operation, Drained> {
+    fn drop(&mut self) {
+        if self.readable {
+            self.inner.read_waiting.store(false, Ordering::Release);
+        } else {
+            // A write dropped while it waits on the rescue drops that registration too, before another write can take the waker.
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            if self.rescuing {
+                drop(self.inner.rescue.take());
+            }
+            self.inner.write_waiting.store(false, Ordering::Release);
+        }
+    }
 }
 
 // No field is structurally pinned: the closure is only called through `&mut`.
@@ -166,15 +286,26 @@ where
     ) -> std::task::Poll<Self::Output> {
         let this = self.get_mut();
         loop {
-            let mut ready = std::task::ready!(if this.readable {
-                this.registration.poll_read_ready(context)
+            let mut ready = if this.readable {
+                std::task::ready!(this.registration.poll_read_ready(context))?
             } else {
-                this.registration.poll_write_ready(context)
-            })?;
-            if let Ok(result) = ready.try_io(|_| (this.operation)(this.inner.get_ref())) {
-                this.inner
-                    .completed(&mut ready, &result, this.mark_connected, &this.drained);
-                return std::task::Poll::Ready(result);
+                let ready = std::task::ready!(this.registration.poll_write_ready(context))?;
+                #[cfg(any(target_os = "linux", target_os = "android"))]
+                if stale_write_closure(ready.ready()) {
+                    this.rescuing = true;
+                    std::task::ready!(this.inner.poll_rescue(context))?;
+                    this.rescuing = false;
+                }
+                ready
+            };
+            // `try_io`, written out so that its inlining here doesn't depend on this function's size.
+            match (this.operation)(this.inner.get_ref()) {
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => ready.clear_ready(),
+                result => {
+                    this.inner
+                        .completed(&mut ready, &result, this.mark_connected, &this.drained);
+                    return std::task::Poll::Ready(result);
+                }
             }
         }
     }
@@ -499,6 +630,13 @@ impl TokioSocket {
             }
             loop {
                 let mut ready = registration.ready(interest).await?;
+                #[cfg(any(target_os = "linux", target_os = "android"))]
+                if interest == tokio::io::Interest::WRITABLE && stale_write_closure(ready.ready()) {
+                    drop(ready);
+                    // Boxed, so this cold wait adds nothing to the operation's future.
+                    Box::pin(self.inner.rescue()).await?;
+                    continue;
+                }
                 if let Ok(result) = ready.try_io(|_| operation(self.inner.get_ref())) {
                     self.inner
                         .completed(&mut ready, &result, mark_connected, &drained);
@@ -512,8 +650,9 @@ impl TokioSocket {
             readable: interest == tokio::io::Interest::READABLE,
             operation,
             mark_connected,
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            rescuing: false,
             drained,
-            _waiter: PollWaiter(waiting),
         }
         .await
     }
