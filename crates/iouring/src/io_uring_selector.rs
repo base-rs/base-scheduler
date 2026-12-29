@@ -315,7 +315,7 @@ impl Controller {
         }
     }
 
-    // `try_update` is not available on the supported Rust 1.85 toolchain.
+    // `try_update` is newer than the supported Rust 1.88 toolchain.
     #[allow(deprecated)]
     fn next_identifier(&self) -> io::Result<u64> {
         self.next_identifier
