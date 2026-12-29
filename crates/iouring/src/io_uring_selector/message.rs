@@ -1,8 +1,9 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-use super::socket::{retain_socket, retry_operation};
+use super::socket::{Wait, WouldBlock, retain_socket, retry_operation};
 use super::*;
+use crate::retained_socket::ShutdownProbe;
 use crate::retained_socket::Transfer;
 use crate::{Interest, SocketMessage};
 use base_scheduler::vectors::sequence_window;
@@ -95,8 +96,12 @@ impl<B: IoBufSequence> PendingRequest for MessageRequest<B> {
                     header.msg_control = self.control.get().cast();
                     header.msg_controllen = ecn::CONTROL_SPACE;
                 }
+                let flags = receive_flags(flags);
+                // Tests stand in for either kernel's completion of a receive after a read shutdown, whatever the kernel; nothing of this is built outside them.
+                #[cfg(test)]
+                let flags = tests::ring_receive_flags(flags);
                 opcode::RecvMsg::new(descriptor, self.header.get())
-                    .flags(receive_flags(flags) as _)
+                    .flags(flags as _)
                     .build()
             }
         }
@@ -105,6 +110,8 @@ impl<B: IoBufSequence> PendingRequest for MessageRequest<B> {
 
     fn finish(mut self: Box<Self>, result: io::Result<usize>) {
         // Original completion (or an unsubmitted failure) ends all kernel access before these exclusive borrows or owner moves.
+        #[cfg(test)]
+        let result = tests::ring_completion(self.operation, result, self.header.get_mut());
         let result = result.and_then(|bytes| self.received(bytes));
         let reply = self
             .reply
@@ -132,7 +139,7 @@ impl<B: IoBufSequence> PendingRequest for MessageRequest<B> {
 impl<B: IoBufSequence> MessageRequest<B> {
     fn received(&mut self, mut bytes: usize) -> io::Result<SocketReceiveResult> {
         let header = self.header.get_mut();
-        // After a read shutdown the kernel retries a receive that found nothing as a blocking one, which returns an empty receive from no sender, as an empty datagram from an unnamed sender also is; only a socket that names every sender rules that out.
+        // After a read shutdown Linux 7.3 retries a receive that found nothing as a blocking one, which returns an empty receive from no sender, as an empty datagram from an unnamed sender also is; only a socket that names every sender rules that out.
         let mut closed = matches!(
             self.operation,
             MessageOperation::Receive(_, crate::retained_socket::Receive::Packet)
@@ -197,6 +204,30 @@ impl<B: IoBufSequence> MessageRequest<B> {
             segment_size: ecn::segment_size(control),
             closed,
         })
+    }
+}
+
+/// The probe of a packet receive's `EAGAIN` completions; a stream receive's always wait. Linux 7.0 completes a ring receive on a nonblocking socket whose reads are shut down with `EAGAIN` while a readiness wait on it is satisfied at once, so without it the receive would submit again for good. The `EAGAIN` that finds the shutdown waits once more, as a datagram can arrive before a concurrent shutdown, and the next completes the receive as closed unless that submission receives the datagram.
+struct PacketProbe(crate::retained_socket::Receive);
+
+impl WouldBlock<SocketReceiveResult> for PacketProbe {
+    type State = Option<ShutdownProbe>;
+    fn begin(&self) -> Self::State {
+        (self.0 == crate::retained_socket::Receive::Packet).then(ShutdownProbe::default)
+    }
+    fn complete(
+        &self,
+        state: &mut Self::State,
+        socket: &impl SocketSource,
+    ) -> Option<SocketReceiveResult> {
+        state
+            .as_mut()?
+            .check(
+                &retain_socket(socket),
+                Err(io::ErrorKind::WouldBlock.into()),
+                crate::retained_socket::closed,
+            )
+            .ok()
     }
 }
 
@@ -415,6 +446,7 @@ impl IoUringSelector {
                     cancellation,
                 )
             },
+            Wait,
             Interest::Writable,
             cancellation,
         )
@@ -464,6 +496,8 @@ impl IoUringSelector {
                     cancellation,
                 )
             },
+            // A packet receive whose reads are shut down can complete with `EAGAIN` while readiness reports the socket at once, so its probe completes it as closed rather than waiting again; see `PacketProbe`.
+            PacketProbe(receive),
             Interest::Readable,
             cancellation,
         )

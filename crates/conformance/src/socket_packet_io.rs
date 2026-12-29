@@ -283,7 +283,7 @@ pub async fn message_reads_return_none_after_a_read_shutdown<S>(
     reader.close().await.unwrap();
 }
 
-/// A `read_into` pending when the socket's reads shut down completes with `closed` set.
+/// A `read_into` pending when the socket's reads shut down completes with `closed` set. Windows reports the shutdown to no read already waiting, so the generated test is ignored there.
 pub async fn a_pending_read_into_reports_closed_at_a_read_shutdown<S>(
     scheduler: &S,
     sender: &S::Socket,
@@ -312,7 +312,7 @@ pub async fn a_pending_read_into_reports_closed_at_a_read_shutdown<S>(
     reader.close().await.unwrap();
 }
 
-/// A `read_owned_vectored` pending when the socket's reads shut down completes with `closed` set and returns its buffers unchanged.
+/// A `read_owned_vectored` pending when the socket's reads shut down completes with `closed` set and returns its buffers unchanged. Windows reports the shutdown to no read already waiting, so the generated test is ignored there.
 pub async fn a_pending_owned_read_reports_closed_at_a_read_shutdown<S>(
     scheduler: &S,
     sender: &S::Socket,
@@ -346,7 +346,7 @@ pub async fn a_pending_owned_read_reports_closed_at_a_read_shutdown<S>(
     reader.close().await.unwrap();
 }
 
-/// A message read pending when the socket's reads shut down completes with `None`.
+/// A message read pending when the socket's reads shut down completes with `None`. Windows reports the shutdown to no read already waiting, so the generated test is ignored there.
 pub async fn a_pending_message_read_returns_none_at_a_read_shutdown<S>(
     scheduler: &S,
     sender: &S::Socket,
@@ -471,12 +471,15 @@ macro_rules! socket_packet_io_tests {
             message_reads_return_none_after_a_read_shutdown => |scheduler, sender, receiver| {
                 $crate::socket_packet_io::message_reads_return_none_after_a_read_shutdown(scheduler, sender, receiver).await;
             },
+            #[cfg_attr(windows, ignore = "Windows reports a read shutdown to no read already waiting; see `SocketShutdown::socket_shutdown`")]
             a_pending_read_into_reports_closed_at_a_read_shutdown => |scheduler, sender, receiver| {
                 $crate::socket_packet_io::a_pending_read_into_reports_closed_at_a_read_shutdown(scheduler, sender, receiver).await;
             },
+            #[cfg_attr(windows, ignore = "Windows reports a read shutdown to no read already waiting; see `SocketShutdown::socket_shutdown`")]
             a_pending_owned_read_reports_closed_at_a_read_shutdown => |scheduler, sender, receiver| {
                 $crate::socket_packet_io::a_pending_owned_read_reports_closed_at_a_read_shutdown(scheduler, sender, receiver).await;
             },
+            #[cfg_attr(windows, ignore = "Windows reports a read shutdown to no read already waiting; see `SocketShutdown::socket_shutdown`")]
             a_pending_message_read_returns_none_at_a_read_shutdown => |scheduler, sender, receiver| {
                 $crate::socket_packet_io::a_pending_message_read_returns_none_at_a_read_shutdown(scheduler, sender, receiver).await;
             },

@@ -5,7 +5,90 @@ use super::super::tests::{drain, drive, pair};
 use super::*;
 use crate::SocketMessage;
 use futures_lite::future::{block_on, poll_once};
+use std::cell::{Cell, RefCell};
 use std::sync::atomic::AtomicUsize;
+
+/// How this thread's ring receives complete, so that a test covers a kernel's behaviour after a read shutdown whatever kernel runs it.
+#[derive(Clone, Copy, PartialEq)]
+enum RingReceive {
+    /// As the running kernel completes them.
+    Kernel,
+    /// With `EAGAIN` while nothing is queued, as Linux 7.0 completes one on a nonblocking socket.
+    WouldBlock,
+    /// Empty and from no sender while nothing is queued, as Linux 7.3 completes one after a read shutdown.
+    Empty,
+}
+
+/// A hook and the empty ring receive, counting from one, at which it runs.
+type AfterEmpty = Option<(usize, Box<dyn FnOnce()>)>;
+
+thread_local! {
+    static RING_RECEIVE: Cell<RingReceive> = const { Cell::new(RingReceive::Kernel) };
+    /// Runs at the given ring receive, counting from one, of those that complete with nothing queued.
+    static AFTER_EMPTY_RING_RECEIVE: RefCell<AfterEmpty> = const { RefCell::new(None) };
+}
+
+/// Ring receives on this thread complete as `mode` says until this is dropped.
+struct RingReceives;
+
+impl RingReceives {
+    fn new(mode: RingReceive) -> Self {
+        RING_RECEIVE.set(mode);
+        Self
+    }
+
+    fn after_empty(self, count: usize, hook: impl FnOnce() + 'static) -> Self {
+        AFTER_EMPTY_RING_RECEIVE.with(|after| *after.borrow_mut() = Some((count, Box::new(hook))));
+        self
+    }
+}
+
+impl Drop for RingReceives {
+    fn drop(&mut self) {
+        RING_RECEIVE.set(RingReceive::Kernel);
+        AFTER_EMPTY_RING_RECEIVE.with(|after| after.borrow_mut().take());
+    }
+}
+
+/// A ring receive's flags: one that stands in for a kernel never waits, so that it finds the socket as it is at submission.
+pub(super) fn ring_receive_flags(flags: libc::c_int) -> libc::c_int {
+    match RING_RECEIVE.get() {
+        RingReceive::Kernel => flags,
+        RingReceive::WouldBlock | RingReceive::Empty => flags | libc::MSG_DONTWAIT,
+    }
+}
+
+/// A ring operation's completion as the kernel this thread stands in for gives it.
+pub(super) fn ring_completion(
+    operation: MessageOperation,
+    result: io::Result<usize>,
+    header: &mut libc::msghdr,
+) -> io::Result<usize> {
+    let MessageOperation::Receive(..) = operation else {
+        return result;
+    };
+    match result {
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+            let hook = AFTER_EMPTY_RING_RECEIVE.with(|after| {
+                let mut after = after.borrow_mut();
+                let (count, _) = after.as_mut()?;
+                *count -= 1;
+                if *count == 0 { after.take() } else { None }
+            });
+            if let Some((_, hook)) = hook {
+                hook();
+            }
+            match RING_RECEIVE.get() {
+                RingReceive::Empty => {
+                    header.msg_namelen = 0;
+                    Ok(0)
+                }
+                RingReceive::Kernel | RingReceive::WouldBlock => Err(error),
+            }
+        }
+        result => result,
+    }
+}
 
 async fn socket(selector: &IoUringSelector) -> NativeSocket {
     let never = Cancellation::never();
@@ -474,11 +557,13 @@ fn shut_down(
     (socket, peer)
 }
 
+/// Linux 7.3's empty completion, whatever the kernel: a datagram queued after it is received by the receive again.
 #[test]
 fn a_datagram_queued_after_the_kernel_receive_finds_the_shutdown_is_received() {
     let (selector, mut driver) = pair(2);
     let never = Cancellation::never();
     let (socket, peer) = shut_down(&selector, &mut driver);
+    let _receives = RingReceives::new(RingReceive::Empty);
     let address = socket.local_addr().unwrap();
     // The datagram arrives after the kernel's receive found the shutdown, as one checked for before a concurrent shutdown can.
     super::super::tests::BEFORE_SYSCALL.with(|hook| {
@@ -505,11 +590,13 @@ fn a_datagram_queued_after_the_kernel_receive_finds_the_shutdown_is_received() {
     drain(&selector, &mut driver);
 }
 
+/// Linux 7.3's empty completion, whatever the kernel: an error from the receive again is reported.
 #[test]
 fn an_error_receiving_again_after_the_kernel_receive_finds_the_shutdown_is_reported() {
     let (selector, mut driver) = pair(2);
     let never = Cancellation::never();
     let (socket, _peer) = shut_down(&selector, &mut driver);
+    let _receives = RingReceives::new(RingReceive::Empty);
     let _failures = super::super::tests::Failures::new([(
         "message-receive-again",
         io::Error::from_raw_os_error(libc::ECONNREFUSED),
@@ -525,6 +612,91 @@ fn an_error_receiving_again_after_the_kernel_receive_finds_the_shutdown_is_repor
         ),
     );
     assert_eq!(result.unwrap_err().raw_os_error(), Some(libc::ECONNREFUSED));
+    drain(&selector, &mut driver);
+}
+
+fn receive_packet(
+    selector: &IoUringSelector,
+    driver: &mut IoUringDriver,
+    socket: &NativeSocket,
+) -> (io::Result<SocketReceiveResult>, [Vec<u8>; 1]) {
+    let (result, buffers) = drive(
+        driver,
+        selector.socket_recvmsg(
+            socket,
+            [vec![0; 4]],
+            SocketReceiveFlags::default(),
+            crate::retained_socket::Receive::Packet,
+            &Cancellation::never(),
+        ),
+    );
+    (result.map_err(io::Error::from), buffers)
+}
+
+/// The running kernel's completion, whichever it is: Linux 7.0 completes the ring receive with `EAGAIN`, so the probe completes it, and Linux 7.3 completes it empty, so the request does.
+#[test]
+fn a_packet_receive_after_a_read_shutdown_completes_as_closed_on_the_running_kernel() {
+    let (selector, mut driver) = pair(2);
+    let (socket, _peer) = shut_down(&selector, &mut driver);
+    let (result, buffers) = receive_packet(&selector, &mut driver, &socket);
+    assert_eq!(result.unwrap(), crate::retained_socket::closed());
+    assert_eq!(buffers, [vec![0; 4]]);
+    drain(&selector, &mut driver);
+}
+
+/// Linux 7.0's `EAGAIN` completion, whatever the kernel: the probe completes the receive as closed.
+#[test]
+fn a_packet_receive_completing_with_would_block_after_a_read_shutdown_completes_as_closed() {
+    let (selector, mut driver) = pair(2);
+    let (socket, _peer) = shut_down(&selector, &mut driver);
+    let _receives = RingReceives::new(RingReceive::WouldBlock);
+    let (result, buffers) = receive_packet(&selector, &mut driver, &socket);
+    assert_eq!(result.unwrap(), crate::retained_socket::closed());
+    assert_eq!(buffers, [vec![0; 4]]);
+    drain(&selector, &mut driver);
+}
+
+/// Linux 7.0's `EAGAIN` completion, whatever the kernel: the `EAGAIN` that finds the shutdown stands, so a datagram queued as it does is received.
+#[test]
+fn a_datagram_queued_as_a_would_block_completion_finds_the_shutdown_is_received() {
+    let (selector, mut driver) = pair(2);
+    let (socket, peer) = shut_down(&selector, &mut driver);
+    let address = socket.local_addr().unwrap();
+    // The first `EAGAIN` is taken at its word and the second asks, so the datagram is queued at the second.
+    let _receives = RingReceives::new(RingReceive::WouldBlock).after_empty(2, move || {
+        peer.send_to(b"late", address).unwrap();
+    });
+    let (result, buffers) = receive_packet(&selector, &mut driver, &socket);
+    let result = result.unwrap();
+    assert_eq!((result.bytes, result.closed), (4, false));
+    assert_eq!(buffers, [b"late".to_vec()]);
+    drain(&selector, &mut driver);
+}
+
+/// Linux 7.0's `EAGAIN` completion, whatever the kernel: a stream receive has no probe, so it waits for data.
+#[test]
+fn a_stream_receive_completing_with_would_block_waits_for_data() {
+    use std::io::Write;
+    let (selector, mut driver) = pair(2);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (mut server, _) = listener.accept().unwrap();
+    let socket = selector.register_socket(client).unwrap();
+    let _receives = RingReceives::new(RingReceive::WouldBlock).after_empty(1, move || {
+        server.write_all(b"data").unwrap();
+    });
+    let (result, buffers) = drive(
+        &mut driver,
+        selector.socket_recvmsg(
+            &socket,
+            [vec![0; 4]],
+            SocketReceiveFlags::default(),
+            crate::retained_socket::Receive::Stream,
+            &Cancellation::never(),
+        ),
+    );
+    assert_eq!(result.unwrap().bytes, 4);
+    assert_eq!(buffers, [b"data".to_vec()]);
     drain(&selector, &mut driver);
 }
 

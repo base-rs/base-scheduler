@@ -33,6 +33,7 @@ fn transient_socket_failures_retry_and_preserve_the_owner() {
                     };
                     async move { (result, buffer) }
                 },
+                Wait,
                 Interest::Writable,
                 &never,
             ),
@@ -48,6 +49,7 @@ fn transient_socket_failures_retry_and_preserve_the_owner() {
         &socket,
         vec![9],
         |buffer| async { (Err::<usize, _>(io::ErrorKind::WouldBlock.into()), buffer) },
+        Wait,
         Interest::Readable,
         &token,
     ));
@@ -176,6 +178,7 @@ fn socket_retries_keep_the_original_ring_across_threads_and_nested_workers() {
             };
             async move { (result, buffer) }
         },
+        Wait,
         Interest::Writable,
         &never,
     ));
@@ -230,6 +233,7 @@ fn socket_retry_readiness_cancels_and_closes_after_kernel_submission() {
                 attempts += 1;
                 async { (Err::<usize, _>(io::ErrorKind::WouldBlock.into()), buffer) }
             },
+            Wait,
             Interest::Readable,
             &token,
         ));
@@ -439,6 +443,7 @@ fn abandoned_retry_wait_retains_the_owned_lane_until_poll_retirement() {
         &socket,
         owner,
         |owner| async { (Err::<usize, _>(io::ErrorKind::WouldBlock.into()), owner) },
+        Wait,
         Interest::Readable,
         &never,
     ));
