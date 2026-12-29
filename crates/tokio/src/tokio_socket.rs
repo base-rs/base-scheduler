@@ -480,17 +480,23 @@ impl TokioSocket {
             Some(registration) => registration,
             None => self.inner.registration().await?,
         };
-        let interest = tokio_interest(interest);
+        let mut interest = tokio_interest(interest);
         // Tokio's poll methods keep one waker per direction. Reserve that slot for one operation until completion or drop; concurrent operations use Tokio's independent multi-waiter list. Forgetting a reservation only leaves later operations on the multi-waiter path.
         let waiting = if interest == tokio::io::Interest::READABLE {
             &self.inner.read_waiting
         } else {
             &self.inner.write_waiting
         };
-        if waiting
-            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
+        // With epoll, a socket error that comes without a hangup, such as the refusal a connected datagram socket receives by ICMP, is reported as error, writable and write-closed readiness, which wakes Tokio's waiter list but not its read slot; reads on sockets other than streams therefore wait on the list, with error interest. A stream's errors ordinarily come with the hangup that wakes its read slot. Unlike the slot's `poll_ready`, the list wait charges no cooperative budget.
+        let datagram_read = interest == tokio::io::Interest::READABLE && !self.inner.stream;
+        if datagram_read
+            || waiting
+                .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_err()
         {
+            if datagram_read {
+                interest |= tokio::io::Interest::ERROR;
+            }
             loop {
                 let mut ready = registration.ready(interest).await?;
                 if let Ok(result) = ready.try_io(|_| operation(self.inner.get_ref())) {
