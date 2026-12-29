@@ -3,8 +3,9 @@
 
 use crate::{TokioScheduler, TokioSocket};
 use base_scheduler::{
-    Cancellation, Ecn, OperationResult, ReceiveEcn, SendEcn, SocketGetOption, SocketKeepalive,
-    SocketOption, SocketRegistration, SocketReuseAddress, SocketSetOption, TcpNoDelay,
+    Cancellation, Ecn, OperationResult, ReceiveCoalescing, ReceiveEcn, SendEcn, SocketGetOption,
+    SocketKeepalive, SocketOption, SocketRegistration, SocketReuseAddress, SocketSetOption,
+    TcpNoDelay,
 };
 use socket2::Socket;
 use std::{
@@ -46,6 +47,14 @@ impl NativeOption for SendEcn {
     }
     fn set(self, socket: &Socket, value: Ecn) -> io::Result<()> {
         crate::ecn::set_send(socket, value)
+    }
+}
+impl NativeOption for ReceiveCoalescing {
+    fn get(self, socket: &Socket) -> io::Result<bool> {
+        crate::coalescing::receive(socket)
+    }
+    fn set(self, socket: &Socket, value: bool) -> io::Result<()> {
+        crate::coalescing::set_receive(socket, value)
     }
 }
 

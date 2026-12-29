@@ -29,6 +29,9 @@ macro_rules! packet_batch_tests {
             pending_reads_cancel => |fixture| {
                 $crate::packet_batching::pending_reads_cancel(fixture).await;
             },
+            pending_read_completes_when_a_datagram_arrives => |fixture| {
+                $crate::packet_batching::pending_read_completes(fixture).await;
+            },
         }
     };
 }

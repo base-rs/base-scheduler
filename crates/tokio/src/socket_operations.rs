@@ -36,6 +36,27 @@ impl TokioScheduler {
         (result, input)
     }
 
+    /// A packet batch handle's transfer: after the socket checks, one synchronous attempt, and only if that would block, a cancellable wait for readiness that continues it, so that a transfer that completes at once builds no future to wait with. The caller has checked the cancellation, as a handle does before its own checks.
+    pub(crate) async fn socket_io_eager<Output: Send>(
+        &self,
+        socket: &TokioSocket,
+        interest: Interest,
+        cancellation: &Cancellation,
+        mut operation: impl FnMut(&Socket) -> io::Result<Output> + Send,
+    ) -> OperationResult<Output> {
+        self.check_socket(socket)?;
+        match socket.attempt(interest, &mut operation) {
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                // `socket_result` checks the cancellation and the socket again, as before any wait; after a `WouldBlock` that costs nothing that matters.
+                self.socket_result(socket, cancellation, || {
+                    socket.io_blocked(interest, operation)
+                })
+                .await
+            }
+            result => result.map_err(Into::into),
+        }
+    }
+
     /// A consuming stream receive of at most `length` bytes. Nonempty reads on an established stream may wait on cached readiness first; with `drain_short`, a positive short count clears that readiness (see `TokioSocket::io_with`).
     pub(crate) async fn socket_receive(
         &self,

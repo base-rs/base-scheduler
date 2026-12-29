@@ -26,6 +26,8 @@ fn bound_factories_validate_kind_and_preserve_pool_ownership() {
             .unwrap();
         assert!(scheduler.socket_packet_reader(&stream).is_err());
         assert!(scheduler.socket_packet_writer(&stream).is_err());
+        assert!(scheduler.socket_packet_batch_reader(&stream, 1).is_err());
+        assert!(scheduler.socket_packet_batch_writer(&stream, 1).is_err());
         assert!(scheduler.socket_stream_reader(&packet).is_err());
         assert!(scheduler.socket_stream_writer(&packet).is_err());
         for packet_reader in [false, true] {
@@ -50,6 +52,8 @@ fn bound_factories_validate_kind_and_preserve_pool_ownership() {
         assert!(scheduler.socket_stream_reader(&stream).is_err());
         assert!(scheduler.socket_packet_reader(&packet).is_err());
         assert!(scheduler.socket_packet_writer(&packet).is_err());
+        assert!(scheduler.socket_packet_batch_reader(&packet, 1).is_err());
+        assert!(scheduler.socket_packet_batch_writer(&packet, 1).is_err());
     });
 }
 

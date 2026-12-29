@@ -180,6 +180,14 @@ where
     }
 }
 
+#[cfg(unix)]
+fn tokio_interest(interest: Interest) -> tokio::io::Interest {
+    match interest {
+        Interest::Readable => tokio::io::Interest::READABLE,
+        Interest::Writable => tokio::io::Interest::WRITABLE,
+    }
+}
+
 #[cfg(windows)]
 type RegisteredSocket = async_io::Async<socket2::Socket>;
 
@@ -328,13 +336,16 @@ impl TokioSocket {
     pub(super) async fn io_with<Output, Operation>(
         &self,
         interest: Interest,
-        mut operation: Operation,
+        operation: Operation,
         read_nonempty: bool,
         drained: impl Fn(&Output) -> bool + Send,
     ) -> io::Result<Output>
     where
         Operation: FnMut(&socket2::Socket) -> io::Result<Output> + Send,
     {
+        // Unix attempts here before handing the operation on; Windows only hands it on.
+        #[cfg(unix)]
+        let mut operation = operation;
         #[cfg(unix)]
         let known_connected = read_nonempty && self.inner.connected_stream.load(Ordering::Relaxed);
         #[cfg(unix)]
@@ -362,18 +373,78 @@ impl TokioSocket {
         #[cfg(windows)]
         {
             let _ = (read_nonempty, drained);
-            // A readiness registration error ends the operation in place of the next syscall.
-            let mut ready = Ok(());
-            loop {
-                let result = ready.and_then(|()| operation(self.get_ref()));
-                if !matches!(&result, Err(error) if error.kind() == io::ErrorKind::WouldBlock) {
-                    return result;
-                }
-                ready = match interest {
-                    Interest::Readable => windows_ready(self.inner.readable()).await,
-                    Interest::Writable => windows_ready(self.inner.writable()).await,
-                };
+            self.windows_io(interest, operation, Ok(())).await
+        }
+    }
+
+    /// A batch handle's first attempt, made before building any future. On Unix, once the socket is registered and Tokio has cached readiness in this direction, the attempt goes through `AsyncFd::try_io`, which on `WouldBlock` clears that readiness as observed before the attempt, so the wait in `io_blocked` parks instead of retrying the syscall, while readiness that arrives after the observation survives. Otherwise the operation runs directly.
+    pub(super) fn attempt<Output>(
+        &self,
+        interest: Interest,
+        operation: &mut impl FnMut(&socket2::Socket) -> io::Result<Output>,
+    ) -> io::Result<Output> {
+        #[cfg(unix)]
+        if let Some(registration) = self.inner.registration.get() {
+            let mut attempted = false;
+            let result = registration.try_io(tokio_interest(interest), |socket| {
+                attempted = true;
+                operation(socket)
+            });
+            // Without cached readiness `try_io` does not call the operation; the attempt then runs directly, since data can be queued before Tokio's driver has reported it.
+            if attempted {
+                return result;
             }
+        }
+        #[cfg(windows)]
+        let _ = interest;
+        operation(self.get_ref())
+    }
+
+    /// Continue an operation whose first attempt, made by `attempt`, returned `WouldBlock`: wait for readiness, then retry until the operation no longer would block. On Unix a readiness that Tokio still reports, having arrived after that attempt's observation, is retried once before parking.
+    pub(super) async fn io_blocked<Output, Operation>(
+        &self,
+        interest: Interest,
+        operation: Operation,
+    ) -> io::Result<Output>
+    where
+        Operation: FnMut(&socket2::Socket) -> io::Result<Output> + Send,
+    {
+        #[cfg(unix)]
+        {
+            self.ready_io(interest, operation, false, |_| false).await
+        }
+        #[cfg(windows)]
+        {
+            let ready = self.windows_wait(interest).await;
+            self.windows_io(interest, operation, ready).await
+        }
+    }
+
+    /// Attempt after `ready`, waiting for readiness after each `WouldBlock`. A readiness registration error ends the operation in place of the next syscall.
+    #[cfg(windows)]
+    async fn windows_io<Output, Operation>(
+        &self,
+        interest: Interest,
+        mut operation: Operation,
+        mut ready: io::Result<()>,
+    ) -> io::Result<Output>
+    where
+        Operation: FnMut(&socket2::Socket) -> io::Result<Output> + Send,
+    {
+        loop {
+            let result = ready.and_then(|()| operation(self.get_ref()));
+            if !matches!(&result, Err(error) if error.kind() == io::ErrorKind::WouldBlock) {
+                return result;
+            }
+            ready = self.windows_wait(interest).await;
+        }
+    }
+
+    #[cfg(windows)]
+    async fn windows_wait(&self, interest: Interest) -> io::Result<()> {
+        match interest {
+            Interest::Readable => windows_ready(self.inner.readable()).await,
+            Interest::Writable => windows_ready(self.inner.writable()).await,
         }
     }
 
@@ -409,10 +480,7 @@ impl TokioSocket {
             Some(registration) => registration,
             None => self.inner.registration().await?,
         };
-        let interest = match interest {
-            Interest::Readable => tokio::io::Interest::READABLE,
-            Interest::Writable => tokio::io::Interest::WRITABLE,
-        };
+        let interest = tokio_interest(interest);
         // Tokio's poll methods keep one waker per direction. Reserve that slot for one operation until completion or drop; concurrent operations use Tokio's independent multi-waiter list. Forgetting a reservation only leaves later operations on the multi-waiter path.
         let waiting = if interest == tokio::io::Interest::READABLE {
             &self.inner.read_waiting

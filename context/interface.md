@@ -30,7 +30,7 @@ Use one handle per sequential execution, with independent readers and writers fo
 
 The default stream writer accepts the `OwnedBuffer`s the default stream reader returns, with no type annotation needed for borrowed-only output. `socket_stream_writer_with_buffer::<B>(K)` selects another stable owner type. Reader factories allocate no payload pool; the first owned read initializes default storage lazily. `socket_stream_reader_with_pool(K, pool)` and `socket_packet_reader_with_pool(K, pool)` select an application-owned shared budget at construction. Factories return implementation-selected handles through the reader/writer contracts; backends choose their composition without changing application operations.
 
-The Tokio backend provides the four single-operation socket handles. Native forwards its selector’s capabilities; both readiness and io_uring provide those four, and the readiness selector also provides the two batch handles.
+The Tokio backend provides the four single-operation socket handles and the two batch handles. Native forwards its selector’s capabilities; both readiness and io_uring provide those four, and the readiness selector also provides the two batch handles.
 
 ### Stream input
 
