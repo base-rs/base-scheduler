@@ -283,7 +283,7 @@ pub async fn message_reads_return_none_after_a_read_shutdown<S>(
     reader.close().await.unwrap();
 }
 
-/// A `read_into` pending when the socket's reads shut down completes with `closed` set. Windows reports the shutdown to no read already waiting, so this case is not built there, and the generated test is an ignored stand-in that carries the reason.
+/// A `read_into` pending when the socket's reads shut down completes with `closed` set. Windows reports the shutdown to no read already waiting, so this case is not built there.
 #[cfg(not(windows))]
 pub async fn a_pending_read_into_reports_closed_at_a_read_shutdown<S>(
     scheduler: &S,
@@ -313,7 +313,7 @@ pub async fn a_pending_read_into_reports_closed_at_a_read_shutdown<S>(
     reader.close().await.unwrap();
 }
 
-/// A `read_owned_vectored` pending when the socket's reads shut down completes with `closed` set and returns its buffers unchanged. Windows reports the shutdown to no read already waiting, so this case is not built there, and the generated test is an ignored stand-in that carries the reason.
+/// A `read_owned_vectored` pending when the socket's reads shut down completes with `closed` set and returns its buffers unchanged. Windows reports the shutdown to no read already waiting, so this case is not built there.
 #[cfg(not(windows))]
 pub async fn a_pending_owned_read_reports_closed_at_a_read_shutdown<S>(
     scheduler: &S,
@@ -348,7 +348,7 @@ pub async fn a_pending_owned_read_reports_closed_at_a_read_shutdown<S>(
     reader.close().await.unwrap();
 }
 
-/// A message read pending when the socket's reads shut down completes with `None`. Windows reports the shutdown to no read already waiting, so this case is not built there, and the generated test is an ignored stand-in that carries the reason.
+/// A message read pending when the socket's reads shut down completes with `None`. Windows reports the shutdown to no read already waiting, so this case is not built there.
 #[cfg(not(windows))]
 pub async fn a_pending_message_read_returns_none_at_a_read_shutdown<S>(
     scheduler: &S,
@@ -474,14 +474,17 @@ macro_rules! socket_packet_io_tests {
             message_reads_return_none_after_a_read_shutdown => |scheduler, sender, receiver| {
                 $crate::socket_packet_io::message_reads_return_none_after_a_read_shutdown(scheduler, sender, receiver).await;
             },
+            // Not built on Windows, which reports a read shutdown to no read already waiting (see `SocketShutdown::socket_shutdown`), until such reads are woken there.
             #[cfg(not(windows))]
             a_pending_read_into_reports_closed_at_a_read_shutdown => |scheduler, sender, receiver| {
                 $crate::socket_packet_io::a_pending_read_into_reports_closed_at_a_read_shutdown(scheduler, sender, receiver).await;
             },
+            // Not built on Windows, which reports a read shutdown to no read already waiting (see `SocketShutdown::socket_shutdown`), until such reads are woken there.
             #[cfg(not(windows))]
             a_pending_owned_read_reports_closed_at_a_read_shutdown => |scheduler, sender, receiver| {
                 $crate::socket_packet_io::a_pending_owned_read_reports_closed_at_a_read_shutdown(scheduler, sender, receiver).await;
             },
+            // Not built on Windows, which reports a read shutdown to no read already waiting (see `SocketShutdown::socket_shutdown`), until such reads are woken there.
             #[cfg(not(windows))]
             a_pending_message_read_returns_none_at_a_read_shutdown => |scheduler, sender, receiver| {
                 $crate::socket_packet_io::a_pending_message_read_returns_none_at_a_read_shutdown(scheduler, sender, receiver).await;
@@ -493,20 +496,5 @@ macro_rules! socket_packet_io_tests {
                 $crate::socket_packet_io::writes_after_a_write_shutdown_fail_with_broken_pipe(scheduler, sender, receiver).await;
             },
         }
-        // A stand-in until reads waiting at a read shutdown are woken on Windows; that change removes it and builds the real case there.
-        #[cfg(windows)]
-        #[test]
-        #[ignore = "Windows reports a read shutdown to no read already waiting; see `SocketShutdown::socket_shutdown`"]
-        fn a_pending_read_into_reports_closed_at_a_read_shutdown() {}
-        // A stand-in until reads waiting at a read shutdown are woken on Windows; that change removes it and builds the real case there.
-        #[cfg(windows)]
-        #[test]
-        #[ignore = "Windows reports a read shutdown to no read already waiting; see `SocketShutdown::socket_shutdown`"]
-        fn a_pending_owned_read_reports_closed_at_a_read_shutdown() {}
-        // A stand-in until reads waiting at a read shutdown are woken on Windows; that change removes it and builds the real case there.
-        #[cfg(windows)]
-        #[test]
-        #[ignore = "Windows reports a read shutdown to no read already waiting; see `SocketShutdown::socket_shutdown`"]
-        fn a_pending_message_read_returns_none_at_a_read_shutdown() {}
     };
 }
