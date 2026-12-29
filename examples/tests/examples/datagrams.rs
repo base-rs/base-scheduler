@@ -103,6 +103,7 @@ impl Receives {
             truncated: truncated || copied < bytes.len(),
             control_truncated: false,
             ecn: None,
+            segment_size: None,
         })
     }
 }

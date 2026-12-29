@@ -14,7 +14,7 @@ use std::io::IoSliceMut;
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
 /// The portable packet receive forms.
 #[derive(Clone, Copy, Debug)]
-enum Form {
+pub(crate) enum Form {
     Read,
     ReadInto,
     ReadVectored,
@@ -26,7 +26,7 @@ enum Form {
 }
 
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
-const FORMS: [Form; 8] = [
+pub(crate) const FORMS: [Form; 8] = [
     Form::Read,
     Form::ReadInto,
     Form::ReadVectored,

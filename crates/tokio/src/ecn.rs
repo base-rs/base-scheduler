@@ -196,16 +196,32 @@ pub(crate) fn send(socket: &Socket) -> io::Result<Ecn> {
     options::send(socket)
 }
 
-/// Control storage for one ECN marking message of either form: a one-byte IPv4 TOS or an `int` IPv6 traffic class.
+/// Control storage for one ECN marking message of either form, a one-byte IPv4 TOS or an `int` IPv6 traffic class, and on Linux and Android one `UDP_GRO` segment size, an `int`.
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
-#[derive(Default)]
+#[derive(Clone, Copy)]
 #[repr(C, align(8))]
 pub(crate) struct Control(pub(crate) [u8; CONTROL_SPACE]);
 
-/// `CMSG_SPACE(sizeof(int))`, the room [`Control`] provides.
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+impl Default for Control {
+    fn default() -> Self {
+        Self([0; CONTROL_SPACE])
+    }
+}
+
+/// `CMSG_SPACE(sizeof(int))` for each message, the room [`Control`] provides.
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+pub(crate) const CONTROL_SPACE: usize = MESSAGES * MESSAGE_SPACE;
+
+// The marking, and on Linux and Android the segment size.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const MESSAGES: usize = 2;
+#[cfg(target_os = "macos")]
+const MESSAGES: usize = 1;
+
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
 // SAFETY: `CMSG_SPACE` only computes an aligned length.
-pub(crate) const CONTROL_SPACE: usize =
+const MESSAGE_SPACE: usize =
     unsafe { libc::CMSG_SPACE(std::mem::size_of::<libc::c_int>() as u32) } as usize;
 
 /// The marking in `control`, the control data a receive returned, unless the system `truncated` it: another control message can displace the marking, so truncation reports none even if the marking arrived intact. Other control messages are ignored.
@@ -214,11 +230,26 @@ pub(crate) fn parse(control: &[u8], truncated: bool) -> Option<Ecn> {
     if truncated {
         return None;
     }
+    messages(control).find_map(|(level, kind, data)| marking(level, kind, data).map(Ecn::from_bits))
+}
+
+/// The `UDP_GRO` segment size in `control`, when its message arrived intact, even if later control data was truncated: the kernel attaches it before the marking. Always `None` on macOS, which does not coalesce.
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+pub(crate) fn segment_size(control: &[u8]) -> Option<usize> {
+    messages(control).find_map(|(level, kind, data)| segment(level, kind, data))
+}
+
+// Each intact control message's level, type and data, in order, ending at the first malformed or cut header.
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+fn messages(control: &[u8]) -> impl Iterator<Item = (libc::c_int, libc::c_int, &[u8])> {
     let header_size = std::mem::size_of::<libc::cmsghdr>();
     // SAFETY: `CMSG_LEN` and `CMSG_SPACE` only compute aligned lengths.
     let data_offset = unsafe { libc::CMSG_LEN(0) } as usize;
     let mut offset = 0;
-    while offset + header_size <= control.len() {
+    std::iter::from_fn(move || {
+        if offset + header_size > control.len() {
+            return None;
+        }
         // SAFETY: `header_size` bytes from `offset` are in bounds; the read is unaligned because control data inside a provided buffer need not be aligned.
         let header: libc::cmsghdr =
             unsafe { std::ptr::read_unaligned(control.as_ptr().add(offset).cast()) };
@@ -227,12 +258,22 @@ pub(crate) fn parse(control: &[u8], truncated: bool) -> Option<Ecn> {
             return None;
         }
         let data = &control[offset + data_offset..offset + length];
-        if let Some(byte) = marking(header.cmsg_level, header.cmsg_type, data) {
-            return Some(Ecn::from_bits(byte));
-        }
         // SAFETY: As above.
         offset += unsafe { libc::CMSG_SPACE((length - data_offset) as u32) } as usize;
+        Some((header.cmsg_level, header.cmsg_type, data))
+    })
+}
+
+// The segment size of a `UDP_GRO` message, an `int`.
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+fn segment(level: libc::c_int, kind: libc::c_int, data: &[u8]) -> Option<usize> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if (level, kind) == (libc::SOL_UDP, libc::UDP_GRO)
+        && let [a, b, c, d, ..] = data
+    {
+        return usize::try_from(libc::c_int::from_ne_bytes([*a, *b, *c, *d])).ok();
     }
+    let _ = (level, kind, data);
     None
 }
 

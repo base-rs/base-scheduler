@@ -372,7 +372,7 @@ unsafe fn recv_vectors(
     receive: Receive,
 ) -> io::Result<SocketReceiveResult> {
     // SAFETY: try_init provides address storage and length initialized to capacity. The syscall fills only this storage and the control storage, writes initialized payload within supplied ranges, and retains no pointers after return.
-    let ((bytes, truncated, control_truncated, ecn), address) = unsafe {
+    let ((bytes, truncated, control_truncated, ecn, segment_size), address) = unsafe {
         SockAddr::try_init(|address, length| {
             #[cfg(unix)]
             {
@@ -381,7 +381,7 @@ unsafe fn recv_vectors(
                 header.msg_iovlen = count as _;
                 header.msg_name = address.cast();
                 header.msg_namelen = *length;
-                // Every packet receive passes room for one ECN marking; with reporting disabled the system attaches nothing.
+                // Every packet receive passes room for one ECN marking and one segment size; with reporting and coalescing disabled the system attaches nothing.
                 #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
                 let mut control = crate::ecn::Control::default();
                 #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
@@ -393,20 +393,25 @@ unsafe fn recv_vectors(
                 *length = header.msg_namelen;
                 let control_truncated = header.msg_flags & libc::MSG_CTRUNC != 0;
                 #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
-                let ecn = crate::ecn::parse(
-                    &control.0[..(header.msg_controllen as usize).min(crate::ecn::CONTROL_SPACE)],
-                    control_truncated,
-                );
+                let (ecn, segment_size) = {
+                    let control = &control.0
+                        [..(header.msg_controllen as usize).min(crate::ecn::CONTROL_SPACE)];
+                    (
+                        crate::ecn::parse(control, control_truncated),
+                        crate::ecn::segment_size(control),
+                    )
+                };
                 #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
-                let ecn = {
+                let (ecn, segment_size) = {
                     let _ = receive;
-                    None
+                    (None, None)
                 };
                 Ok((
                     bytes,
                     header.msg_flags & libc::MSG_TRUNC != 0,
                     control_truncated,
                     ecn,
+                    segment_size,
                 ))
             }
             #[cfg(windows)]
@@ -426,9 +431,9 @@ unsafe fn recv_vectors(
                 );
                 let _ = receive;
                 match result_count(result as isize) {
-                    Ok(_) => Ok((bytes as usize, false, false, None)),
+                    Ok(_) => Ok((bytes as usize, false, false, None, None)),
                     Err(error) if error.raw_os_error() == Some(WSAEMSGSIZE) => {
-                        Ok((bytes as usize, true, false, None))
+                        Ok((bytes as usize, true, false, None, None))
                     }
                     Err(error) => Err(error),
                 }
@@ -441,6 +446,7 @@ unsafe fn recv_vectors(
         truncated,
         control_truncated,
         ecn,
+        segment_size,
     })
 }
 
@@ -451,7 +457,7 @@ const POLL_FLAGS: i32 = 0;
 
 // Windows mode changes persist; aliases must not concurrently reset them. Unix instead supplies MSG_DONTWAIT directly to each syscall.
 #[cfg(windows)]
-fn poll_nonblocking(socket: &Socket) -> io::Result<()> {
+pub(crate) fn poll_nonblocking(socket: &Socket) -> io::Result<()> {
     #[cfg(not(test))]
     {
         socket.set_nonblocking(true)
@@ -494,6 +500,29 @@ pub(crate) fn sendmsg_poll(
     address: Option<SocketAddr>,
     flags: SocketSendFlags,
 ) -> io::Result<usize> {
+    send_message(socket, buffers, address, flags, true)
+}
+
+/// As [`sendmsg_poll`], for a caller that has made the socket nonblocking for a run of calls: a batch writer does so once per call rather than once per datagram.
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+pub(crate) fn sendmsg_polled(
+    socket: &Socket,
+    buffers: &[IoSlice<'_>],
+    address: Option<SocketAddr>,
+    flags: SocketSendFlags,
+) -> io::Result<usize> {
+    send_message(socket, buffers, address, flags, false)
+}
+
+fn send_message(
+    socket: &Socket,
+    buffers: &[IoSlice<'_>],
+    address: Option<SocketAddr>,
+    flags: SocketSendFlags,
+    ensure_nonblocking: bool,
+) -> io::Result<usize> {
+    #[cfg(not(windows))]
+    let _ = ensure_nonblocking;
     validate_lengths(buffers.len(), buffers.iter().map(|buffer| buffer.len()))?;
     let empty = native_vector(&[]);
     let (vectors, count) = if buffers.is_empty() {
@@ -502,7 +531,9 @@ pub(crate) fn sendmsg_poll(
         (buffers.as_ptr().cast(), buffers.len())
     };
     #[cfg(windows)]
-    poll_nonblocking(socket)?;
+    if ensure_nonblocking {
+        poll_nonblocking(socket)?;
+    }
     let flags = POLL_FLAGS | send_flags(flags);
     // SAFETY: IoSlice has the native iovec/WSABUF layout. The borrowed array and its initialized payload remain live throughout this synchronous call, including the empty-vector fallback.
     unsafe { send_vectors(socket, vectors, count, address, flags) }
@@ -514,6 +545,29 @@ pub(crate) fn recvmsg_poll(
     flags: SocketReceiveFlags,
     receive: Receive,
 ) -> io::Result<SocketReceiveResult> {
+    receive_message(socket, buffers, flags, receive, true)
+}
+
+/// As [`recvmsg_poll`], for a caller that has made the socket nonblocking for a run of calls, as [`sendmsg_polled`] is.
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+pub(crate) fn recvmsg_polled(
+    socket: &Socket,
+    buffers: &mut [IoSliceMut<'_>],
+    flags: SocketReceiveFlags,
+    receive: Receive,
+) -> io::Result<SocketReceiveResult> {
+    receive_message(socket, buffers, flags, receive, false)
+}
+
+fn receive_message(
+    socket: &Socket,
+    buffers: &mut [IoSliceMut<'_>],
+    flags: SocketReceiveFlags,
+    receive: Receive,
+    ensure_nonblocking: bool,
+) -> io::Result<SocketReceiveResult> {
+    #[cfg(not(windows))]
+    let _ = ensure_nonblocking;
     // A stream receive may be short, so it passes only its window of the caller's ranges.
     let buffers = match receive {
         Receive::Stream => vectors::stream_slices_mut(buffers),
@@ -527,7 +581,9 @@ pub(crate) fn recvmsg_poll(
         (buffers.as_ptr().cast(), buffers.len())
     };
     #[cfg(windows)]
-    poll_nonblocking(socket)?;
+    if ensure_nonblocking {
+        poll_nonblocking(socket)?;
+    }
     let flags = POLL_FLAGS | recv_flags(flags);
     // SAFETY: IoSliceMut has the native layout. The array and exclusive payload ranges remain live throughout this synchronous call; vector entries are read only.
     unsafe { recv_vectors(socket, vectors, count, flags, receive) }
@@ -590,3 +646,6 @@ fn result_count(result: isize) -> io::Result<usize> {
 
 #[cfg(test)]
 mod tests;
+/// Fails the next nonblocking setup on this thread, for tests of the callers that make it.
+#[cfg(all(test, windows))]
+pub(crate) use tests::NONBLOCKING_ERROR;

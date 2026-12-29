@@ -37,3 +37,12 @@ pub trait PacketEcnFixture:
     /// Set the TOS byte, or the traffic class, natively; on a dual-stack socket, both.
     fn set_native_class(&self, role: EcnRole, class: u8);
 }
+
+/// A [`PacketEcnFixture`] whose receiver can coalesce and whose sender can segment through the system directly, for checking that a backend's single-datagram receives report a coalesced run's segment size whether or not it implements `ReceiveCoalescing` and the batch writer. Linux and Android only.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub trait NativeCoalescingFixture: PacketEcnFixture {
+    /// Enable or disable `UDP_GRO` on the receiver natively.
+    fn set_native_coalescing(&self, enabled: bool);
+    /// Send `payload` from the sender to the receiver as one `sendmsg` with `UDP_SEGMENT`, in datagrams of `segment_size` bytes.
+    fn send_native_segmented(&self, payload: &[u8], segment_size: u16);
+}

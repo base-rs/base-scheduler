@@ -6,6 +6,7 @@
 mod address_resolution;
 mod clock;
 mod file_extensions;
+mod packet_batching;
 mod packet_ecn;
 mod rejection;
 mod reporting;

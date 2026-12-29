@@ -10,6 +10,7 @@ Use scheduler-bound readers and writers for repeated I/O. Construct them once fr
 | Write a byte stream | `scheduler.socket_stream_writer(&socket)`; use `write` or `write_vectored` for borrowed output, and `submit` when accepted owned output should progress while the application prepares more work. |
 | Receive UDP or other packets | `scheduler.socket_packet_reader(&socket)`; use `read_into` or `read_vectored` inside a receive loop, or `read` to hand complete owned messages to independent tasks. |
 | Send packets | `scheduler.socket_packet_writer(&socket)`; use `write` or `write_vectored` for borrowed storage, or `write_owned` to transfer a stable owner through completion. |
+| Send or receive many datagrams per call, such as QUIC | `scheduler.socket_packet_batch_writer(&socket, capacity)` and `socket_packet_batch_reader(&socket, capacity)`, where the backend provides them; lay each destination's datagrams out contiguously at a fixed stride for `write_batches`, and enable `ReceiveCoalescing` to receive runs, splitting each slot by its `segment_size`. |
 | Copy or transform files | `scheduler.file_reader(&input)` and `scheduler.file_writer(&output)`, reusable owned buffers, and joined independent reads/writes. |
 | Exchange data with a child process (Unix) | `scheduler.pipe_writer(child.stdin.take().unwrap().into())` and `scheduler.pipe_reader(child.stdout.take().unwrap().into())`; use `write` and `read_into`, and `close` the writer to signal end of input. |
 

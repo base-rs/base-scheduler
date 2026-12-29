@@ -46,8 +46,14 @@ fn native_addresses_decode_unaligned_ipv4_and_ipv6_metadata_without_exposing_it_
         storage.as_mut()[name.clone()].copy_from_slice(native);
         storage.as_mut()[200..204].copy_from_slice(b"data");
         let payload = Stored(storage, 200..204);
-        let mut message =
-            IoUringReceiveMessage::native(payload, name, true, true, Some(base_scheduler::Ecn::Ce));
+        let mut message = IoUringReceiveMessage::native(
+            payload,
+            name,
+            true,
+            true,
+            Some(base_scheduler::Ecn::Ce),
+            Some(1200),
+        );
         let pointer = message.payload().as_ptr();
         assert_eq!(message.payload(), b"data");
         let view = message.address().unwrap();
@@ -58,6 +64,7 @@ fn native_addresses_decode_unaligned_ipv4_and_ipv6_metadata_without_exposing_it_
         assert!(message.truncated());
         assert!(message.control_truncated());
         assert_eq!(message.ecn(), Some(base_scheduler::Ecn::Ce));
+        assert_eq!(message.segment_size(), Some(1200));
         let payload = message.into_payload();
         assert_eq!(payload.as_ref(), b"Xata");
         assert_eq!(payload.as_ref().as_ptr(), pointer);
@@ -90,11 +97,13 @@ fn portable_metadata_and_empty_payloads_use_the_same_message_contract() {
                 truncated: false,
                 control_truncated: false,
                 ecn: address.map(|_| base_scheduler::Ecn::Ect0),
+                segment_size: address.map(|_| 1200),
             },
             payload,
         ));
-        // A message built from a portable result keeps its marking.
+        // A message built from a portable result keeps its marking and segment size.
         assert_eq!(message.ecn(), address.map(|_| base_scheduler::Ecn::Ect0));
+        assert_eq!(message.segment_size(), address.map(|_| 1200));
         assert_eq!(
             message.address().map(|view| view.to_socket_address()),
             address

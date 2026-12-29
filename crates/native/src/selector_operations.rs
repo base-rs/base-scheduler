@@ -384,6 +384,38 @@ where
     }
 }
 
+impl<S: Selector + SocketPacketBatchWriting> SocketPacketBatchWriting for NativeScheduler<S>
+where
+    S::Socket: 'static,
+{
+    fn socket_packet_batch_writer<'scheduler>(
+        &'scheduler self,
+        socket: &Self::Socket,
+        capacity: usize,
+    ) -> io::Result<impl SocketPacketBatchWriter + 'scheduler + use<'scheduler, S>>
+    where
+        Self::Socket: 'static,
+    {
+        self.selector().socket_packet_batch_writer(socket, capacity)
+    }
+}
+
+impl<S: Selector + SocketPacketBatchReading> SocketPacketBatchReading for NativeScheduler<S>
+where
+    S::Socket: 'static,
+{
+    fn socket_packet_batch_reader<'scheduler>(
+        &'scheduler self,
+        socket: &Self::Socket,
+        capacity: usize,
+    ) -> io::Result<impl SocketPacketBatchReader + 'scheduler + use<'scheduler, S>>
+    where
+        Self::Socket: 'static,
+    {
+        self.selector().socket_packet_batch_reader(socket, capacity)
+    }
+}
+
 impl<S: Selector + FileReading> FileReading for NativeScheduler<S> {
     type Reader<'scheduler>
         = S::Reader<'scheduler>

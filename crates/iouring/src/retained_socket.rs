@@ -132,6 +132,7 @@ pub(crate) fn recvmsg(
         truncated,
         control_truncated,
         ecn: ecn::parse(&control.0[..control_length], control_truncated),
+        segment_size: ecn::segment_size(&control.0[..control_length]),
     })
 }
 /// Send every given vector. A stream writer passes only its window ([`vectors::stream_slices`]), while `recvmsg` applies the window itself for a stream receive.

@@ -38,16 +38,23 @@ fn packet<S>(
     impl SocketPacketReader + use<'_, S>,
     impl SocketPacketReader + use<'_, S>,
     impl SocketPacketWriter + use<'_, S>,
+    impl SocketPacketBatchReader + use<'_, S>,
+    impl SocketPacketBatchWriter + use<'_, S>,
 )>
 where
-    S: SocketPacketReading + SocketPacketWriting,
+    S: SocketPacketReading
+        + SocketPacketWriting
+        + SocketPacketBatchReading
+        + SocketPacketBatchWriting,
     S::Socket: 'static,
 {
     let pool = scheduler.buffer_pool(BufferPoolOptions::new(1, 16))?;
     let reader = scheduler.socket_packet_reader(&socket)?;
     let pooled = scheduler.socket_packet_reader_with_pool(&socket, pool)?;
     let writer = scheduler.socket_packet_writer(&socket)?;
-    Ok((socket, reader, pooled, writer))
+    let batch_reader = scheduler.socket_packet_batch_reader(&socket, 4)?;
+    let batch_writer = scheduler.socket_packet_batch_writer(&socket, 4)?;
+    Ok((socket, reader, pooled, writer, batch_reader, batch_writer))
 }
 
 #[test]
@@ -75,11 +82,14 @@ fn connection_owns_socket_and_all_factory_handle_variants() {
             .socket_open(SocketDomain::Ipv4, SocketType::Datagram, None, &never)
             .await
             .unwrap();
-        let (socket, mut reader, mut pooled, mut writer) = packet(&scheduler, socket).unwrap();
+        let (socket, mut reader, mut pooled, mut writer, mut batch_reader, mut batch_writer) =
+            packet(&scheduler, socket).unwrap();
         reader.close().await.unwrap();
         pooled.close().await.unwrap();
         writer.close().await.unwrap();
-        drop((reader, pooled, writer));
+        batch_reader.close().await.unwrap();
+        batch_writer.close().await.unwrap();
+        drop((reader, pooled, writer, batch_reader, batch_writer));
         scheduler.socket_close(socket).await.unwrap();
         scheduler.shutdown().await;
     });

@@ -18,6 +18,7 @@ fn metadata(bytes: usize, address: Option<SocketAddress>) -> SocketReceiveResult
         truncated: true,
         control_truncated: true,
         ecn: None,
+        segment_size: None,
     }
 }
 
@@ -58,6 +59,7 @@ fn empty_payloads_and_clear_flags_are_preserved() {
             truncated: false,
             control_truncated: false,
             ecn: None,
+            segment_size: None,
         },
         Vec::new(),
     );
@@ -162,7 +164,7 @@ fn custom_immutable_messages_can_decode_metadata_lazily_and_move_between_workers
     assert_eq!(SocketAddressView::to_socket_address(&reference), address);
 }
 
-// A message type that cannot carry a marking reports none through the provided method; a portable message reports its result's.
+// A message type that cannot carry a marking or a segment size reports none through the provided methods; a portable message reports its result's.
 #[test]
 fn messages_report_the_ecn_marking_they_carry() {
     struct Plain(Vec<u8>);
@@ -188,16 +190,19 @@ fn messages_report_the_ecn_marking_they_carry() {
     assert!(plain.address().is_none());
     assert!(!plain.truncated() && !plain.control_truncated());
     assert_eq!(plain.ecn(), None);
+    assert_eq!(plain.segment_size(), None);
     assert_eq!(plain.payload(), b"x");
     assert_eq!(plain.into_payload(), b"x");
     let message = OwnedSocketReceiveMessage::new(
         SocketReceiveResult {
             ecn: Some(Ecn::Ce),
+            segment_size: Some(1200),
             ..metadata(0, None)
         },
         Vec::new(),
     );
     assert_eq!(message.ecn(), Some(Ecn::Ce));
+    assert_eq!(message.segment_size(), Some(1200));
     for byte in 0..=u8::MAX {
         assert_eq!(Ecn::from_bits(byte).bits(), byte & 0b11);
     }

@@ -375,11 +375,15 @@ impl PendingRequest for MultiRequest {
         let name = parsed.name_data();
         let name_offset = name.as_ptr() as usize - bytes.as_ptr() as usize;
         let control_truncated = parsed.is_control_data_truncated();
-        // Stream receives report no marking.
-        let ecn = if self.stream {
-            None
+        // Stream receives report no marking and no segment size.
+        let (ecn, segment_size) = if self.stream {
+            (None, None)
         } else {
-            base_scheduler_selector::ecn::parse(parsed.control_data(), control_truncated)
+            let control = parsed.control_data();
+            (
+                base_scheduler_selector::ecn::parse(control, control_truncated),
+                base_scheduler_selector::ecn::segment_size(control),
+            )
         };
         let message = IoUringReceiveMessage::native(
             buffer,
@@ -387,6 +391,7 @@ impl PendingRequest for MultiRequest {
             parsed.is_payload_truncated(),
             control_truncated,
             ecn,
+            segment_size,
         );
         let notify = {
             let mut received = self.state.received.lock().unwrap();

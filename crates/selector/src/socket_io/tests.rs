@@ -314,6 +314,19 @@ fn missing_control_storage_reports_discarded_packet_metadata() {
         },
         0
     );
+    // The packet information alone fits the control storage of a marking and a segment size; with the hop limit it cannot.
+    assert_eq!(
+        unsafe {
+            libc::setsockopt(
+                receiver.as_raw_fd(),
+                libc::IPPROTO_IPV6,
+                libc::IPV6_RECVHOPLIMIT,
+                (&enabled as *const libc::c_int).cast(),
+                std::mem::size_of_val(&enabled) as _,
+            )
+        },
+        0
+    );
     receiver
         .bind(&"[::1]:0".parse::<SocketAddr>().unwrap().into())
         .unwrap();
@@ -433,7 +446,7 @@ fn borrowed_native_io_enforces_nonblocking_without_allocating_vectors() {
 
 #[cfg(windows)]
 thread_local! {
-    pub(super) static NONBLOCKING_ERROR: std::cell::Cell<Option<io::ErrorKind>> = const { std::cell::Cell::new(None) };
+    pub(crate) static NONBLOCKING_ERROR: std::cell::Cell<Option<io::ErrorKind>> = const { std::cell::Cell::new(None) };
 }
 
 #[cfg(windows)]

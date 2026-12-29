@@ -157,6 +157,7 @@ impl<B: IoBufSequence> MessageRequest<B> {
             truncated: header.msg_flags & libc::MSG_TRUNC != 0,
             control_truncated,
             ecn: ecn::parse(control, control_truncated),
+            segment_size: ecn::segment_size(control),
         }
     }
 }

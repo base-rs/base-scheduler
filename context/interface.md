@@ -25,10 +25,12 @@ Use one handle per sequential execution, with independent readers and writers fo
 | [`SocketStreamWriting`](https://github.com/base-rs/base-scheduler/blob/main/src/socket_stream_writing.rs) | `socket_stream_writer(K)` | `SocketStreamWriter<Buffer = OwnedBuffer>` |
 | [`SocketPacketReading`](https://github.com/base-rs/base-scheduler/blob/main/src/socket_packet_reading.rs) | `socket_packet_reader(K)` | `SocketPacketReader` |
 | [`SocketPacketWriting`](https://github.com/base-rs/base-scheduler/blob/main/src/socket_packet_writing.rs) | `socket_packet_writer(K)` | `SocketPacketWriter` |
+| [`SocketPacketBatchReading`](https://github.com/base-rs/base-scheduler/blob/main/src/socket_packet_batch_reading.rs) | `socket_packet_batch_reader(K, capacity)` | `SocketPacketBatchReader` |
+| [`SocketPacketBatchWriting`](https://github.com/base-rs/base-scheduler/blob/main/src/socket_packet_batch_writing.rs) | `socket_packet_batch_writer(K, capacity)` | `SocketPacketBatchWriter` |
 
 The default stream writer accepts the `OwnedBuffer`s the default stream reader returns, with no type annotation needed for borrowed-only output. `socket_stream_writer_with_buffer::<B>(K)` selects another stable owner type. Reader factories allocate no payload pool; the first owned read initializes default storage lazily. `socket_stream_reader_with_pool(K, pool)` and `socket_packet_reader_with_pool(K, pool)` select an application-owned shared budget at construction. Factories return implementation-selected handles through the reader/writer contracts; backends choose their composition without changing application operations.
 
-The Tokio backend provides all four socket handles. Native forwards its selector’s capabilities; both readiness and io_uring provide all four.
+The Tokio backend provides the four single-operation socket handles. Native forwards its selector’s capabilities; both readiness and io_uring provide those four, and the readiness selector also provides the two batch handles.
 
 ### Stream input
 
@@ -80,7 +82,20 @@ The submission token continues to govern accepted output until its send result. 
 | `write_owned` | `(B: IoBuf, address, C) → BufferResult<B>` | Retain a stable owner through one send and return it alongside the result. |
 | `close` | `() → io::Result<()>` | Await registration retirement without closing or shutting down the socket. |
 
-`SocketReceiveResult` contains the copied byte count, optional source address, payload truncation, ancillary-data truncation, and a packet's ECN marking. Packet receives pass room for one marking message and report it as `ecn: Option<Ecn>` when the system supplied it, which it does while reporting is enabled; otherwise, after truncated control data, and for streams, `ecn` is `None`, never `Ecn::NotEct`. Other ancillary bytes are not exposed. Ordinary packet reads consume packets; explicit receive flags can request peeking. Buffer registration remains an implementation strategy.
+### Packet batches
+
+Batch handles move many datagrams per system call: `sendmmsg` with UDP segmentation (`UDP_SEGMENT`) and `recvmmsg` on Linux and Android, one datagram per call elsewhere. A handle's `capacity`, at least 1 and capped by the backend, bounds the system messages of one call; its arrays are allocated once, when it is made.
+
+| Method | Arguments → awaited result | Semantics |
+| --- | --- | --- |
+| `SocketPacketBatchWriter::limits` | `(&writer) → PacketBatchLimits` | `segments`, the most datagrams one message carries (1 without segmentation offload), and `bytes`, the most payload one message carries. Larger batches are split into several messages. |
+| `write_batches` | `(&[PacketBatch], C) → OperationResult<usize>` | Send the batches in order, returning the datagrams sent: always a prefix, at least one unless there are no batches. An error is returned only when nothing was sent; a later failure returns the prefix, and the next call starts with the failed message. A zero `segment_size` is rejected with `InvalidInput` before sending. |
+| `SocketPacketBatchReader::read_batches` | `(&mut [IoSliceMut], &mut [ReceivedPacketBatch], C) → OperationResult<usize>` | Receive at most one message into each slot, waiting for at least one, and return the slots filled. |
+| `close` | `() → io::Result<()>` | As for the single-operation handles. |
+
+A `PacketBatch` is a contiguous `payload` of consecutive datagrams of `segment_size` bytes, the last possibly shorter, with one destination `address` (`None` for the connected peer); `PacketBatch::datagram` makes a batch of one. If a segmented send fails with `EIO`, which Linux returns when the route cannot offload it, the writer turns segmentation off for good and resends the same call one datagram per message; `EINVAL` does the same until its first successful segmented send. `ReceivedPacketBatch` carries a slot's `bytes`, `segment_size`, `address`, `truncated`, `control_truncated` and `ecn`, as `SocketReceiveResult` does. `PacketBatch`, `PacketBatchLimits` and `ReceivedPacketBatch` are `#[non_exhaustive]`; construct them with `new`.
+
+`SocketReceiveResult` contains the copied byte count, optional source address, payload truncation, ancillary-data truncation, a packet's ECN marking, and its coalesced segment size. Packet receives pass room for one marking message, and on Linux and Android one segment-size message, and report the marking as `ecn: Option<Ecn>` when the system supplied it, which it does while reporting is enabled; otherwise, after truncated control data, and for streams, `ecn` is `None`, never `Ecn::NotEct`. `segment_size: Option<usize>` is `Some(size)` when the receive holds a coalesced run of datagrams of `size` bytes, the last possibly shorter, and `None` for one datagram; it is reported whenever its control message arrived intact. Other ancillary bytes are not exposed. Ordinary packet reads consume packets; explicit receive flags can request peeking. Buffer registration remains an implementation strategy.
 
 ## Bound file I/O
 
@@ -163,7 +178,7 @@ Files are opened only through `FileOpen`. Importing native file descriptors or h
 | [`SocketSetOption<O>::socket_set_option`](https://github.com/base-rs/base-scheduler/blob/main/src/socket_set_option.rs) | `(K, option: O, value: O::Value, C) → OperationResult<()>` asynchronously | Set a typed option. |
 | [`AddressResolution::address_resolve`](https://github.com/base-rs/base-scheduler/blob/main/src/address_resolution.rs) | `(name: Option<&str>, AddressService, AddressHints, C) → OperationResult<Addresses>` asynchronously | Owned associated resolution result; independent of connect policy. Preserve ordering, duplicates, socket type, protocol, and IPv6 scope. |
 
-`SocketAddress` is the standard-library IP `SocketAddr`; this is not a Unix-domain or arbitrary native-address interface. `SocketOption` associates a `Value: Send`; supplied boolean options are `TcpNoDelay`, `SocketReuseAddress`, `SocketKeepalive` and `ReceiveEcn`, which enables a packet socket's ECN reporting. `SendEcn`, whose value is an `Ecn`, sets the marking of every datagram a packet socket sends, preserving the DSCP bits. On a dual-stack socket the ECN options also configure the IPv4 options on Linux and Android, while macOS uses the IPv6 options for IPv4-mapped traffic too; gets read the IPv6 option. Stream sockets reject them with `InvalidInput`; a backend or platform without support returns `Unsupported`. Implementations may support additional typed options independently.
+`SocketAddress` is the standard-library IP `SocketAddr`; this is not a Unix-domain or arbitrary native-address interface. `SocketOption` associates a `Value: Send`; supplied boolean options are `TcpNoDelay`, `SocketReuseAddress`, `SocketKeepalive`, `ReceiveEcn`, which enables a packet socket's ECN reporting, and `ReceiveCoalescing`, which lets Linux and Android deliver a run of datagrams from one sender as one receive (`UDP_GRO`), to every reader of the socket; a reader of a coalescing socket needs 65,535-byte storage and reads `segment_size`. `SendEcn`, whose value is an `Ecn`, sets the marking of every datagram a packet socket sends, preserving the DSCP bits. On a dual-stack socket the ECN options also configure the IPv4 options on Linux and Android, while macOS uses the IPv6 options for IPv4-mapped traffic too; gets read the IPv6 option. Stream sockets reject them and `ReceiveCoalescing` with `InvalidInput`; a backend or platform without support returns `Unsupported`. Implementations may support additional typed options independently.
 
 `AddressService` selects a port or named service. Resolver errors are `AddressResolveError` carried inside `OperationError::Io`, preserving a portable category and native code when available. [`AddressInfoCollection::entries`](https://github.com/base-rs/base-scheduler/blob/main/src/address_info_collection.rs) returns borrowed `AddressInfoView` entries exposing `address`, `socket_type`, `protocol`, and explicit `to_address_info` materialization. The result owner can retain the original native address list.
 
@@ -225,6 +240,7 @@ Dropping an ordinary clock wait releases its registration. Reusable timer waits 
 | `payload` | `(&message) → &[u8]` | Exactly completed bytes, excluding metadata and unused capacity. |
 | `truncated`, `control_truncated` | `(&message) → bool` | Describe the receive independently of later payload edits. |
 | `ecn` | `(&message) → Option<Ecn>` | The datagram's ECN marking when the system supplied it. Provided as `None` for message types that cannot carry it. |
+| `segment_size` | `(&message) → Option<usize>` | The segment size of a coalesced run, or `None` for one datagram. Provided as `None` for message types that cannot carry it. |
 | `into_payload` | `(message by value) → Payload: IoBuf` | Transfer ownership of exactly the visible payload range. Borrowed address views cannot survive extraction. |
 | `SocketReceiveMessageMut::payload_mut` | `(&mut message) → &mut [u8]` | Exclusive parsing or decryption access. |
 | `SocketAddressView::to_socket_address` | `(&view) → SocketAddress` | Explicit portable endpoint conversion preserving IPv6 scope and flow information. |

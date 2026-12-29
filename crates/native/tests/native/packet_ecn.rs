@@ -30,6 +30,10 @@ mod readiness {
     family!(ipv6, Ipv6, packet_ecn_tests);
     #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
     family!(dual_stack, DualStack, packet_ecn_tests);
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    family!(coalesced_ipv4, Ipv4, packet_coalescing_reporting_tests);
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    family!(coalesced_ipv6, Ipv6, packet_coalescing_reporting_tests);
     #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
     family!(unsupported_ipv4, Ipv4, packet_ecn_unsupported_tests);
     #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]

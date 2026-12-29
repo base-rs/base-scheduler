@@ -153,6 +153,7 @@ fn metadata(bytes: usize) -> SocketReceiveResult {
         truncated: false,
         control_truncated: false,
         ecn: None,
+        segment_size: None,
     }
 }
 impl SocketPacketReader for Reader<'_> {

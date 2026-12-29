@@ -333,6 +333,19 @@ fn ordinary_sequences_preserve_datagram_addresses_flags_and_payloads() {
         },
         0
     );
+    // The packet information alone fits the control storage of a marking and a segment size; with the TTL it cannot.
+    assert_eq!(
+        unsafe {
+            libc::setsockopt(
+                retained.get_ref().as_raw_fd(),
+                libc::IPPROTO_IP,
+                libc::IP_RECVTTL,
+                (&enabled as *const libc::c_int).cast(),
+                std::mem::size_of_val(&enabled) as _,
+            )
+        },
+        0
+    );
     drop(retained);
     drive(
         &mut driver,

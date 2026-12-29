@@ -366,7 +366,7 @@ unsafe fn recv_vectors(
     receive: Receive,
 ) -> io::Result<SocketReceiveResult> {
     // SAFETY: try_init provides address storage and length initialized to capacity. The syscall fills only this storage and the control storage, writes initialized payload within supplied ranges, and retains no pointers after return.
-    let ((bytes, truncated, control_truncated, ecn), address) = unsafe {
+    let ((bytes, truncated, control_truncated, ecn, segment_size), address) = unsafe {
         SockAddr::try_init(|address, length| {
             #[cfg(unix)]
             {
@@ -375,7 +375,7 @@ unsafe fn recv_vectors(
                 header.msg_iovlen = count as _;
                 header.msg_name = address.cast();
                 header.msg_namelen = *length;
-                // Every packet receive passes room for one ECN marking; with reporting disabled the system attaches nothing.
+                // Every packet receive passes room for one ECN marking and one segment size; with reporting and coalescing disabled the system attaches nothing.
                 #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
                 let mut control = crate::ecn::Control::default();
                 #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
@@ -387,20 +387,25 @@ unsafe fn recv_vectors(
                 *length = header.msg_namelen;
                 let control_truncated = header.msg_flags & libc::MSG_CTRUNC != 0;
                 #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
-                let ecn = crate::ecn::parse(
-                    &control.0[..(header.msg_controllen as usize).min(crate::ecn::CONTROL_SPACE)],
-                    control_truncated,
-                );
+                let (ecn, segment_size) = {
+                    let control = &control.0
+                        [..(header.msg_controllen as usize).min(crate::ecn::CONTROL_SPACE)];
+                    (
+                        crate::ecn::parse(control, control_truncated),
+                        crate::ecn::segment_size(control),
+                    )
+                };
                 #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
-                let ecn = {
+                let (ecn, segment_size) = {
                     let _ = receive;
-                    None
+                    (None, None)
                 };
                 Ok((
                     bytes,
                     header.msg_flags & libc::MSG_TRUNC != 0,
                     control_truncated,
                     ecn,
+                    segment_size,
                 ))
             }
             #[cfg(windows)]
@@ -420,9 +425,9 @@ unsafe fn recv_vectors(
                 );
                 let _ = receive;
                 match result_count(result as isize) {
-                    Ok(_) => Ok((bytes as usize, false, false, None)),
+                    Ok(_) => Ok((bytes as usize, false, false, None, None)),
                     Err(error) if error.raw_os_error() == Some(WSAEMSGSIZE) => {
-                        Ok((bytes as usize, true, false, None))
+                        Ok((bytes as usize, true, false, None, None))
                     }
                     Err(error) => Err(error),
                 }
@@ -435,6 +440,7 @@ unsafe fn recv_vectors(
         truncated,
         control_truncated,
         ecn,
+        segment_size,
     })
 }
 
