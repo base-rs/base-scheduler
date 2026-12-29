@@ -266,6 +266,8 @@ impl State {
     ) -> BufferResult<B> {
         let controller = selector.route_ref();
         let interest = crate::Interest::Readable;
+        // Whether the read has waited, so that a `WouldBlock` follows one of its waits.
+        let mut waited = false;
         loop {
             if let Err(error) = cancellation.check() {
                 return (Err(error.into()), buffer);
@@ -283,7 +285,11 @@ impl State {
                     .await;
                 buffer = returned;
                 match result {
-                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                        if waited {
+                            super::readiness::confirm(selector, socket);
+                        }
+                    }
                     Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                     result => return (operation_result(result, cancellation), buffer),
                 }
@@ -302,6 +308,7 @@ impl State {
             if let Err(error) = result {
                 return (Err(error), buffer);
             }
+            waited = true;
         }
     }
 }

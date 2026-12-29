@@ -34,6 +34,12 @@ impl<'a> IoUringSocketPacketWriter<'a> {
             closing: false,
         })
     }
+
+    /// The writer's writable monitor, for tests.
+    #[cfg(test)]
+    pub(crate) fn monitor(&self) -> &MonitorStorage {
+        &self.monitor
+    }
 }
 
 impl SocketPacketWriter for IoUringSocketPacketWriter<'_> {

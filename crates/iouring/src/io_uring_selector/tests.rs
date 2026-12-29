@@ -12,6 +12,57 @@ thread_local! {
     pub(super) static BEFORE_SYSCALL: RefCell<Option<SyscallHook>> = const { RefCell::new(None) };
     pub(super) static BEFORE_CAPACITY_ADMISSION: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
     static FAILURES: RefCell<VecDeque<(&'static str, Option<io::Error>)>> = const { RefCell::new(VecDeque::new()) };
+    /// Whether this thread's ring sends never wait, so that on a full send buffer they complete with `EAGAIN`, as a kernel may complete them, rather than as the running kernel does.
+    static RING_SENDS_WOULD_BLOCK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The ring sends this thread submitted while they never wait.
+    static RING_SENDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The entries this thread's ordered writes submitted: sends, one-shot polls and multishot polls.
+    static ORDERED_ENTRIES: std::cell::Cell<[usize; 3]> = const { std::cell::Cell::new([0; 3]) };
+}
+
+/// Ring sends on this thread never wait until this is dropped, and count from zero.
+pub(crate) struct RingSendsWouldBlock;
+
+impl RingSendsWouldBlock {
+    pub(crate) fn new() -> Self {
+        RING_SENDS_WOULD_BLOCK.set(true);
+        RING_SENDS.set(0);
+        ORDERED_ENTRIES.set([0; 3]);
+        Self
+    }
+
+    /// The ring sends submitted since.
+    pub(crate) fn sends(&self) -> usize {
+        RING_SENDS.get()
+    }
+
+    /// The entries ordered writes submitted since: sends, one-shot polls and multishot polls.
+    pub(crate) fn ordered_entries(&self) -> [usize; 3] {
+        ORDERED_ENTRIES.get()
+    }
+}
+
+impl Drop for RingSendsWouldBlock {
+    fn drop(&mut self) {
+        RING_SENDS_WOULD_BLOCK.set(false);
+    }
+}
+
+/// A ring send's extra flags: one that never waits finds the socket as it is at submission.
+pub(super) fn ring_send_flags() -> libc::c_int {
+    if RING_SENDS_WOULD_BLOCK.get() {
+        RING_SENDS.set(RING_SENDS.get() + 1);
+        libc::MSG_DONTWAIT
+    } else {
+        0
+    }
+}
+
+/// Count an entry of an ordered write: 0 for a send, 1 for a one-shot poll, 2 for a multishot poll.
+pub(super) fn ordered_entry(kind: usize) {
+    let mut entries = ORDERED_ENTRIES.get();
+    entries[kind] += 1;
+    ORDERED_ENTRIES.set(entries);
 }
 
 pub(super) fn before_capacity_admission() {
@@ -94,6 +145,43 @@ pub(super) fn set_option(
         )
     };
     assert_eq!(result, 0, "{}", io::Error::last_os_error());
+}
+
+/// A connected TCP socket with a transmit timestamp in its error queue, which keeps `POLLERR` reported, and a full send buffer, so that a poll for `POLLOUT` reports `POLLERR` alone; and its peer, which has read nothing.
+pub(super) fn stamped_and_full(selector: &IoUringSelector) -> (NativeSocket, std::net::TcpStream) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let peer = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let socket = selector
+        .register_socket(listener.accept().unwrap().0)
+        .unwrap();
+    set_option(&socket, libc::SOL_SOCKET, libc::SO_SNDBUF, 4096);
+    set_option(&peer, libc::SOL_SOCKET, libc::SO_RCVBUF, 4096);
+    let stamps = libc::SOF_TIMESTAMPING_TX_SOFTWARE
+        | libc::SOF_TIMESTAMPING_SOFTWARE
+        | libc::SOF_TIMESTAMPING_OPT_TSONLY;
+    set_option(
+        &socket,
+        libc::SOL_SOCKET,
+        libc::SO_TIMESTAMPING,
+        stamps as libc::c_int,
+    );
+    let sending = socket2::SockRef::from(&socket);
+    loop {
+        match sending.send(&[0; 1024]) {
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+            Err(error) => panic!("{error}"),
+        }
+    }
+    let mut poll = libc::pollfd {
+        fd: std::os::fd::AsRawFd::as_raw_fd(&socket),
+        events: libc::POLLOUT,
+        revents: 0,
+    };
+    // SAFETY: `poll` is one live `pollfd`.
+    assert_eq!(unsafe { libc::poll(&mut poll, 1, 5000) }, 1);
+    assert_eq!(poll.revents, libc::POLLERR);
+    (socket, peer)
 }
 
 pub(super) fn pair(request_count_limit: usize) -> (IoUringSelector, IoUringDriver) {

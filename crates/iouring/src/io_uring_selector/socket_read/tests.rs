@@ -895,3 +895,36 @@ fn later_owned_reads_on_a_reader_s_monitor_park_after_one_attempt() {
     )
     .unwrap();
 }
+
+/// A suspect record that an earlier operation's one-shot poll left on a reader's monitor doesn't switch an owned read whose first attempt would block: only an attempt after the read's own poll reads the record, and that poll replaces it.
+#[test]
+fn an_owned_read_s_first_would_block_leaves_a_suspect_record_from_an_earlier_poll_unconfirmed() {
+    let (selector, driver) = IoUringSelector::new(IoUringOptions::default()).unwrap();
+    let (native, mut peer) = sockets(&selector);
+    let mut worker = driver.enter();
+    let wake = worker.waker();
+    let mut context = Context::from_waker(&wake);
+    let mut monitor = selector.socket_monitor(&native, crate::Interest::Readable);
+    selector.socket_monitor_suspect(&monitor, true);
+    WOULD_BLOCK.set(true);
+    let mut state = State::default();
+    let attempts = read_after_waiting(
+        &mut worker,
+        &mut context,
+        &selector,
+        &mut state,
+        &monitor,
+        &mut peer,
+        b'a',
+    );
+    WOULD_BLOCK.set(false);
+    assert_eq!(attempts, 1);
+    assert!(!selector.socket_monitor_persists(&monitor));
+    drop(state);
+    drive(
+        &mut worker,
+        &mut context,
+        pin!(selector.socket_monitor_close(&mut monitor)),
+    )
+    .unwrap();
+}

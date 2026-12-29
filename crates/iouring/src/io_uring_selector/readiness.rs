@@ -90,30 +90,34 @@ pub(super) fn persists(reported: libc::c_short, interest: Interest) -> bool {
     reported & events(interest) == 0
 }
 
-/// The monitor of `socket`'s handle that an owned operation waiting for `interest` waits on in place of a one-shot poll, once its handle's readiness persists; `None` while one-shot polls serve, and for a bare socket.
+/// The monitor of `socket`'s handle that an owned operation waits on in place of a one-shot poll, once its handle's readiness persists; `None` while one-shot polls serve, and for a bare socket. A handle's monitor waits in the direction of the handle's operations.
 #[inline]
 pub(super) fn persistent_monitor<'a>(
     selector: &IoUringSelector,
     socket: &'a impl SocketSource,
-    interest: Interest,
 ) -> Option<&'a MonitorStorage> {
-    socket.monitor().filter(|monitor| {
-        monitor.interest() == interest && selector.socket_monitor_persists(monitor)
-    })
+    socket
+        .monitor()
+        .filter(|monitor| selector.socket_monitor_persists(monitor))
 }
 
-/// Record the events a one-shot poll for `interest` reported: if the readiness persists, the waits of the owned operations on `socket`'s handle use its monitor from then on, since the condition belongs to the socket. A bare socket has no monitor and keeps one-shot polls.
+/// Record the events a one-shot poll for `interest` reported, for the attempt that follows it: whether they leave readiness that later one-shot polls may keep reporting. A bare socket has no monitor and keeps one-shot polls.
 pub(super) fn reported(
     selector: &IoUringSelector,
     socket: &impl SocketSource,
     reported: libc::c_short,
     interest: Interest,
 ) {
-    if persists(reported, interest)
-        && let Some(monitor) = socket.monitor()
-        && monitor.interest() == interest
-    {
-        selector.socket_monitor_mark_persists(monitor);
+    if let Some(monitor) = socket.monitor() {
+        selector.socket_monitor_suspect(monitor, persists(reported, interest));
+    }
+}
+
+/// An owned operation's attempt after one of its waits would block. If that wait was a one-shot poll that reported none of the events it waited for, the readiness persists, since the condition belongs to the socket, and the owned operations of `socket`'s handle wait on its monitor from then on.
+#[inline]
+pub(super) fn confirm(selector: &IoUringSelector, socket: &impl SocketSource) {
+    if let Some(monitor) = socket.monitor() {
+        selector.socket_monitor_confirm(monitor);
     }
 }
 
@@ -148,7 +152,7 @@ impl IoUringSelector {
         {
             return (Err(error), input);
         }
-        if let Some(monitor) = persistent_monitor(self, socket, interest) {
+        if let Some(monitor) = persistent_monitor(self, socket) {
             drop(controller);
             return (
                 self.socket_monitor_wait_shared(monitor, cancellation).await,

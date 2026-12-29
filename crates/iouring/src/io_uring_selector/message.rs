@@ -77,15 +77,16 @@ impl<B: IoBufSequence> PendingRequest for MessageRequest<B> {
                     header.msg_name = address.cast();
                     header.msg_namelen = destination.len();
                 }
+                let flags = libc::MSG_NOSIGNAL
+                    | if flags.dont_route {
+                        libc::MSG_DONTROUTE
+                    } else {
+                        0
+                    };
+                #[cfg(test)]
+                let flags = flags | super::tests::ring_send_flags();
                 opcode::SendMsg::new(descriptor, self.header.get())
-                    .flags(
-                        (libc::MSG_NOSIGNAL
-                            | if flags.dont_route {
-                                libc::MSG_DONTROUTE
-                            } else {
-                                0
-                            }) as _,
-                    )
+                    .flags(flags as _)
                     .build()
             }
             MessageOperation::Receive(flags, receive) => {

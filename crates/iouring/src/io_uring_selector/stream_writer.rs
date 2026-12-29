@@ -63,13 +63,38 @@ impl Wake for CancelWrite {
     }
 }
 
+/// The step a write's ring loop takes next, or is waiting on.
+///
+/// A socket whose error queue holds a message, such as a transmit timestamp, reports `POLLERR` to every poll until the queue is read with `MSG_ERRQUEUE`, so with a full send buffer a one-shot poll for `POLLOUT` completes at once. Where the ring completes sends with `EAGAIN`, the loop would then alternate polls and sends at every turn. Once a one-shot poll has reported neither `POLLOUT` nor `POLLHUP` and the send after it still would block, the write instead waits on a multishot poll, whose reports after its first each need a wakeup of the socket.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Step {
+    /// A send.
+    Send,
+    /// A send after a poll that reported neither `POLLOUT` nor `POLLHUP`: if it would block, the write waits on a multishot poll.
+    Suspect,
+    /// A one-shot poll for `POLLOUT`.
+    Poll,
+    /// A multishot poll for `POLLOUT` that has made no report yet. A first report without `POLLOUT` or `POLLHUP` is the readiness that the send just found, which it skips.
+    Armed,
+    /// A multishot poll after its first report. Its next report is a wakeup of the socket, which stops it so that the write sends again.
+    Watching,
+    /// A multishot poll whose cancellation the write has asked for.
+    Stopping,
+    /// A multishot poll that ended without failing the write: it sends again, and waits on a multishot poll if that would block.
+    Stopped,
+    /// A multishot poll that the kernel rejected, as Linux 5.11 and 5.12 do: the write polls once instead, and keeps one-shot polls from then on.
+    Rejected,
+}
+
 struct WriteRequest<B: IoBuf> {
     identifier: u64,
     socket: Option<RegisteredSocket>,
     buffer: Option<B>,
     length: usize,
     offset: Cell<usize>,
-    polling: Cell<bool>,
+    step: Cell<Step>,
+    /// Cleared once the kernel rejects a multishot poll; it outlives each write, as the request is reused.
+    multishot: Cell<bool>,
     cancelling: Cell<bool>,
     cancellation: Cancellation,
     watch: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
@@ -86,7 +111,8 @@ impl<B: IoBuf> WriteRequest<B> {
             buffer: None,
             length: 0,
             offset: Cell::new(0),
-            polling: Cell::new(false),
+            step: Cell::new(Step::Send),
+            multishot: Cell::new(true),
             cancelling: Cell::new(false),
             cancellation: Cancellation::never(),
             watch: None,
@@ -126,6 +152,42 @@ impl<B: IoBuf> WriteRequest<B> {
     }
 }
 
+impl<B: IoBuf> WriteRequest<B> {
+    /// Take the write to its next step after a completion; `true` asks the reactor to cancel the multishot poll that made it.
+    fn advance(&self, result: i32, flags: u32) -> bool {
+        // A poll's report includes `POLLOUT` or `POLLHUP`, which a socket error queue's `POLLERR` never brings.
+        let woken = || result as libc::c_short & (libc::POLLOUT | libc::POLLHUP) != 0;
+        let more = io_uring::cqueue::more(flags);
+        let step = self.step.get();
+        let next = match step {
+            Step::Send | Step::Suspect if result > 0 => {
+                self.offset.set(self.offset.get() + result as usize);
+                Step::Send
+            }
+            Step::Suspect if result == -libc::EAGAIN && self.multishot.get() => Step::Armed,
+            Step::Send | Step::Suspect if result == -libc::EAGAIN => Step::Poll,
+            Step::Poll if result >= 0 && woken() => Step::Send,
+            Step::Poll if result >= 0 => Step::Suspect,
+            Step::Armed if more && !woken() => Step::Watching,
+            Step::Armed | Step::Watching if more => {
+                self.step.set(Step::Stopping);
+                return true;
+            }
+            Step::Armed if result == -libc::EINVAL => {
+                self.multishot.set(false);
+                Step::Rejected
+            }
+            Step::Armed | Step::Watching if result == -libc::EINTR => Step::Armed,
+            Step::Armed | Step::Watching if result >= 0 => Step::Stopped,
+            // Its final completion ends the poll, whether its cancellation or something else ended it first.
+            Step::Stopping if !more => Step::Stopped,
+            _ => step,
+        };
+        self.step.set(next);
+        false
+    }
+}
+
 impl<B: IoBuf> PendingRequest for WriteRequest<B> {
     fn identifier(&self) -> u64 {
         self.identifier
@@ -146,18 +208,34 @@ impl<B: IoBuf> PendingRequest for WriteRequest<B> {
 
     fn entry(&mut self) -> squeue::Entry {
         let descriptor = types::Fd(self.socket.as_ref().unwrap().as_raw_fd());
-        let entry = if self.polling.get() {
-            opcode::PollAdd::new(descriptor, libc::POLLOUT as u32).build()
+        match self.step.get() {
+            Step::Stopped => self.step.set(Step::Suspect),
+            Step::Rejected => self.step.set(Step::Poll),
+            _ => {}
+        }
+        let entry = if let Step::Poll | Step::Armed = self.step.get() {
+            opcode::PollAdd::new(descriptor, libc::POLLOUT as u32)
+                .multi(self.step.get() == Step::Armed)
+                .build()
         } else {
             let bytes = &self.buffer.as_ref().unwrap().as_ref()[self.offset.get()..];
+            let flags = libc::MSG_NOSIGNAL | libc::MSG_WAITALL;
+            #[cfg(test)]
+            let flags = flags | super::tests::ring_send_flags();
             opcode::Send::new(
                 descriptor,
                 bytes.as_ptr(),
                 bytes.len().min(i32::MAX as usize) as u32,
             )
-            .flags(libc::MSG_NOSIGNAL | libc::MSG_WAITALL)
+            .flags(flags)
             .build()
         };
+        #[cfg(test)]
+        super::tests::ordered_entry(match self.step.get() {
+            Step::Poll => 1,
+            Step::Armed => 2,
+            _ => 0,
+        });
         entry.user_data(self.identifier)
     }
 
@@ -173,16 +251,12 @@ impl<B: IoBuf> PendingRequest for WriteRequest<B> {
         Some(shared)
     }
 
-    fn completion(&self, result: i32, _flags: u32) {
-        if self.polling.get() {
-            if result >= 0 {
-                self.polling.set(false);
-            }
-        } else if result > 0 {
-            self.offset.set(self.offset.get() + result as usize);
-        } else if result == -libc::EAGAIN {
-            self.polling.set(true);
-        }
+    fn completion(&self, result: i32, flags: u32) {
+        self.advance(result, flags);
+    }
+
+    fn more(&self, result: i32, flags: u32) -> bool {
+        self.advance(result, flags)
     }
 
     fn retry(&self, result: i32) -> Option<bool> {
@@ -192,7 +266,11 @@ impl<B: IoBuf> PendingRequest for WriteRequest<B> {
         {
             return None;
         }
-        (result > 0 || result == -libc::EAGAIN || result == -libc::EINTR).then_some(true)
+        (result > 0
+            || result == -libc::EAGAIN
+            || result == -libc::EINTR
+            || matches!(self.step.get(), Step::Stopped | Step::Rejected))
+        .then_some(true)
     }
 
     fn retire_completion(self: Box<Self>, _ring: &io_uring::Submitter<'_>, result: i32) {
@@ -441,7 +519,7 @@ impl<B: IoBuf> IoUringStreamWriter<B> {
         request.buffer = Some(buffer);
         request.length = length;
         request.offset.set(offset);
-        request.polling.set(false);
+        request.step.set(Step::Send);
         request.cancelling.set(false);
         request.watch_cancellation(&controller, cancellation);
         request.reply.set(Some(Arc::clone(&self.shared)));

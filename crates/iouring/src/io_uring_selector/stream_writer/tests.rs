@@ -509,13 +509,13 @@ fn completion_outcomes_preserve_short_write_order_and_retire_errors() {
         "retries do not acknowledge the same logical submission again"
     );
     request.completion(-libc::EAGAIN, 0);
-    assert!(request.polling.get());
+    assert_eq!(request.step.get(), Step::Poll);
     assert_eq!(request.retry(-libc::EAGAIN), Some(true));
     assert_eq!(request.entry().get_opcode() as u8, opcode::PollAdd::CODE);
     request.completion(-libc::EINTR, 0);
-    assert!(request.polling.get());
+    assert_eq!(request.step.get(), Step::Poll);
     request.completion(libc::POLLOUT as i32, 0);
-    assert!(!request.polling.get());
+    assert_eq!(request.step.get(), Step::Send);
     assert_eq!(request.offset.get(), 0);
     request.completion(2, 0);
     assert_eq!(request.offset.get(), 2);
@@ -788,4 +788,180 @@ fn raw_send_errors_preserve_os_details_and_completed_writers_can_be_dropped_with
     drop(writer);
     block_on(selector.socket_close(sender)).unwrap();
     block_on(selector.socket_close(receiver)).unwrap();
+}
+
+/// A completion's flags with `MORE` set, as a multishot poll's reports carry them while it stays armed.
+const MORE: u32 = 1 << 1;
+
+/// A request whose send would block after a one-shot poll that reported only `POLLERR`, so that it waits on a multishot poll.
+fn armed(selector: &IoUringSelector, sender: &NativeSocket) -> RequestWithReply {
+    let (mut request, shared) = make_request(selector, sender, Cancellation::never());
+    request.completion(-libc::EAGAIN, 0);
+    request.completion(libc::POLLERR as i32, 0);
+    assert_eq!(request.step.get(), Step::Suspect);
+    assert_eq!(request.retry(libc::POLLERR as i32), Some(true));
+    assert_eq!(request.entry().get_opcode() as u8, opcode::Send::CODE);
+    request.completion(-libc::EAGAIN, 0);
+    assert_eq!(request.step.get(), Step::Armed);
+    assert_eq!(request.retry(-libc::EAGAIN), Some(true));
+    assert_eq!(request.entry().get_opcode() as u8, opcode::PollAdd::CODE);
+    (request, shared)
+}
+
+/// Retire `request` as cancelled.
+fn retire(driver: &crate::IoUringDriver, request: Box<WriteRequest<Vec<u8>>>) {
+    request.begin_cancellation();
+    request.retire_completion(
+        &driver.reactor.as_ref().unwrap().ring.submitter(),
+        -libc::ECANCELED,
+    );
+}
+
+fn close(selector: &IoUringSelector, sender: NativeSocket, receiver: NativeSocket) {
+    block_on(selector.socket_close(sender)).unwrap();
+    block_on(selector.socket_close(receiver)).unwrap();
+}
+
+#[test]
+fn a_poll_reporting_pollout_or_pollhup_keeps_the_next_send_from_waiting_on_a_multishot_poll() {
+    let (selector, driver) = pair(16);
+    let (sender, receiver) = stream(&selector);
+    let (request, _shared) = make_request(&selector, &sender, Cancellation::never());
+    for events in [libc::POLLOUT | libc::POLLERR, libc::POLLHUP] {
+        request.completion(-libc::EAGAIN, 0);
+        request.completion(events as i32, 0);
+        assert_eq!(request.step.get(), Step::Send);
+    }
+    request.completion(-libc::EAGAIN, 0);
+    assert_eq!(request.step.get(), Step::Poll);
+    retire(&driver, request);
+    close(&selector, sender, receiver);
+}
+
+#[test]
+fn a_send_s_progress_after_a_poll_that_found_only_pollerr_keeps_its_next_send_from_waiting_on_a_multishot_poll()
+ {
+    let (selector, driver) = pair(16);
+    let (sender, receiver) = stream(&selector);
+    let (request, _shared) = make_request(&selector, &sender, Cancellation::never());
+    request.completion(-libc::EAGAIN, 0);
+    request.completion(libc::POLLERR as i32, 0);
+    request.completion(1, 0);
+    assert_eq!(request.step.get(), Step::Send);
+    assert_eq!(request.offset.get(), 1);
+    request.completion(-libc::EAGAIN, 0);
+    assert_eq!(request.step.get(), Step::Poll);
+    retire(&driver, request);
+    close(&selector, sender, receiver);
+}
+
+#[test]
+fn a_multishot_poll_skips_a_first_report_without_pollout_and_stops_at_the_next_report() {
+    let (selector, driver) = pair(16);
+    let (sender, receiver) = stream(&selector);
+    let (mut request, _shared) = armed(&selector, &sender);
+    assert!(!request.more(libc::POLLERR as i32, MORE));
+    assert_eq!(request.step.get(), Step::Watching);
+    // A later report is a wakeup of the socket, which may bring a socket error that the send would report, so it stops the poll whatever it reports.
+    assert!(request.more(libc::POLLERR as i32, MORE));
+    assert_eq!(request.step.get(), Step::Stopping);
+    // Reports while the cancellation is pending change nothing.
+    assert!(!request.more(libc::POLLOUT as i32, MORE));
+    assert_eq!(request.step.get(), Step::Stopping);
+    request.completion(-libc::ECANCELED, 0);
+    assert_eq!(request.step.get(), Step::Stopped);
+    assert_eq!(request.retry(-libc::ECANCELED), Some(true));
+    assert_eq!(request.entry().get_opcode() as u8, opcode::Send::CODE);
+    assert_eq!(request.step.get(), Step::Suspect);
+    retire(&driver, request);
+    close(&selector, sender, receiver);
+}
+
+#[test]
+fn a_multishot_poll_s_first_report_with_pollout_or_pollhup_stops_it() {
+    let (selector, driver) = pair(16);
+    let (sender, receiver) = stream(&selector);
+    for events in [libc::POLLOUT | libc::POLLERR, libc::POLLHUP | libc::POLLERR] {
+        let (request, _shared) = armed(&selector, &sender);
+        assert!(request.more(events as i32, MORE));
+        assert_eq!(request.step.get(), Step::Stopping);
+        retire(&driver, request);
+    }
+    close(&selector, sender, receiver);
+}
+
+#[test]
+fn a_multishot_poll_that_ends_with_a_report_sends_again() {
+    let (selector, driver) = pair(16);
+    let (sender, receiver) = stream(&selector);
+    for watching in [false, true] {
+        let (mut request, _shared) = armed(&selector, &sender);
+        if watching {
+            request.more(libc::POLLERR as i32, MORE);
+        }
+        request.completion(libc::POLLOUT as i32, 0);
+        assert_eq!(request.step.get(), Step::Stopped);
+        assert_eq!(request.retry(libc::POLLOUT as i32), Some(true));
+        assert_eq!(request.entry().get_opcode() as u8, opcode::Send::CODE);
+        retire(&driver, request);
+    }
+    close(&selector, sender, receiver);
+}
+
+#[test]
+fn an_interrupted_multishot_poll_is_armed_again() {
+    let (selector, driver) = pair(16);
+    let (sender, receiver) = stream(&selector);
+    for watching in [false, true] {
+        let (mut request, _shared) = armed(&selector, &sender);
+        if watching {
+            request.more(libc::POLLERR as i32, MORE);
+        }
+        request.completion(-libc::EINTR, 0);
+        assert_eq!(request.step.get(), Step::Armed);
+        assert_eq!(request.retry(-libc::EINTR), Some(true));
+        assert_eq!(request.entry().get_opcode() as u8, opcode::PollAdd::CODE);
+        retire(&driver, request);
+    }
+    close(&selector, sender, receiver);
+}
+
+#[test]
+fn a_multishot_poll_cancelled_by_its_write_s_cancellation_retires_the_write() {
+    let (selector, driver) = pair(16);
+    let (sender, receiver) = stream(&selector);
+    let (request, shared) = armed(&selector, &sender);
+    request.more(libc::POLLERR as i32, MORE);
+    assert!(request.begin_cancellation());
+    request.completion(-libc::ECANCELED, 0);
+    assert_eq!(request.step.get(), Step::Watching);
+    assert!(request.retry(-libc::ECANCELED).is_none());
+    request.retire_completion(
+        &driver.reactor.as_ref().unwrap().ring.submitter(),
+        -libc::ECANCELED,
+    );
+    assert!(matches!(
+        shared.result.lock().unwrap().take(),
+        Some(Completion::Retired(Err(_), Some(_)))
+    ));
+    close(&selector, sender, receiver);
+}
+
+#[test]
+fn a_rejected_multishot_poll_falls_back_to_one_shot_polls_for_the_writer_s_later_waits() {
+    let (selector, driver) = pair(16);
+    let (sender, receiver) = stream(&selector);
+    let (mut request, _shared) = armed(&selector, &sender);
+    request.completion(-libc::EINVAL, 0);
+    assert_eq!(request.step.get(), Step::Rejected);
+    assert!(!request.multishot.get());
+    assert_eq!(request.retry(-libc::EINVAL), Some(true));
+    assert_eq!(request.entry().get_opcode() as u8, opcode::PollAdd::CODE);
+    assert_eq!(request.step.get(), Step::Poll);
+    request.completion(libc::POLLERR as i32, 0);
+    assert_eq!(request.step.get(), Step::Suspect);
+    request.completion(-libc::EAGAIN, 0);
+    assert_eq!(request.step.get(), Step::Poll);
+    retire(&driver, request);
+    close(&selector, sender, receiver);
 }

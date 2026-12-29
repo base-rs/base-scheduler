@@ -1,7 +1,9 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-use super::super::tests::{Failures, drain, drive, pair, set_option};
+use super::super::tests::{
+    Failures, RingSendsWouldBlock, drain, drive, pair, set_option, stamped_and_full,
+};
 use super::*;
 use crate::Interest;
 use futures_lite::future::{block_on, poll_once};
@@ -722,56 +724,6 @@ fn a_retry_on_a_bare_socket_whose_readiness_persists_keeps_one_shot_polls() {
     drain(&selector, &mut driver);
 }
 
-/// A read retry through a writable monitor neither marks nor waits on it, since that monitor reports another direction.
-#[test]
-fn a_read_retry_through_a_writable_monitor_keeps_one_shot_polls() {
-    let (selector, mut driver) = pair(2);
-    let socket = errored(&selector);
-    let monitor = selector.socket_monitor(&socket, Interest::Writable);
-    assert!(one_shot_attempts(&selector, &mut driver, &monitor) > 8);
-    assert!(!selector.socket_monitor_persists(&monitor));
-    assert!(!selector.socket_monitor_armed(&monitor));
-    close(&selector, &mut driver, monitor, socket);
-    drain(&selector, &mut driver);
-}
-
-/// A connected TCP socket with a transmit timestamp in its error queue, which keeps `POLLERR` reported, and a full send buffer, so that a poll for `POLLOUT` reports `POLLERR` alone; and its peer, which has read nothing.
-fn stamped_and_full(selector: &IoUringSelector) -> (NativeSocket, std::net::TcpStream) {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let peer = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-    let socket = selector
-        .register_socket(listener.accept().unwrap().0)
-        .unwrap();
-    set_option(&socket, libc::SOL_SOCKET, libc::SO_SNDBUF, 4096);
-    set_option(&peer, libc::SOL_SOCKET, libc::SO_RCVBUF, 4096);
-    let stamps = libc::SOF_TIMESTAMPING_TX_SOFTWARE
-        | libc::SOF_TIMESTAMPING_SOFTWARE
-        | libc::SOF_TIMESTAMPING_OPT_TSONLY;
-    set_option(
-        &socket,
-        libc::SOL_SOCKET,
-        libc::SO_TIMESTAMPING,
-        stamps as libc::c_int,
-    );
-    let sending = socket2::SockRef::from(&socket);
-    loop {
-        match sending.send(&[0; 1024]) {
-            Ok(_) => {}
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
-            Err(error) => panic!("{error}"),
-        }
-    }
-    let mut poll = libc::pollfd {
-        fd: std::os::fd::AsRawFd::as_raw_fd(&socket),
-        events: libc::POLLOUT,
-        revents: 0,
-    };
-    // SAFETY: `poll` is one live `pollfd`.
-    assert_eq!(unsafe { libc::poll(&mut poll, 1, 5000) }, 1);
-    assert_eq!(poll.revents, libc::POLLERR);
-    (socket, peer)
-}
-
 /// Once a one-shot poll for writability reports only `POLLERR`, a write retry through its handle's writable monitor parks on that monitor and completes at the attempt after the socket becomes writable.
 #[test]
 fn a_write_retry_whose_readiness_persists_parks_on_its_handle_s_monitor_until_the_socket_is_writable()
@@ -803,6 +755,293 @@ fn a_write_retry_whose_readiness_persists_parks_on_its_handle_s_monitor_until_th
     assert_eq!(result.unwrap(), 1);
     assert_eq!(attempts.get(), 4);
     assert_eq!(buffer, [6]);
+    close(&selector, &mut driver, monitor, socket);
+    drain(&selector, &mut driver);
+}
+
+/// Drive `operation` while reading everything `peer` receives, so that the socket becomes writable, until it completes.
+fn drain_until<F: Future + Unpin>(
+    driver: &mut IoUringDriver,
+    peer: &mut std::net::TcpStream,
+    operation: &mut F,
+) -> F::Output {
+    peer.set_nonblocking(true).unwrap();
+    let mut sink = [0; 65536];
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        while std::io::Read::read(peer, &mut sink).is_ok() {}
+        if let Some(output) = block_on(poll_once(&mut *operation)) {
+            return output;
+        }
+        driver.turn(Some(Duration::from_millis(1))).unwrap();
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the write did not complete"
+        );
+    }
+}
+
+/// Once a one-shot poll for writability reports only `POLLERR`, an ordered write whose send after it still would block waits on a multishot poll rather than polling again, and completes once the peer reads; closing its writer then releases the socket.
+#[test]
+fn an_ordered_write_whose_poll_finds_only_pollerr_waits_on_a_multishot_poll_until_the_socket_is_writable()
+ {
+    let (selector, mut driver) = pair(2);
+    let (socket, mut peer) = stamped_and_full(&selector);
+    let sends = RingSendsWouldBlock::new();
+    let mut writer =
+        crate::io_uring_socket_stream_writer::IoUringSocketStreamWriter::<Vec<u8>>::new(
+            &selector, &socket,
+        )
+        .unwrap();
+    let never = Cancellation::never();
+    drive(
+        &mut driver,
+        base_scheduler::SocketStreamWriter::submit(&mut writer, vec![7; 65536], &never),
+    )
+    .unwrap();
+    {
+        let mut flush = Box::pin(base_scheduler::SocketStreamWriter::flush(
+            &mut writer,
+            &never,
+        ));
+        park(&mut driver, &mut flush);
+        // The send that would block, the one-shot poll that reports only `POLLERR`, the send after it, and the multishot poll that waits.
+        assert_eq!(sends.ordered_entries(), [2, 1, 1]);
+        drain_until(&mut driver, &mut peer, &mut flush).unwrap();
+    }
+    drive(
+        &mut driver,
+        base_scheduler::SocketStreamWriter::close(&mut writer),
+    )
+    .unwrap();
+    drop(writer);
+    block_on(selector.socket_close(socket)).unwrap();
+    drain(&selector, &mut driver);
+}
+
+/// Closing a stream writer whose ordered write waits on a multishot poll cancels that poll and releases the socket.
+#[test]
+fn closing_a_stream_writer_whose_ordered_write_waits_on_a_multishot_poll_releases_the_socket() {
+    let (selector, mut driver) = pair(2);
+    let (socket, _peer) = stamped_and_full(&selector);
+    let sends = RingSendsWouldBlock::new();
+    let mut writer =
+        crate::io_uring_socket_stream_writer::IoUringSocketStreamWriter::<Vec<u8>>::new(
+            &selector, &socket,
+        )
+        .unwrap();
+    let never = Cancellation::never();
+    drive(
+        &mut driver,
+        base_scheduler::SocketStreamWriter::submit(&mut writer, vec![7; 65536], &never),
+    )
+    .unwrap();
+    for _ in 0..64 {
+        driver.turn(Some(Duration::ZERO)).unwrap();
+    }
+    assert_eq!(sends.ordered_entries(), [2, 1, 1]);
+    drive(
+        &mut driver,
+        base_scheduler::SocketStreamWriter::close(&mut writer),
+    )
+    .unwrap();
+    drop(writer);
+    block_on(selector.socket_close(socket)).unwrap();
+    drain(&selector, &mut driver);
+}
+
+/// Once a one-shot poll for writability reports only `POLLERR`, a stream writer's owned write whose attempt after it still would block parks on the writer's monitor, and completes once the peer reads; closing the writer then releases the socket.
+#[test]
+fn a_stream_writer_s_owned_write_whose_poll_finds_only_pollerr_parks_on_its_monitor() {
+    let (selector, mut driver) = pair(2);
+    let (socket, mut peer) = stamped_and_full(&selector);
+    let sends = RingSendsWouldBlock::new();
+    let mut writer =
+        crate::io_uring_socket_stream_writer::IoUringSocketStreamWriter::<Vec<u8>>::new(
+            &selector, &socket,
+        )
+        .unwrap();
+    let armed = selector.socket_monitor_armed_probe(writer.monitor());
+    let never = Cancellation::never();
+    {
+        let mut writing = Box::pin(base_scheduler::SocketStreamWriter::write_owned(
+            &mut writer,
+            vec![7; 65536],
+            &never,
+        ));
+        park(&mut driver, &mut writing);
+        // The ring send that would block, the one after the one-shot poll that found only `POLLERR`, and the one after the monitor's first report.
+        assert_eq!(sends.sends(), 3);
+        assert!(armed());
+        let (result, _) = drain_until(&mut driver, &mut peer, &mut writing);
+        assert!(result.unwrap() > 0);
+    }
+    drive(
+        &mut driver,
+        base_scheduler::SocketStreamWriter::close(&mut writer),
+    )
+    .unwrap();
+    drop(writer);
+    block_on(selector.socket_close(socket)).unwrap();
+    drain(&selector, &mut driver);
+}
+
+/// Once a one-shot poll for writability reports only `POLLERR`, a stream writer's owned vectored write whose attempt after it still would block parks on the writer's monitor, and completes once the peer reads; closing the writer then releases the socket.
+#[test]
+fn a_stream_writer_s_owned_vectored_write_whose_poll_finds_only_pollerr_parks_on_its_monitor() {
+    let (selector, mut driver) = pair(2);
+    let (socket, mut peer) = stamped_and_full(&selector);
+    let sends = RingSendsWouldBlock::new();
+    let mut writer =
+        crate::io_uring_socket_stream_writer::IoUringSocketStreamWriter::<Vec<u8>>::new(
+            &selector, &socket,
+        )
+        .unwrap();
+    let armed = selector.socket_monitor_armed_probe(writer.monitor());
+    let never = Cancellation::never();
+    {
+        let mut writing = Box::pin(base_scheduler::SocketStreamWriter::write_owned_vectored(
+            &mut writer,
+            [vec![7; 65536]],
+            base_scheduler::SocketSendFlags::default(),
+            &never,
+        ));
+        park(&mut driver, &mut writing);
+        // The ring send that would block, the one after the one-shot poll that found only `POLLERR`, and the one after the monitor's first report.
+        assert_eq!(sends.sends(), 3);
+        assert!(armed());
+        let (result, _) = drain_until(&mut driver, &mut peer, &mut writing);
+        assert!(result.unwrap() > 0);
+    }
+    drive(
+        &mut driver,
+        base_scheduler::SocketStreamWriter::close(&mut writer),
+    )
+    .unwrap();
+    drop(writer);
+    block_on(selector.socket_close(socket)).unwrap();
+    drain(&selector, &mut driver);
+}
+
+/// A packet writer's owned vectored send, once the writer's monitor is marked, parks on that monitor rather than on a one-shot poll, and completes once the socket becomes writable; closing the writer then releases the socket. A Unix datagram socket's send buffer fills while its peer reads nothing, though the socket never reports `POLLERR`, so the test marks the monitor itself.
+#[test]
+fn a_packet_writer_s_owned_vectored_send_after_its_monitor_is_marked_parks_on_that_monitor() {
+    let (selector, mut driver) = pair(2);
+    let (sender, receiver) = std::os::unix::net::UnixDatagram::pair().unwrap();
+    sender.set_nonblocking(true).unwrap();
+    while sender.send(&[0; 1024]).is_ok() {}
+    let socket = selector
+        .register_socket(std::net::TcpStream::from(std::os::fd::OwnedFd::from(
+            sender,
+        )))
+        .unwrap();
+    let sends = RingSendsWouldBlock::new();
+    let mut writer =
+        crate::io_uring_socket_packet_writer::IoUringSocketPacketWriter::new(&selector, &socket)
+            .unwrap();
+    selector.socket_monitor_mark_persists(writer.monitor());
+    let armed = selector.socket_monitor_armed_probe(writer.monitor());
+    let never = Cancellation::never();
+    {
+        let mut sending = Box::pin(base_scheduler::SocketPacketWriter::write_owned_vectored(
+            &mut writer,
+            [vec![1; 8]],
+            None,
+            base_scheduler::SocketSendFlags::default(),
+            &never,
+        ));
+        park(&mut driver, &mut sending);
+        assert_eq!(sends.sends(), 1);
+        assert!(armed());
+        receiver.set_nonblocking(true).unwrap();
+        let mut sink = [0; 2048];
+        while receiver.recv(&mut sink).is_ok() {}
+        let (result, _) = drive(&mut driver, sending);
+        assert_eq!(result.unwrap(), 8);
+    }
+    assert_eq!(sends.sends(), 2);
+    drive(
+        &mut driver,
+        base_scheduler::SocketPacketWriter::close(&mut writer),
+    )
+    .unwrap();
+    drop(writer);
+    block_on(selector.socket_close(socket)).unwrap();
+    drain(&selector, &mut driver);
+}
+
+/// A real nonblocking receive on `socket`, as the ring's completes on Linux 7.0, counting its attempts.
+fn receive<'a>(
+    socket: &'a NativeSocket,
+    attempts: &'a Cell<usize>,
+) -> impl FnMut(Vec<u8>) -> std::future::Ready<(io::Result<usize>, Vec<u8>)> + 'a {
+    move |mut buffer: Vec<u8>| {
+        attempts.set(attempts.get() + 1);
+        let result = socket2::SockRef::from(socket).recv(
+            // SAFETY: initialized bytes are valid as possibly uninitialized ones, and the receive writes only initialized bytes.
+            unsafe { &mut *(&mut buffer[..] as *mut [u8] as *mut [std::mem::MaybeUninit<u8>]) },
+        );
+        std::future::ready((result, buffer))
+    }
+}
+
+/// A connected datagram socket whose one-shot poll reports only `POLLERR` for a pending refusal, without `IP_RECVERR`, fails its attempt after that poll rather than would block: its handle keeps one-shot polls, and its next operation that waits parks on one.
+#[test]
+fn a_refusal_after_a_one_shot_poll_that_finds_only_pollerr_leaves_its_handle_on_one_shot_polls() {
+    let (selector, mut driver) = pair(2);
+    let never = Cancellation::never();
+    let socket =
+        block_on(selector.socket_open(SocketDomain::Ipv4, SocketType::Datagram, None, &never))
+            .unwrap();
+    block_on(selector.socket_bind(&socket, "127.0.0.1:0".parse().unwrap(), &never)).unwrap();
+    let closed = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    socket2::SockRef::from(&socket)
+        .connect(&closed.local_addr().unwrap().into())
+        .unwrap();
+    let monitor = selector.socket_monitor(&socket, Interest::Readable);
+    let controller = selector.route();
+    let attempts = Cell::new(0);
+    let mut operation = Box::pin(retry_operation(
+        &selector,
+        &controller,
+        &monitor,
+        vec![0; 4],
+        receive(&socket, &attempts),
+        Wait,
+        Interest::Readable,
+        &never,
+    ));
+    assert!(block_on(poll_once(&mut operation)).is_none());
+    assert_eq!(attempts.get(), 1);
+    drop(closed);
+    socket2::SockRef::from(&socket).send(b"x").unwrap();
+    let (result, _) = drive(&mut driver, operation);
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::ConnectionRefused);
+    assert_eq!(attempts.get(), 2);
+    assert!(!selector.socket_monitor_persists(&monitor));
+    let peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    socket2::SockRef::from(&socket)
+        .connect(&peer.local_addr().unwrap().into())
+        .unwrap();
+    let mut operation = Box::pin(retry_operation(
+        &selector,
+        &controller,
+        &monitor,
+        vec![0; 4],
+        receive(&socket, &attempts),
+        Wait,
+        Interest::Readable,
+        &never,
+    ));
+    park(&mut driver, &mut operation);
+    assert_eq!(attempts.get(), 3);
+    assert!(!selector.socket_monitor_armed(&monitor));
+    peer.send_to(b"data", selector.socket_local_address(&socket).unwrap())
+        .unwrap();
+    let (result, buffer) = drive(&mut driver, operation);
+    assert_eq!(result.unwrap(), 4);
+    assert_eq!(buffer, b"data");
+    assert!(!selector.socket_monitor_persists(&monitor));
     close(&selector, &mut driver, monitor, socket);
     drain(&selector, &mut driver);
 }

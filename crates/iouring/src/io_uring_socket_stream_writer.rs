@@ -35,6 +35,12 @@ impl<'a, B: IoBuf> IoUringSocketStreamWriter<'a, B> {
         })
     }
 
+    /// The writer's writable monitor, for tests.
+    #[cfg(test)]
+    pub(crate) fn monitor(&self) -> &MonitorStorage {
+        &self.monitor
+    }
+
     fn check_closed(&self) -> OperationResult<()> {
         if self.closed {
             Err(io::Error::new(io::ErrorKind::BrokenPipe, "stream writer is closed").into())

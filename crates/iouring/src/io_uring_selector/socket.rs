@@ -59,13 +59,16 @@ where
     loop {
         if wait {
             let first = state.is_none();
+            if !first {
+                super::readiness::confirm(selector, socket);
+            }
             let state = state.get_or_insert_with(|| would_block.begin());
             if let Some(result) = would_block.complete(state, socket) {
                 return (Ok(result), buffers);
             }
             // A probe may want its next attempt at once where the handle's monitor, which reports each event once, serves the wait.
             if !would_block.again(state, first)
-                || super::readiness::persistent_monitor(selector, socket, interest).is_none()
+                || super::readiness::persistent_monitor(selector, socket).is_none()
             {
                 let (result, returned) = selector
                     .wait_ready_owned(
