@@ -79,6 +79,7 @@ impl Messages {
                     truncated: false,
                     control_truncated: false,
                     ecn: None,
+                    segment_size: None,
                 })
             });
         (result, buffers)

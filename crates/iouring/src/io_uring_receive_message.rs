@@ -17,6 +17,7 @@ pub struct IoUringReceiveMessage<B: IoBuf = OwnedBuffer> {
     truncated: bool,
     control_truncated: bool,
     ecn: Option<Ecn>,
+    segment_size: Option<usize>,
 }
 
 enum Address {
@@ -49,6 +50,7 @@ impl<B: IoBuf> IoUringReceiveMessage<B> {
         truncated: bool,
         control_truncated: bool,
         ecn: Option<Ecn>,
+        segment_size: Option<usize>,
     ) -> Self
     where
         B: NativeStorage,
@@ -59,6 +61,7 @@ impl<B: IoBuf> IoUringReceiveMessage<B> {
             truncated,
             control_truncated,
             ecn,
+            segment_size,
         }
     }
 
@@ -70,6 +73,7 @@ impl<B: IoBuf> IoUringReceiveMessage<B> {
             truncated: message.truncated(),
             control_truncated: message.control_truncated(),
             ecn: message.ecn(),
+            segment_size: message.segment_size(),
             payload: message.into_payload(),
         }
     }
@@ -96,6 +100,9 @@ impl<B: MessageStorage> SocketReceiveMessage for IoUringReceiveMessage<B> {
     }
     fn ecn(&self) -> Option<Ecn> {
         self.ecn
+    }
+    fn segment_size(&self) -> Option<usize> {
+        self.segment_size
     }
     fn into_payload(self) -> B {
         self.payload

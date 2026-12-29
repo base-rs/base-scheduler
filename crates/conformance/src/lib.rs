@@ -11,6 +11,7 @@ pub mod file_advice;
 pub mod file_allocate;
 mod file_resource_tests;
 pub mod file_resources;
+pub mod packet_batching;
 pub mod packet_ecn;
 pub mod signals;
 pub mod socket;
@@ -40,6 +41,8 @@ mod file_test_scheduler;
 mod file_tests;
 mod io;
 mod loopback_ecn_fixture;
+mod packet_batch_fixture;
+mod packet_batch_tests;
 mod packet_ecn_fixture;
 mod packet_ecn_tests;
 mod probe;
@@ -77,6 +80,11 @@ pub use file_allocate_fixture::FileAllocateFixture;
 pub use file_test_fixture::FileTestFixture;
 pub use file_test_scheduler::FileTestScheduler;
 pub use loopback_ecn_fixture::{EcnFamily, LoopbackEcnFixture};
+pub use packet_batch_fixture::{
+    BatchFamily, CoalescingOptionFixture, LoopbackBatchFixture, PacketBatchFixture,
+};
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub use packet_ecn_fixture::NativeCoalescingFixture;
 pub use packet_ecn_fixture::{EcnOptionFixture, EcnRole, PacketEcnFixture};
 pub use signals_fixture::SignalsFixture;
 pub use socket_io_fixture::SocketIoFixture;

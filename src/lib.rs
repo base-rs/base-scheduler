@@ -15,6 +15,8 @@
 //! | [`SocketStreamWriting`] | [`SocketStreamWriter`] | `write` and `write_vectored` make borrowed transfers; `submit` accepts owned output that progresses independently, and `flush` waits for all accepted bytes. |
 //! | [`SocketPacketReading`] | [`SocketPacketReader`] | `read` returns an owned message with source metadata; borrowed forms fill caller storage and report truncation. |
 //! | [`SocketPacketWriting`] | [`SocketPacketWriter`] | Send one packet from borrowed scalar/vector storage or an owned buffer, with an optional destination. |
+//! | [`SocketPacketBatchReading`] | [`SocketPacketBatchReader`] | `read_batches` receives many datagrams per call into borrowed slots, reporting each slot as a [`ReceivedPacketBatch`]. |
+//! | [`SocketPacketBatchWriting`] | [`SocketPacketBatchWriter`] | `write_batches` sends [`PacketBatch`]es of consecutive datagrams per destination, with segmentation offload where the platform has it, within the writer's [`PacketBatchLimits`]. |
 //! | [`FileReading`] | [`FileReader`] | Owned-buffer `read` at the OS cursor, or `read_at` an explicit offset. |
 //! | [`FileWriting`] | [`FileWriter`] | Owned-buffer `write` at the OS cursor, `write_at` an explicit offset, or `write_all`. |
 //!
@@ -89,6 +91,8 @@ mod io_buffers_mut;
 mod notify;
 mod operation_error;
 mod owned_socket_receive_message;
+mod packet_batch;
+mod packet_batch_limits;
 mod parent;
 #[cfg(unix)]
 mod pipe_reader;
@@ -101,7 +105,9 @@ mod pipe_writing;
 mod process_wait;
 mod process_wait_flags;
 mod process_wait_result;
+mod receive_coalescing;
 mod receive_ecn;
+mod received_packet_batch;
 mod send_ecn;
 mod signals;
 mod socket_accept;
@@ -118,6 +124,10 @@ mod socket_open;
 mod socket_operation;
 mod socket_option;
 mod socket_options;
+mod socket_packet_batch_reader;
+mod socket_packet_batch_reading;
+mod socket_packet_batch_writer;
+mod socket_packet_batch_writing;
 mod socket_packet_reader;
 mod socket_packet_reading;
 mod socket_packet_writer;
@@ -196,6 +206,8 @@ pub use io_buffers_mut::IoBuffersMut;
 pub use notify::Notify;
 pub use operation_error::{OperationError, OperationResult};
 pub use owned_socket_receive_message::OwnedSocketReceiveMessage;
+pub use packet_batch::PacketBatch;
+pub use packet_batch_limits::PacketBatchLimits;
 pub use parent::Parent;
 #[cfg(unix)]
 pub use pipe_reader::PipeReader;
@@ -208,7 +220,9 @@ pub use pipe_writing::PipeWriting;
 pub use process_wait::ProcessWait;
 pub use process_wait_flags::ProcessWaitFlags;
 pub use process_wait_result::ProcessWaitResult;
+pub use receive_coalescing::ReceiveCoalescing;
 pub use receive_ecn::ReceiveEcn;
+pub use received_packet_batch::ReceivedPacketBatch;
 pub use send_ecn::SendEcn;
 pub use signals::Signals;
 pub use socket_accept::SocketAccept;
@@ -225,6 +239,10 @@ pub use socket_open::SocketOpen;
 pub use socket_operation::SocketOperation;
 pub use socket_option::SocketOption;
 pub use socket_options::SocketOptions;
+pub use socket_packet_batch_reader::SocketPacketBatchReader;
+pub use socket_packet_batch_reading::SocketPacketBatchReading;
+pub use socket_packet_batch_writer::SocketPacketBatchWriter;
+pub use socket_packet_batch_writing::SocketPacketBatchWriting;
 pub use socket_packet_reader::SocketPacketReader;
 pub use socket_packet_reading::SocketPacketReading;
 pub use socket_packet_writer::SocketPacketWriter;

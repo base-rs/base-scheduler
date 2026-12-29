@@ -232,6 +232,7 @@ impl SocketStreamReader for Stream {
             truncated: false,
             control_truncated: false,
             ecn: None,
+            segment_size: None,
         })
     }
     async fn read_owned_vectored<B: IoBufSequenceMut>(

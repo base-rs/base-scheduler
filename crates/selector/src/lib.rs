@@ -34,6 +34,7 @@ readiness! {
     // Shared with the io_uring backend; not a stable interface.
     mod blocking_task;
     mod buffer_pooling;
+    mod coalescing;
     #[doc(hidden)]
     pub mod ecn;
     #[cfg(target_os = "linux")]
@@ -53,6 +54,7 @@ readiness! {
     mod resolver;
     #[cfg(unix)]
     mod signal_service;
+    mod socket_batch_io;
     mod socket_io;
     mod socket_operations;
     mod socket_options;
@@ -91,6 +93,10 @@ readiness! {
     pub use readiness_file_writer::ReadinessFileWriter;
 
     mod readiness_socket_stream_reader;
+
+    mod readiness_socket_packet_batch_reader;
+
+    mod readiness_socket_packet_batch_writer;
 
     mod readiness_socket_packet_reader;
 

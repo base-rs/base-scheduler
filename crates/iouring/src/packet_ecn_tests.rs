@@ -9,7 +9,8 @@ use base_scheduler::{
     SocketSetOption,
 };
 use base_scheduler_conformance::{
-    EcnFamily, EcnOptionFixture, EcnRole, LoopbackEcnFixture, PacketEcnFixture,
+    EcnFamily, EcnOptionFixture, EcnRole, LoopbackEcnFixture, NativeCoalescingFixture,
+    PacketEcnFixture,
 };
 use futures_lite::future::block_on;
 use std::{
@@ -103,6 +104,44 @@ fn multishot_reports_the_marking_with_unchanged_capacity() {
                 assert_eq!(message.payload(), b"12345678");
                 assert!(message.truncated());
                 assert_eq!(message.ecn(), expected);
+            }
+            receiving.close().await.unwrap();
+        });
+    }
+}
+
+// A multishot receiver reports a coalesced run's segment size while `UDP_GRO` is enabled, and none for separate datagrams.
+#[test]
+fn multishot_reports_the_segment_size() {
+    for family in [EcnFamily::Ipv4, EcnFamily::Ipv6] {
+        run(family, async |fixture| {
+            let selector = fixture.scheduler();
+            let never = Cancellation::never();
+            let mut receiving = selector
+                .socket_recvmsg_multishot(
+                    fixture.socket(EcnRole::Receiver),
+                    RecvMsgMultishotOptions {
+                        buffer_count: 4,
+                        buffer_size: 4096,
+                    },
+                    SocketReceiveFlags::default(),
+                    &never,
+                )
+                .await
+                .unwrap();
+            let payload: Vec<u8> = (0..3500).map(|index| (index / 7) as u8).collect();
+            fixture.set_native_coalescing(true);
+            fixture.send_native_segmented(&payload, 1000);
+            let message = receiving.receive(&never).await.unwrap().unwrap();
+            assert_eq!(message.payload(), payload);
+            assert_eq!(message.segment_size(), Some(1000));
+            drop(message);
+            fixture.set_native_coalescing(false);
+            fixture.send_native_segmented(&payload, 1000);
+            for chunk in payload.chunks(1000) {
+                let message = receiving.receive(&never).await.unwrap().unwrap();
+                assert_eq!(message.payload(), chunk);
+                assert_eq!(message.segment_size(), None);
             }
             receiving.close().await.unwrap();
         });

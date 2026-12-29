@@ -273,6 +273,40 @@ mod supported {
         assert_eq!(parse(&class(2)[..4], false), None);
     }
 
+    // The kernel attaches the segment size before the marking; the size is reported whenever its message arrived intact, unlike the marking.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn segment_sizes_are_parsed_before_the_marking() {
+        let segment =
+            |size: libc::c_int| message(libc::SOL_UDP, libc::UDP_GRO, &size.to_ne_bytes());
+        let mut both = segment(1200);
+        both.extend(class(0x02));
+        assert!(both.len() <= CONTROL_SPACE);
+        assert_eq!(segment_size(&both), Some(1200));
+        assert_eq!(parse(&both, false), Some(Ecn::Ect0));
+        assert_eq!(segment_size(&both), Some(1200));
+        assert_eq!(parse(&both, true), None);
+        // A marking alone, or nothing, has no size; a size of the wrong length or a negative one is skipped.
+        assert_eq!(segment_size(&class(0x02)), None);
+        assert_eq!(segment_size(&[]), None);
+        assert_eq!(
+            segment_size(&message(libc::SOL_UDP, libc::UDP_GRO, &[1, 2])),
+            None
+        );
+        assert_eq!(segment_size(&segment(-1)), None);
+        // A size after a cut header is lost.
+        let mut cut = header_bytes(1024);
+        cut.extend(segment(1200));
+        assert_eq!(segment_size(&cut), None);
+    }
+
+    // macOS does not coalesce, so its receives never report a segment size.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_reports_no_segment_size() {
+        assert_eq!(segment_size(&class(0x02)), None);
+    }
+
     fn header_bytes(length: usize) -> Vec<u8> {
         let mut bytes = class(2);
         // SAFETY: As in `message`.

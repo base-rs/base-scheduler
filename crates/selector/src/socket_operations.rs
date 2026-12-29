@@ -12,6 +12,29 @@ use base_scheduler::*;
 use socket2::Socket;
 use std::{io, net::Shutdown};
 
+/// A handle's retained readiness registration for its socket, which [`ReadinessSelector::socket_io_eager`] uses in place of a lookup, as bound stream writers retain theirs; obtained on the first `WouldBlock`.
+#[cfg(unix)]
+pub(crate) type Retained = Option<std::sync::Arc<crate::readiness_driver::Registration>>;
+/// Without readiness registration there is nothing to retain.
+#[cfg(not(unix))]
+pub(crate) type Retained = ();
+
+/// How an operation's first attempt, by [`ReadinessSelector::socket_io_now`], would block.
+pub(crate) enum Blocked<'a> {
+    /// Without readiness registration: wait through the socket's own fallback.
+    Fallback(std::marker::PhantomData<&'a ()>),
+    /// The socket was not registered: register it, then retry.
+    #[cfg(unix)]
+    Unregistered(&'a std::sync::Arc<crate::readiness_driver::DriverGroup>),
+    /// The socket was registered: clear the observation snapshotted before the attempt, then wait.
+    #[cfg(unix)]
+    Registered(
+        &'a std::sync::Arc<crate::readiness_driver::DriverGroup>,
+        std::sync::Arc<crate::readiness_driver::Registration>,
+        usize,
+    ),
+}
+
 impl ReadinessSelector {
     // All payload access happens synchronously inside the readiness callback. Pending futures retain their owners; the reactor retains no payload pointers.
     pub(crate) async fn socket_operation<Input: Send, Output: Send>(
@@ -34,51 +57,144 @@ impl ReadinessSelector {
         .await;
         (result, input)
     }
-    #[cfg(unix)]
     pub(crate) async fn socket_io<T>(
         &self,
         socket: &NativeSocket,
         interest: Interest,
         mut operation: impl FnMut(&Socket) -> io::Result<T> + Send,
     ) -> io::Result<T> {
-        if let Some(group) = &self.readiness {
-            let registration = if let Some(registration) = socket.registrations.existing(group) {
-                // Snapshot an existing edge generation before the syscall. A
-                // WouldBlock then clears only the observation that preceded it,
-                // without an immediate redundant retry on an already registered socket.
-                registration
-            } else {
+        match self.socket_io_now(socket, interest, &mut operation) {
+            Ok(result) => result,
+            Err(blocked) => {
+                self.socket_io_wait(
+                    socket,
+                    interest,
+                    blocked,
+                    &mut Retained::default(),
+                    operation,
+                )
+                .await
+            }
+        }
+    }
+
+    /// [`socket_io`](Self::socket_io) under [`cancellable`](Self::cancellable) for a handle that retains its registration: the first attempt is made before either future is built, so that an operation that completes at once builds no future to wait with and looks nothing up. The caller has checked the cancellation, as a handle does before its own checks.
+    pub(crate) async fn socket_io_eager<T>(
+        &self,
+        socket: &NativeSocket,
+        retained: &mut Retained,
+        interest: Interest,
+        cancellation: &Cancellation,
+        mut operation: impl FnMut(&Socket) -> io::Result<T> + Send,
+    ) -> OperationResult<T> {
+        self.check_open()?;
+        match self.attempt(retained, socket, interest, &mut operation) {
+            Ok(result) => result.map_err(Into::into),
+            Err(blocked) => {
+                self.cancellable(
+                    cancellation,
+                    self.socket_io_wait(socket, interest, blocked, retained, operation),
+                )
+                .await
+            }
+        }
+    }
+
+    /// The first attempt of [`socket_io`](Self::socket_io), made synchronously, so that a caller whose operation completes at once builds no future to wait with: the result, or how the operation would block, for [`socket_io_wait`](Self::socket_io_wait).
+    pub(crate) fn socket_io_now<T>(
+        &self,
+        socket: &NativeSocket,
+        interest: Interest,
+        operation: &mut impl FnMut(&Socket) -> io::Result<T>,
+    ) -> Result<io::Result<T>, Blocked<'_>> {
+        #[cfg(unix)]
+        let registration = self
+            .readiness
+            .as_ref()
+            .and_then(|group| socket.registrations.existing(group));
+        #[cfg(not(unix))]
+        let registration = ();
+        self.attempt(&registration, socket, interest, operation)
+    }
+
+    /// One attempt, given the socket's registration in this selector's group if it has one.
+    fn attempt<T>(
+        &self,
+        registration: &Retained,
+        socket: &NativeSocket,
+        interest: Interest,
+        operation: &mut impl FnMut(&Socket) -> io::Result<T>,
+    ) -> Result<io::Result<T>, Blocked<'_>> {
+        // Snapshot an existing edge generation before the syscall. A
+        // WouldBlock then clears only the observation that preceded it,
+        // without an immediate redundant retry on an already registered socket.
+        #[cfg(unix)]
+        let observed = registration
+            .as_ref()
+            .map(|registration| registration.direction(interest).snapshot());
+        #[cfg(not(unix))]
+        let _ = (registration, interest);
+        let result = operation(socket.get_ref());
+        if !matches!(&result, Err(error) if error.kind() == io::ErrorKind::WouldBlock) {
+            return Ok(result);
+        }
+        #[cfg(unix)]
+        let blocked = match (&self.readiness, registration, observed) {
+            (Some(group), Some(registration), Some(observed)) => {
+                Blocked::Registered(group, std::sync::Arc::clone(registration), observed)
+            }
+            (Some(group), ..) => Blocked::Unregistered(group),
+            (None, ..) => Blocked::Fallback(std::marker::PhantomData),
+        };
+        #[cfg(not(unix))]
+        let blocked = Blocked::Fallback(std::marker::PhantomData);
+        Err(blocked)
+    }
+
+    /// Continue an operation whose first attempt, by [`socket_io_now`](Self::socket_io_now), would block, until it completes, keeping in `retained` a registration it obtains.
+    pub(crate) async fn socket_io_wait<T>(
+        &self,
+        socket: &NativeSocket,
+        interest: Interest,
+        blocked: Blocked<'_>,
+        retained: &mut Retained,
+        operation: impl FnMut(&Socket) -> io::Result<T> + Send,
+    ) -> io::Result<T> {
+        #[cfg(unix)]
+        {
+            let mut operation = operation;
+            let (group, registration, mut observed) = match blocked {
+                Blocked::Fallback(_) => return socket.io_blocked(interest, operation).await,
                 // Unregistered sockets still attempt ready progress before
                 // registration. Retry after registration to cover that boundary.
-                let result = operation(socket.get_ref());
-                if !matches!(&result, Err(error) if error.kind() == io::ErrorKind::WouldBlock) {
-                    return result;
+                Blocked::Unregistered(group) => {
+                    let registration = socket.registrations.get(group, socket.get_ref())?;
+                    *retained = Some(std::sync::Arc::clone(&registration));
+                    (group, registration, None)
                 }
-                socket.registrations.get(group, socket.get_ref())?
+                Blocked::Registered(group, registration, observed) => {
+                    (group, registration, Some(observed))
+                }
             };
             let direction = registration.direction(interest);
             loop {
+                if let Some(observed) = observed {
+                    direction.clear(observed);
+                    direction.wait(group).await?;
+                }
                 let tick = direction.snapshot();
                 let result = operation(socket.get_ref());
                 if !matches!(&result, Err(error) if error.kind() == io::ErrorKind::WouldBlock) {
                     return result;
                 }
-                direction.clear(tick);
-                direction.wait(group).await?;
+                observed = Some(tick);
             }
-        } else {
-            socket.io(interest, operation).await
         }
-    }
-
-    #[cfg(not(unix))]
-    pub(crate) async fn socket_io<T>(
-        &self,
-        socket: &NativeSocket,
-        interest: Interest,
-        operation: impl FnMut(&Socket) -> io::Result<T> + Send,
-    ) -> io::Result<T> {
-        socket.io(interest, operation).await
+        #[cfg(not(unix))]
+        {
+            let (Blocked::Fallback(_), ()) = (blocked, retained);
+            socket.io_blocked(interest, operation).await
+        }
     }
 
     pub(crate) async fn cancellable<T>(

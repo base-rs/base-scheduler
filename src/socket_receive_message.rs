@@ -11,7 +11,7 @@ use crate::{Ecn, IoBuf, SocketAddressView};
 /// use base_scheduler::{OwnedSocketReceiveMessage, SocketAddressView, SocketReceiveMessage, SocketReceiveResult};
 /// let message = OwnedSocketReceiveMessage::new(SocketReceiveResult {
 ///     bytes: 1, address: Some("127.0.0.1:1234".parse().unwrap()),
-///     truncated: false, control_truncated: false, ecn: None,
+///     truncated: false, control_truncated: false, ecn: None, segment_size: None,
 /// }, vec![0]);
 /// let address = message.address().unwrap();
 /// let payload = message.into_payload();
@@ -35,6 +35,11 @@ pub trait SocketReceiveMessage: Send + 'static {
 
     /// The datagram's ECN marking, when the system supplied it. See `SocketReceiveResult::ecn`. The default reports none, for messages that cannot carry it.
     fn ecn(&self) -> Option<Ecn> {
+        None
+    }
+
+    /// The length of each datagram of a coalesced run, when receive coalescing delivered one. See `SocketReceiveResult::segment_size`. The default reports none, for messages that cannot carry it.
+    fn segment_size(&self) -> Option<usize> {
         None
     }
 

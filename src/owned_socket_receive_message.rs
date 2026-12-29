@@ -47,6 +47,10 @@ impl<B: IoBuf> SocketReceiveMessage for OwnedSocketReceiveMessage<B> {
         self.result.ecn
     }
 
+    fn segment_size(&self) -> Option<usize> {
+        self.result.segment_size
+    }
+
     fn into_payload(self) -> B {
         self.payload
     }

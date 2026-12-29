@@ -3,8 +3,9 @@
 
 use crate::{NativeSocket, ReadinessSelector};
 use base_scheduler::{
-    Cancellation, Ecn, OperationResult, ReceiveEcn, SendEcn, SocketGetOption, SocketKeepalive,
-    SocketOption, SocketRegistration, SocketReuseAddress, SocketSetOption, TcpNoDelay,
+    Cancellation, Ecn, OperationResult, ReceiveCoalescing, ReceiveEcn, SendEcn, SocketGetOption,
+    SocketKeepalive, SocketOption, SocketRegistration, SocketReuseAddress, SocketSetOption,
+    TcpNoDelay,
 };
 use socket2::Socket;
 use std::{
@@ -40,6 +41,15 @@ impl NativeOption for ReceiveEcn {
         crate::ecn::set_receive(socket, value)
     }
 }
+impl NativeOption for ReceiveCoalescing {
+    fn get(self, socket: &Socket) -> io::Result<bool> {
+        crate::coalescing::receive(socket)
+    }
+    fn set(self, socket: &Socket, value: bool) -> io::Result<()> {
+        crate::coalescing::set_receive(socket, value)
+    }
+}
+
 impl NativeOption for SendEcn {
     fn get(self, socket: &Socket) -> io::Result<Ecn> {
         crate::ecn::send(socket)

@@ -281,4 +281,84 @@ mod native {
             }
         }
     }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    impl<S> crate::NativeCoalescingFixture for LoopbackEcnFixture<'_, S>
+    where
+        S: SocketOptions<ReceiveEcn>
+            + SocketOptions<SendEcn>
+            + SocketPacketReading
+            + SocketPacketWriting,
+        S::Socket: std::os::fd::AsFd,
+    {
+        fn set_native_coalescing(&self, enabled: bool) {
+            set(
+                self.descriptor_of(EcnRole::Receiver),
+                libc::SOL_UDP,
+                libc::UDP_GRO,
+                enabled.into(),
+            );
+        }
+        fn send_native_segmented(&self, payload: &[u8], segment_size: u16) {
+            // SAFETY: All-zero address storage and headers are valid empty values.
+            let mut address: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+            let length = match self.destination {
+                SocketAddress::V4(v4) => {
+                    // SAFETY: `sockaddr_storage` is large and aligned enough for a `sockaddr_in`.
+                    let inet = unsafe {
+                        &mut *(&mut address as *mut libc::sockaddr_storage)
+                            .cast::<libc::sockaddr_in>()
+                    };
+                    inet.sin_family = libc::AF_INET as _;
+                    inet.sin_port = v4.port().to_be();
+                    inet.sin_addr.s_addr = u32::from(*v4.ip()).to_be();
+                    std::mem::size_of::<libc::sockaddr_in>()
+                }
+                SocketAddress::V6(v6) => {
+                    // SAFETY: `sockaddr_storage` is large and aligned enough for a `sockaddr_in6`.
+                    let inet = unsafe {
+                        &mut *(&mut address as *mut libc::sockaddr_storage)
+                            .cast::<libc::sockaddr_in6>()
+                    };
+                    inet.sin6_family = libc::AF_INET6 as _;
+                    inet.sin6_port = v6.port().to_be();
+                    inet.sin6_addr.s6_addr = v6.ip().octets();
+                    std::mem::size_of::<libc::sockaddr_in6>()
+                }
+            };
+            // Room for one `UDP_SEGMENT` message, aligned for its header.
+            #[repr(C, align(8))]
+            struct Control([u8; 64]);
+            let mut control = Control([0; 64]);
+            let mut vector = libc::iovec {
+                iov_base: payload.as_ptr().cast_mut().cast(),
+                iov_len: payload.len(),
+            };
+            // SAFETY: As above.
+            let mut header: libc::msghdr = unsafe { std::mem::zeroed() };
+            header.msg_name = (&mut address as *mut libc::sockaddr_storage).cast();
+            header.msg_namelen = length as _;
+            header.msg_iov = &mut vector;
+            header.msg_iovlen = 1;
+            header.msg_control = control.0.as_mut_ptr().cast();
+            // SAFETY: Length arithmetic, then a write of one control message within the 64 bytes the header describes.
+            let sent = unsafe {
+                header.msg_controllen = libc::CMSG_SPACE(std::mem::size_of::<u16>() as u32) as _;
+                let message = libc::CMSG_FIRSTHDR(&header);
+                (*message).cmsg_level = libc::SOL_UDP;
+                (*message).cmsg_type = libc::UDP_SEGMENT;
+                (*message).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<u16>() as u32) as _;
+                libc::CMSG_DATA(message)
+                    .cast::<u16>()
+                    .write_unaligned(segment_size);
+                libc::sendmsg(self.descriptor_of(EcnRole::Sender), &header, 0)
+            };
+            assert_eq!(
+                sent,
+                payload.len() as isize,
+                "{}",
+                std::io::Error::last_os_error()
+            );
+        }
+    }
 }

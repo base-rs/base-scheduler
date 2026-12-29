@@ -70,7 +70,7 @@ Selectors may supply their own progress mechanism. The readiness selector is ind
 
 Construct scheduler-bound stream and packet readers and writers for application I/O, and file readers and writers for repeated file operations. Their operations take cancellation without another scheduler argument. Borrowed-only readers allocate no payload pool; owned reads use lazy default storage or an explicit shared pool. Close and drop every handle before exclusively closing its underlying resource. See the [I/O usage guide](../../context/io.md) for the recommended paths.
 
-Native forwards the selected backend’s bound reader and writer factories directly. Both readiness and io_uring provide stream and packet readers and writers, plus file readers and writers; registration and retirement state remain private to those handles.
+Native forwards the selected backend’s bound reader and writer factories directly. Both readiness and io_uring provide stream and packet readers and writers, plus file readers and writers, and readiness also provides packet batch readers and writers; registration and retirement state remain private to those handles.
 
 ### Without the readiness selector
 
@@ -89,6 +89,7 @@ On Linux, besides the usual epoll, eventfd and thread calls, Native and the read
 - **`epoll_pwait2` (Linux 5.11 and later):** workers driven by the readiness selector pass each positive timeout to `epoll_pwait2`. Where the kernel lacks it, or a filter refuses it with any error, such as `ENOSYS` or `EPERM`, that worker waits with `epoll_pwait` instead, its timeouts rounded up to whole milliseconds.
 - **`prctl`:** every Native worker thread, whatever its selector, sets its timer slack to 1 ns with `prctl(PR_SET_TIMERSLACK)` as it starts. A refusal is harmless and leaves the slack the thread inherited.
 - **`pidfd_open` (Linux 5.3 and later):** a blocking wait for one process's exit opens a pidfd, with the readiness selector and with the io_uring selector where its ring lacks `WAITID`. Where the kernel lacks it, or a filter refuses it with any error, such as `ENOSYS` or `EPERM`, the wait uses a thread of the blocking pool instead; only running out of descriptors or memory fails the wait.
+- **`sendmmsg` and `recvmmsg`:** packet batch writers and readers on the readiness selector send and receive with them; nothing else does. A refusal fails those calls with the filter's error, without falling back to one datagram per call. A writer refused with `EIO`, or with `EINVAL` before any segmented send has succeeded, when the call's first message carries several datagrams, also stops segmenting: its limits report one segment from then on.
 
 ## Releasing
 

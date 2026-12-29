@@ -221,14 +221,26 @@ impl NativeSocket {
     where
         Operation: FnMut(&socket2::Socket) -> io::Result<Output> + Send,
     {
+        // Preserve immediate progress/errors.
+        let result = operation(self.get_ref());
+        if !matches!(&result, Err(error) if error.kind() == io::ErrorKind::WouldBlock) {
+            return result;
+        }
+        self.io_blocked(interest, operation).await
+    }
+    /// Continue an operation whose attempt would block, as [`io`](Self::io) does after its first attempt.
+    pub(crate) async fn io_blocked<Output, Operation>(
+        &self,
+        interest: Interest,
+        mut operation: Operation,
+    ) -> io::Result<Output>
+    where
+        Operation: FnMut(&socket2::Socket) -> io::Result<Output> + Send,
+    {
         loop {
-            // Preserve immediate progress/errors. A pending descriptor must
-            // observe actual readiness before retrying: an unrelated wake of
-            // the containing task says nothing about this socket.
-            let result = operation(self.get_ref());
-            if !matches!(&result, Err(error) if error.kind() == io::ErrorKind::WouldBlock) {
-                return result;
-            }
+            // A pending descriptor must observe actual readiness before
+            // retrying: an unrelated wake of the containing task says nothing
+            // about this socket.
             let fallback = self.inner.fallback()?;
             let ready = match interest {
                 Interest::Readable => reported(fallback.readable()).await,
@@ -237,6 +249,10 @@ impl NativeSocket {
             #[cfg(test)]
             let ready = tests::readiness_result(ready);
             ready?;
+            let result = operation(self.get_ref());
+            if !matches!(&result, Err(error) if error.kind() == io::ErrorKind::WouldBlock) {
+                return result;
+            }
         }
     }
     pub fn local_addr(&self) -> io::Result<SocketAddr> {

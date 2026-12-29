@@ -2,6 +2,8 @@
 // Copyright, 2026, by Samuel Williams.
 
 use crate::ReadinessSelector;
+use crate::readiness_socket_packet_batch_reader::ReadinessSocketPacketBatchReader;
+use crate::readiness_socket_packet_batch_writer::ReadinessSocketPacketBatchWriter;
 use crate::readiness_socket_packet_reader::ReadinessSocketPacketReader;
 use crate::readiness_socket_packet_writer::ReadinessSocketPacketWriter;
 use crate::readiness_socket_stream_reader::ReadinessSocketStreamReader;
@@ -63,5 +65,25 @@ impl SocketPacketWriting for ReadinessSelector {
         socket: &Self::Socket,
     ) -> io::Result<impl SocketPacketWriter + 'scheduler + use<'scheduler>> {
         ReadinessSocketPacketWriter::new(self, socket)
+    }
+}
+
+impl SocketPacketBatchWriting for ReadinessSelector {
+    fn socket_packet_batch_writer<'scheduler>(
+        &'scheduler self,
+        socket: &Self::Socket,
+        capacity: usize,
+    ) -> io::Result<impl SocketPacketBatchWriter + 'scheduler + use<'scheduler>> {
+        ReadinessSocketPacketBatchWriter::new(self, socket, capacity)
+    }
+}
+
+impl SocketPacketBatchReading for ReadinessSelector {
+    fn socket_packet_batch_reader<'scheduler>(
+        &'scheduler self,
+        socket: &Self::Socket,
+        capacity: usize,
+    ) -> io::Result<impl SocketPacketBatchReader + 'scheduler + use<'scheduler>> {
+        ReadinessSocketPacketBatchReader::new(self, socket, capacity)
     }
 }
