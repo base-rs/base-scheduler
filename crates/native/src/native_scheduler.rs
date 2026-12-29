@@ -196,7 +196,9 @@ impl<S: Selector> NativeScheduler<S> {
         let mut future = pin!(future);
         loop {
             let listener = notification.0.listen();
-            match future.as_mut().poll(&mut Context::from_waker(&waker)) {
+            match base_scheduler::budget::budget(|| {
+                future.as_mut().poll(&mut Context::from_waker(&waker))
+            }) {
                 Poll::Ready(output) => return output,
                 Poll::Pending => listener.wait(),
             }

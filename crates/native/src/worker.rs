@@ -579,7 +579,7 @@ fn run_ready_batch(shared: &Shared, local: &LocalWorker, first: Runnable) {
         let scoped = task.metadata().scoped.clone();
         // Contain task-machinery panics as well as the guarded future's panics.
         crate::panic::contain(|| {
-            task.run();
+            base_scheduler::budget::budget(|| task.run());
         });
         // The runnable has ended, so it can no longer reach a scoped future.
         if let Some(scoped) = scoped {
