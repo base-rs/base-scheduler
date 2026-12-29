@@ -128,6 +128,21 @@ jobs:
             MIRI_SEED=$seed cargo miri test --locked -p base-scheduler --test buffers -- pooled_buffer::random_splits
           done
 
+  # No hosted runner runs FreeBSD, whose kqueue structures differ from macOS's,
+  # so clippy checks the workspace for it here, with the test job's toolchain
+  # and FreeBSD's prebuilt standard library.
+  freebsd:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
+        with:
+          target: x86_64-unknown-freebsd
+          components: clippy
+      - name: Check the workspace for FreeBSD
+        run: cargo clippy --workspace --all-targets --all-features --locked --target x86_64-unknown-freebsd -- -D warnings
+
   license:
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -166,7 +181,7 @@ jobs:
 
   test-result:
     if: always()
-    needs: [test, msrv, portable, miri, license, releases]
+    needs: [test, msrv, portable, miri, freebsd, license, releases]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

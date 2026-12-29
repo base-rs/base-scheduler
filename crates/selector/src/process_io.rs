@@ -188,14 +188,13 @@ impl Process {
             syscall("cloexec", || unsafe {
                 libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC)
             })?;
-            let event = libc::kevent {
-                ident: self.pid as _,
-                filter: libc::EVFILT_PROC,
-                flags: libc::EV_ADD | libc::EV_ENABLE | libc::EV_ONESHOT,
-                fflags: libc::NOTE_EXIT,
-                data: 0,
-                udata: std::ptr::null_mut(),
-            };
+            // Zero first, so that `data` and `udata` are zero and null, and fields only some kqueue targets have, such as FreeBSD's `ext`, are zero.
+            // SAFETY: kevent holds only integers, integer arrays and raw pointers, for which all zero bits are valid.
+            let mut event: libc::kevent = unsafe { std::mem::zeroed() };
+            event.ident = self.pid as _;
+            event.filter = libc::EVFILT_PROC;
+            event.flags = libc::EV_ADD | libc::EV_ENABLE | libc::EV_ONESHOT;
+            event.fflags = libc::NOTE_EXIT;
             // SAFETY: event remains live throughout registration. No output or retained userspace pointer is supplied.
             let result = syscall("kevent", || unsafe {
                 libc::kevent(
