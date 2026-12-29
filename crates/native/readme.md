@@ -82,6 +82,14 @@ base-scheduler-native = { version = "0.8", default-features = false }
 
 `NativeScheduler<S>` then has no default type parameter, and is constructed through `with_selector` or `with_drivers`. The executor, timers and stall rescue are unchanged, and `Selector`, `SelectorDriver`, `SelectorWorker`, `MonitorHost` and `MonitorWait` are re-exported for implementing the selector. A selector for a platform whose threads stay on the processor they were placed on offers a `MonitorHost` from its drivers, which runs the stall monitor on an idle processor rather than on a thread of its own; `with_selector`, which has no drivers, always gives the monitor its thread. See [portable Native composition](../../design/portable-native.md).
 
+## Platform requirements
+
+On Linux, besides the usual epoll, eventfd and thread calls, Native and the readiness selector make the system calls below. A seccomp filter that kills the process or thread on a system call it does not allow must allow them. A systemd `SystemCallFilter=` allow list without `SystemCallErrorNumber=` is such a filter when it does not include one, or when the running systemd or libseccomp predates it. A filter that refuses one with an error gets the behavior described.
+
+- **`epoll_pwait2` (Linux 5.11 and later):** workers driven by the readiness selector pass each positive timeout to `epoll_pwait2`. Where the kernel lacks it, or a filter refuses it with any error, such as `ENOSYS` or `EPERM`, that worker waits with `epoll_pwait` instead, its timeouts rounded up to whole milliseconds.
+- **`prctl`:** every Native worker thread, whatever its selector, sets its timer slack to 1 ns with `prctl(PR_SET_TIMERSLACK)` as it starts. A refusal is harmless and leaves the slack the thread inherited.
+- **`pidfd_open` (Linux 5.3 and later):** a blocking wait for one process's exit opens a pidfd, with the readiness selector and with the io_uring selector where its ring lacks `WAITID`. Where the kernel lacks it, or a filter refuses it with `ENOSYS`, `EINVAL`, `ENODEV` or `ESRCH`, the wait uses a thread of the blocking pool instead; any other error, such as `EPERM`, fails the wait.
+
 ## Releasing
 
 This package releases with the workspace. Follow the [workspace release process](../../readme.md#releasing).
