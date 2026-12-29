@@ -2,6 +2,7 @@
 // Copyright, 2026, by Samuel Williams.
 
 use crate::Interest;
+use crate::retained_socket::ShutdownProbe;
 use crate::{IoUringBufferPool, IoUringSelector, MonitorStorage};
 use base_scheduler::{
     BufferPool, BufferPoolOptions, BufferPooling, Cancellation, OperationResult,
@@ -71,6 +72,7 @@ impl SocketPacketReader for IoUringSocketPacketReader<'_> {
             );
         }
         let pool = self.pool.as_ref().unwrap();
+        let mut probe = ShutdownProbe::default();
         loop {
             let mut buffer = pool.acquire(cancellation).await?;
             let result = {
@@ -80,6 +82,7 @@ impl SocketPacketReader for IoUringSocketPacketReader<'_> {
                     &mut vectors,
                     SocketReceiveFlags::default(),
                     crate::retained_socket::Receive::Packet,
+                    probe,
                     cancellation,
                 ));
                 poll_fn(|context| Poll::Ready(receive.as_mut().poll(context))).await
@@ -90,9 +93,11 @@ impl SocketPacketReader for IoUringSocketPacketReader<'_> {
                         // The backend never reports more bytes than it was given room for.
                         debug_assert!(result.bytes <= buffer.len());
                         buffer.truncate(result.bytes);
-                        Some(crate::IoUringReceiveMessage::portable(
-                            OwnedSocketReceiveMessage::new(result, buffer),
-                        ))
+                        (!result.closed).then(|| {
+                            crate::IoUringReceiveMessage::portable(OwnedSocketReceiveMessage::new(
+                                result, buffer,
+                            ))
+                        })
                     });
                 }
                 Poll::Pending => drop(buffer),
@@ -101,6 +106,8 @@ impl SocketPacketReader for IoUringSocketPacketReader<'_> {
             self.scheduler
                 .socket_monitor_wait(&mut self.monitor, cancellation)
                 .await?;
+            // After a read shutdown the wait may complete at once, every time; the next `WouldBlock` asks whether that is why.
+            probe = ShutdownProbe::woken();
         }
     }
 
@@ -129,6 +136,7 @@ impl SocketPacketReader for IoUringSocketPacketReader<'_> {
                 buffers,
                 SocketReceiveFlags::default(),
                 crate::retained_socket::Receive::Packet,
+                ShutdownProbe::default(),
                 cancellation,
             )
             .await
@@ -151,6 +159,7 @@ impl SocketPacketReader for IoUringSocketPacketReader<'_> {
                 buffers,
                 flags,
                 crate::retained_socket::Receive::Packet,
+                ShutdownProbe::default(),
                 cancellation,
             )
             .await

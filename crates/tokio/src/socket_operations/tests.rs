@@ -681,6 +681,7 @@ fn borrowed_operations_reject_closed_schedulers_and_preserve_storage_on_errors()
             &mut [IoSliceMut::new(&mut target)],
             SocketReceiveFlags::default(),
             crate::socket_io::Receive::Packet,
+            crate::socket_io::ShutdownProbe::default(),
             &never,
         ))
         .unwrap_err()

@@ -2,6 +2,7 @@
 // Copyright, 2026, by Samuel Williams.
 
 use crate::Interest;
+use crate::socket_io::ShutdownProbe;
 use crate::{TokioScheduler, TokioSocket};
 use base_scheduler::{
     BufferPoolOptions, BufferPooling, Cancellation, OperationResult, OwnedSocketReceiveMessage,
@@ -64,6 +65,7 @@ impl SocketPacketReader for TokioSocketPacketReader<'_> {
             );
         }
         let pool = self.pool.as_ref().unwrap();
+        let mut probe = ShutdownProbe::default();
         loop {
             let mut buffer = pool.acquire(cancellation).await?;
             let result = {
@@ -73,6 +75,7 @@ impl SocketPacketReader for TokioSocketPacketReader<'_> {
                     &mut vectors,
                     SocketReceiveFlags::default(),
                     crate::socket_io::Receive::Packet,
+                    probe,
                     cancellation,
                 ));
                 poll_fn(|context| Poll::Ready(receive.as_mut().poll(context))).await
@@ -83,7 +86,7 @@ impl SocketPacketReader for TokioSocketPacketReader<'_> {
                         // The backend never reports more bytes than it was given room for.
                         debug_assert!(result.bytes <= buffer.len());
                         buffer.truncate(result.bytes);
-                        Some(OwnedSocketReceiveMessage::new(result, buffer))
+                        (!result.closed).then(|| OwnedSocketReceiveMessage::new(result, buffer))
                     });
                 }
                 Poll::Pending => drop(buffer),
@@ -92,6 +95,8 @@ impl SocketPacketReader for TokioSocketPacketReader<'_> {
             self.scheduler
                 .socket_wait(&self.socket, Interest::Readable, cancellation)
                 .await?;
+            // After a read shutdown the wait completes at once, every time; the next `WouldBlock` asks whether that is why.
+            probe = ShutdownProbe::woken();
         }
     }
 
@@ -130,6 +135,7 @@ impl SocketPacketReader for TokioSocketPacketReader<'_> {
                 buffers,
                 flags,
                 crate::socket_io::Receive::Packet,
+                ShutdownProbe::default(),
                 cancellation,
             )
             .await?;

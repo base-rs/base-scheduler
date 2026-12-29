@@ -2,6 +2,7 @@
 // Copyright, 2026, by Samuel Williams.
 
 use crate::socket_batch_io::{self, BatchReceiver};
+use crate::socket_io::ShutdownProbe;
 use crate::socket_operations::Retained;
 use crate::{Interest, NativeSocket, ReadinessSelector};
 use base_scheduler::{
@@ -58,13 +59,17 @@ impl SocketPacketBatchReader for ReadinessSocketPacketBatchReader<'_> {
             return Ok(0);
         }
         let receiver = &mut self.receiver;
+        let mut probe = ShutdownProbe::default();
         self.scheduler
             .socket_io_eager(
                 &self.socket,
                 &mut self.registration,
                 Interest::Readable,
                 cancellation,
-                |socket| receiver.receive(socket, slots, results),
+                |socket| {
+                    let result = receiver.receive(socket, slots, results);
+                    probe.check(socket, result)
+                },
             )
             .await
     }

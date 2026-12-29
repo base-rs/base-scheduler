@@ -360,7 +360,7 @@ fn missing_control_storage_reports_discarded_packet_metadata() {
 
 #[cfg(windows)]
 #[test]
-fn message_receive_preserves_shutdown_errors() {
+fn stream_receive_preserves_shutdown_errors() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let socket =
         Socket::from(std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap());
@@ -372,7 +372,7 @@ fn message_receive_preserves_shutdown_errors() {
             &socket,
             &mut [vec![0; 1]],
             SocketReceiveFlags::default(),
-            Receive::Packet,
+            Receive::Stream,
         )
         .unwrap_err();
     assert_eq!(error.raw_os_error(), Some(WSAESHUTDOWN));
@@ -641,4 +641,101 @@ fn packet_transfers_beyond_the_vector_limit_fail_rather_than_split() {
     )
     .unwrap_err();
     assert_eq!(error.raw_os_error(), Some(libc::EMSGSIZE));
+}
+
+// A connected UDP socket whose reads are shut down, with one datagram queued from its peer, as a datagram arriving just before a concurrent shutdown leaves it.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn shut_down_with_a_datagram_queued() -> (Socket, std::net::UdpSocket) {
+    let peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let receiver = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    receiver.connect(peer.local_addr().unwrap()).unwrap();
+    peer.send_to(b"late", receiver.local_addr().unwrap())
+        .unwrap();
+    let socket = Socket::from(receiver);
+    socket.shutdown(std::net::Shutdown::Read).unwrap();
+    (socket, peer)
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[test]
+fn a_datagram_queued_before_the_probe_finds_the_shutdown_is_received() {
+    let (socket, _peer) = shut_down_with_a_datagram_queued();
+    let mut bytes = [0; 8];
+    let mut probe = ShutdownProbe::woken();
+    // A `WouldBlock` from before the datagram arrived finds the shutdown, and stands.
+    let error = probe
+        .check::<SocketReceiveResult>(&socket, Err(io::ErrorKind::WouldBlock.into()))
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+    let result = probe
+        .check(
+            &socket,
+            recvmsg_poll(
+                &socket,
+                &mut [IoSliceMut::new(&mut bytes)],
+                SocketReceiveFlags::default(),
+                Receive::Packet,
+            ),
+        )
+        .unwrap();
+    assert_eq!((result.bytes, result.closed), (4, false));
+    assert_eq!(&bytes[..4], b"late");
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[test]
+fn a_would_block_after_the_probe_finds_the_shutdown_is_closed() {
+    let (socket, _peer) = shut_down_with_a_datagram_queued();
+    let mut probe = ShutdownProbe::woken();
+    let _ = probe.check::<usize>(&socket, Err(io::ErrorKind::WouldBlock.into()));
+    assert_eq!(
+        probe
+            .check::<usize>(&socket, Err(io::ErrorKind::WouldBlock.into()))
+            .unwrap(),
+        0
+    );
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[test]
+fn a_batch_queued_before_the_probe_finds_the_shutdown_is_received() {
+    let (socket, _peer) = shut_down_with_a_datagram_queued();
+    let mut bytes = [0; 8];
+    let mut probe = ShutdownProbe::woken();
+    // A `WouldBlock` from before the datagram arrived finds the shutdown, and stands.
+    let error = probe
+        .check::<usize>(&socket, Err(io::ErrorKind::WouldBlock.into()))
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+    let received = probe.check(&socket, recv(&socket, &mut bytes)).unwrap();
+    assert_eq!(&bytes[..received], b"late");
+}
+
+#[cfg(target_vendor = "apple")]
+#[test]
+fn an_empty_receive_on_a_unix_socket_after_a_read_shutdown_is_not_closed() {
+    let (_sender, receiver) = std::os::unix::net::UnixDatagram::pair().unwrap();
+    let socket = Socket::from(receiver);
+    socket.set_nonblocking(true).unwrap();
+    socket.shutdown(std::net::Shutdown::Read).unwrap();
+    let result = IoVectors::new()
+        .recv(
+            &socket,
+            &mut [vec![0; 1]],
+            SocketReceiveFlags::default(),
+            Receive::Packet,
+        )
+        .unwrap();
+    assert_eq!(result, SocketReceiveResult::default());
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[test]
+fn an_error_other_than_would_block_passes_through_the_probe() {
+    let (socket, _peer) = shut_down_with_a_datagram_queued();
+    let mut probe = ShutdownProbe::woken();
+    let error = probe
+        .check::<usize>(&socket, Err(io::ErrorKind::ConnectionRefused.into()))
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::ConnectionRefused);
 }

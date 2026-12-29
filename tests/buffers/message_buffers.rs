@@ -80,6 +80,7 @@ impl Messages {
                     control_truncated: false,
                     ecn: None,
                     segment_size: None,
+                    closed: false,
                 })
             });
         (result, buffers)

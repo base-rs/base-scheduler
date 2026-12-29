@@ -177,10 +177,24 @@ impl ReadinessSelector {
                 }
             };
             let direction = registration.direction(interest);
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            let mut retries = 0;
             loop {
                 if let Some(observed) = observed {
-                    direction.clear(observed);
-                    direction.wait(group).await?;
+                    // Read closure (`Direction`'s EOF bit, 2) is reported once, as an edge, and stays set. A packet receive whose reads are shut down returns `WouldBlock` on Linux and Android, and would then park for good, so it is retried twice before its first wait and once after each wait: its `ShutdownProbe` finds the shutdown at one `WouldBlock` and reports it closed at the next. Retries spent before the shutdown, on a bit set earlier, such as by the epoll compatibility backend, which sets it with every event, must not leave the wake that the shutdown brings without one. Any other operation parks after those retries. Other systems report the shutdown in the receive itself.
+                    #[cfg(any(target_os = "linux", target_os = "android"))]
+                    if interest == Interest::Readable && observed & 2 != 0 && retries < 2 {
+                        retries += 1;
+                    } else {
+                        direction.clear(observed);
+                        direction.wait(group).await?;
+                        retries = 1;
+                    }
+                    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+                    {
+                        direction.clear(observed);
+                        direction.wait(group).await?;
+                    }
                 }
                 let tick = direction.snapshot();
                 let result = operation(socket.get_ref());
@@ -431,11 +445,13 @@ impl ReadinessSelector {
 }
 
 impl ReadinessSelector {
+    /// Receive one datagram, completing as closed once the socket's reads are shut down; `probe` is [`ShutdownProbe::woken`](socket_io::ShutdownProbe::woken) for a caller that has already waited.
     pub(crate) async fn socket_recvmsg_poll(
         &self,
         socket: &NativeSocket,
         buffer: &mut [std::io::IoSliceMut<'_>],
         flags: SocketReceiveFlags,
+        mut probe: socket_io::ShutdownProbe,
         cancellation: &Cancellation,
     ) -> OperationResult<SocketReceiveResult> {
         self.socket_operation(
@@ -443,8 +459,10 @@ impl ReadinessSelector {
             buffer,
             cancellation,
             Interest::Readable,
-            |socket, buffer| {
-                socket_io::recvmsg_poll(socket, buffer, flags, socket_io::Receive::Packet)
+            move |socket, buffer| {
+                let result =
+                    socket_io::recvmsg_poll(socket, buffer, flags, socket_io::Receive::Packet);
+                probe.check(socket, result)
             },
         )
         .await
@@ -525,12 +543,16 @@ impl ReadinessSelector {
         cancellation: &Cancellation,
     ) -> (OperationResult<SocketReceiveResult>, B) {
         let mut vectors = IoVectors::new();
+        let mut probe = socket_io::ShutdownProbe::default();
         self.socket_operation(
             socket,
             buffers,
             cancellation,
             Interest::Readable,
-            move |socket, buffers| vectors.recv(socket, buffers, flags, socket_io::Receive::Packet),
+            move |socket, buffers| {
+                let result = vectors.recv(socket, buffers, flags, socket_io::Receive::Packet);
+                probe.check(socket, result)
+            },
         )
         .await
     }

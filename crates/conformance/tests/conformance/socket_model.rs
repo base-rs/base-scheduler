@@ -58,6 +58,7 @@ impl<'a, M: SocketModel> Reader<'a, M> {
             control_truncated: false,
             ecn: None,
             segment_size: None,
+            closed: false,
         })
     }
     async fn owned<B: IoBufSequenceMut>(
@@ -87,6 +88,7 @@ impl<'a, M: SocketModel> Reader<'a, M> {
                 control_truncated: false,
                 ecn: None,
                 segment_size: None,
+                closed: false,
             }),
             buffers,
         )
@@ -236,6 +238,7 @@ impl<M: SocketModel> SocketPacketReader for Reader<'_, M> {
                 control_truncated: false,
                 ecn: None,
                 segment_size: None,
+                closed: false,
             })
     }
     async fn read_vectored(

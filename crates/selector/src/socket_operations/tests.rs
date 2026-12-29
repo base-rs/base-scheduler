@@ -443,6 +443,7 @@ fn borrowed_operations_reject_closed_schedulers_and_preserve_storage_on_errors()
             &socket,
             &mut [IoSliceMut::new(&mut target)],
             SocketReceiveFlags::default(),
+            crate::socket_io::ShutdownProbe::default(),
             &never
         ))
         .unwrap_err()
@@ -605,6 +606,39 @@ fn registered_would_block_attempts_once_before_waiting() {
     }));
     assert!(block_on(poll_once(&mut operation)).is_none());
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    drop(operation);
+    drop(worker);
+    block_on(selector.shutdown());
+}
+
+// Read closure set before an operation, as the epoll compatibility backend
+// sets it with every event, spends the retries before the first wait; the
+// wake that a read shutdown then brings must still give the `ShutdownProbe`
+// the `WouldBlock` that finds the shutdown and the one that reports it.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[test]
+fn each_wait_grants_a_retry_on_read_closure() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let (selector, drivers) =
+        ReadinessSelector::with_workers(crate::SelectorOptions::default(), 1).unwrap();
+    let worker = crate::SelectorDriver::enter(drivers.into_iter().next().unwrap());
+    let socket = socket();
+    let Some(group) = selector.readiness.as_ref() else {
+        return;
+    };
+    let registration = socket.registrations.get(group, socket.get_ref()).unwrap();
+    let readable = registration.direction(Interest::Readable);
+    readable.publish_readable(true, false);
+    let calls = AtomicUsize::new(0);
+    let mut operation = Box::pin(selector.socket_io(&socket, Interest::Readable, |_| {
+        calls.fetch_add(1, Ordering::SeqCst);
+        Err::<(), _>(io::Error::from(io::ErrorKind::WouldBlock))
+    }));
+    assert!(block_on(poll_once(&mut operation)).is_none());
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    readable.publish();
+    assert!(block_on(poll_once(&mut operation)).is_none());
+    assert_eq!(calls.load(Ordering::SeqCst), 5);
     drop(operation);
     drop(worker);
     block_on(selector.shutdown());

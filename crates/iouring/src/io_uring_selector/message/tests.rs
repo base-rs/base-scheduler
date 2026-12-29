@@ -416,6 +416,118 @@ fn empty_receive_consumes_one_datagram_without_replacing_the_sequence() {
     drain(&selector, &mut driver);
 }
 
+#[test]
+fn an_empty_datagram_from_an_unnamed_sender_after_a_read_shutdown_is_not_closed() {
+    use base_scheduler::{SocketRegistration, SocketShutdown};
+    let (selector, mut driver) = pair(2);
+    let never = Cancellation::never();
+    let (sender, receiver) = std::os::unix::net::UnixDatagram::pair().unwrap();
+    let socket = selector
+        .register_socket(std::net::TcpStream::from(std::os::fd::OwnedFd::from(
+            receiver,
+        )))
+        .unwrap();
+    sender.send(b"").unwrap();
+    sender.send(b"next").unwrap();
+    drive(
+        &mut driver,
+        selector.socket_shutdown(&socket, std::net::Shutdown::Read),
+    )
+    .unwrap();
+    let receive = |buffers| {
+        selector.socket_recvmsg(
+            &socket,
+            buffers,
+            SocketReceiveFlags::default(),
+            crate::retained_socket::Receive::Packet,
+            &never,
+        )
+    };
+    let (result, _) = drive(&mut driver, receive([vec![0; 4]]));
+    assert_eq!(result.unwrap(), SocketReceiveResult::default());
+    let (result, buffers) = drive(&mut driver, receive([vec![0; 4]]));
+    assert_eq!(result.unwrap().bytes, 4);
+    assert_eq!(buffers, [b"next".to_vec()]);
+    drop(socket);
+    drain(&selector, &mut driver);
+}
+
+// A connected socket from `socket` whose reads are shut down, with nothing queued, and its peer.
+fn shut_down(
+    selector: &IoUringSelector,
+    driver: &mut IoUringDriver,
+) -> (NativeSocket, std::net::UdpSocket) {
+    use base_scheduler::{SocketConnect, SocketShutdown};
+    let never = Cancellation::never();
+    let socket = block_on(socket(selector));
+    let peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    drive(
+        driver,
+        selector.socket_connect(&socket, peer.local_addr().unwrap(), &never),
+    )
+    .unwrap();
+    drive(
+        driver,
+        selector.socket_shutdown(&socket, std::net::Shutdown::Read),
+    )
+    .unwrap();
+    (socket, peer)
+}
+
+#[test]
+fn a_datagram_queued_after_the_kernel_receive_finds_the_shutdown_is_received() {
+    let (selector, mut driver) = pair(2);
+    let never = Cancellation::never();
+    let (socket, peer) = shut_down(&selector, &mut driver);
+    let address = socket.local_addr().unwrap();
+    // The datagram arrives after the kernel's receive found the shutdown, as one checked for before a concurrent shutdown can.
+    super::super::tests::BEFORE_SYSCALL.with(|hook| {
+        *hook.borrow_mut() = Some((
+            "message-receive-again",
+            Box::new(move || {
+                peer.send_to(b"late", address).unwrap();
+            }),
+        ));
+    });
+    let (result, buffers) = drive(
+        &mut driver,
+        selector.socket_recvmsg(
+            &socket,
+            [vec![0; 4]],
+            SocketReceiveFlags::default(),
+            crate::retained_socket::Receive::Packet,
+            &never,
+        ),
+    );
+    let result = result.unwrap();
+    assert_eq!((result.bytes, result.closed), (4, false));
+    assert_eq!(buffers, [b"late".to_vec()]);
+    drain(&selector, &mut driver);
+}
+
+#[test]
+fn an_error_receiving_again_after_the_kernel_receive_finds_the_shutdown_is_reported() {
+    let (selector, mut driver) = pair(2);
+    let never = Cancellation::never();
+    let (socket, _peer) = shut_down(&selector, &mut driver);
+    let _failures = super::super::tests::Failures::new([(
+        "message-receive-again",
+        io::Error::from_raw_os_error(libc::ECONNREFUSED),
+    )]);
+    let (result, _) = drive(
+        &mut driver,
+        selector.socket_recvmsg(
+            &socket,
+            [vec![0; 4]],
+            SocketReceiveFlags::default(),
+            crate::retained_socket::Receive::Packet,
+            &never,
+        ),
+    );
+    assert_eq!(result.unwrap_err().raw_os_error(), Some(libc::ECONNREFUSED));
+    drain(&selector, &mut driver);
+}
+
 struct InlineBuffers {
     // Vec has stable payload storage; the iovec itself moves with this owner before submission.
     bytes: Vec<u8>,

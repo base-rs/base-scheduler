@@ -622,6 +622,8 @@ impl BatchReceiver {
                 )
             });
             match result {
+                // A read shutdown ends the call; a call that has received nothing returns zero.
+                Ok(receive) if receive.closed => break,
                 Ok(receive) => {
                     let mut batch = ReceivedPacketBatch::new(receive.bytes, receive.address);
                     batch.segment_size = receive.segment_size;

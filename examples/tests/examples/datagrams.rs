@@ -104,6 +104,7 @@ impl Receives {
             control_truncated: false,
             ecn: None,
             segment_size: None,
+            closed: false,
         })
     }
 }

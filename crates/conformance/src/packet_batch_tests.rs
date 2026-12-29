@@ -32,6 +32,15 @@ macro_rules! packet_batch_tests {
             pending_read_completes_when_a_datagram_arrives => |fixture| {
                 $crate::packet_batching::pending_read_completes(fixture).await;
             },
+            reads_return_zero_after_a_read_shutdown => |fixture| {
+                $crate::packet_batching::reads_return_zero_after_a_read_shutdown(fixture).await;
+            },
+            a_pending_read_returns_zero_at_a_read_shutdown => |fixture| {
+                $crate::packet_batching::a_pending_read_returns_zero_at_a_read_shutdown(fixture).await;
+            },
+            writes_after_a_write_shutdown_fail_with_broken_pipe => |fixture| {
+                $crate::packet_batching::writes_after_a_write_shutdown_fail_with_broken_pipe(fixture).await;
+            },
         }
     };
 }

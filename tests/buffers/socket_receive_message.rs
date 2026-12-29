@@ -19,6 +19,7 @@ fn metadata(bytes: usize, address: Option<SocketAddress>) -> SocketReceiveResult
         control_truncated: true,
         ecn: None,
         segment_size: None,
+        closed: false,
     }
 }
 
@@ -60,6 +61,7 @@ fn empty_payloads_and_clear_flags_are_preserved() {
             control_truncated: false,
             ecn: None,
             segment_size: None,
+            closed: false,
         },
         Vec::new(),
     );
@@ -197,6 +199,7 @@ fn messages_report_the_ecn_marking_they_carry() {
         SocketReceiveResult {
             ecn: Some(Ecn::Ce),
             segment_size: Some(1200),
+            closed: false,
             ..metadata(0, None)
         },
         Vec::new(),

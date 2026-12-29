@@ -272,6 +272,7 @@ impl<const SUPPORT_OOB: bool> SocketStreamReader for IoUringSocketStreamReader<'
                     buffers,
                     flags,
                     crate::retained_socket::Receive::Stream,
+                    crate::retained_socket::ShutdownProbe::default(),
                     cancellation,
                 )
                 .await;

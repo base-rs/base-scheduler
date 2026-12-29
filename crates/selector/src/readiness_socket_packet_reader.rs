@@ -2,6 +2,7 @@
 // Copyright, 2026, by Samuel Williams.
 
 use crate::Interest;
+use crate::socket_io::ShutdownProbe;
 use crate::{NativeSocket, ReadinessSelector};
 use base_scheduler::{
     BufferPoolOptions, BufferPooling, Cancellation, OperationResult,
@@ -66,6 +67,7 @@ impl SocketPacketReader for ReadinessSocketPacketReader<'_> {
             );
         }
         let pool = self.pool.as_ref().unwrap();
+        let mut probe = ShutdownProbe::default();
         loop {
             let mut buffer = pool.acquire(cancellation).await?;
             let result = {
@@ -74,6 +76,7 @@ impl SocketPacketReader for ReadinessSocketPacketReader<'_> {
                     &self.socket,
                     &mut vectors,
                     SocketReceiveFlags::default(),
+                    probe,
                     cancellation,
                 ));
                 poll_fn(|context| Poll::Ready(receive.as_mut().poll(context))).await
@@ -84,7 +87,7 @@ impl SocketPacketReader for ReadinessSocketPacketReader<'_> {
                         // The backend never reports more bytes than it was given room for.
                         debug_assert!(result.bytes <= buffer.len());
                         buffer.truncate(result.bytes);
-                        Some(OwnedSocketReceiveMessage::new(result, buffer))
+                        (!result.closed).then(|| OwnedSocketReceiveMessage::new(result, buffer))
                     });
                 }
                 Poll::Pending => drop(buffer),
@@ -93,6 +96,8 @@ impl SocketPacketReader for ReadinessSocketPacketReader<'_> {
             self.scheduler
                 .socket_wait(&self.socket, Interest::Readable, cancellation)
                 .await?;
+            // After a read shutdown the wait completes at once, every time; the next `WouldBlock` asks whether that is why.
+            probe = ShutdownProbe::woken();
         }
     }
 
@@ -119,6 +124,7 @@ impl SocketPacketReader for ReadinessSocketPacketReader<'_> {
                 &self.socket,
                 buffers,
                 SocketReceiveFlags::default(),
+                ShutdownProbe::default(),
                 cancellation,
             )
             .await
@@ -135,7 +141,13 @@ impl SocketPacketReader for ReadinessSocketPacketReader<'_> {
             return Err(io::Error::from(io::ErrorKind::BrokenPipe).into());
         }
         self.scheduler
-            .socket_recvmsg_poll(&self.socket, buffers, flags, cancellation)
+            .socket_recvmsg_poll(
+                &self.socket,
+                buffers,
+                flags,
+                ShutdownProbe::default(),
+                cancellation,
+            )
             .await
     }
 

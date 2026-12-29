@@ -267,6 +267,7 @@ impl TokioScheduler {
         buffer: &mut [std::io::IoSliceMut<'_>],
         flags: SocketReceiveFlags,
         receive: socket_io::Receive,
+        mut probe: socket_io::ShutdownProbe,
         cancellation: &Cancellation,
     ) -> OperationResult<SocketReceiveResult> {
         self.socket_operation(
@@ -274,7 +275,13 @@ impl TokioScheduler {
             buffer,
             cancellation,
             Interest::Readable,
-            |socket, buffer| socket_io::recvmsg_poll(socket, buffer, flags, receive),
+            move |socket, buffer| {
+                let result = socket_io::recvmsg_poll(socket, buffer, flags, receive);
+                match receive {
+                    socket_io::Receive::Packet => probe.check(socket, result),
+                    socket_io::Receive::Stream => result,
+                }
+            },
         )
         .await
         .0
@@ -347,12 +354,19 @@ impl TokioScheduler {
         cancellation: &Cancellation,
     ) -> (OperationResult<SocketReceiveResult>, B) {
         let mut vectors = IoVectors::new();
+        let mut probe = socket_io::ShutdownProbe::default();
         self.socket_operation(
             socket,
             buffers,
             cancellation,
             Interest::Readable,
-            move |socket, buffers| vectors.recv(socket, buffers, flags, receive),
+            move |socket, buffers| {
+                let result = vectors.recv(socket, buffers, flags, receive);
+                match receive {
+                    socket_io::Receive::Packet => probe.check(socket, result),
+                    socket_io::Receive::Stream => result,
+                }
+            },
         )
         .await
     }

@@ -195,7 +195,7 @@ impl Direction {
         self.publish_with(usize::from(read_closed) << 1);
     }
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    fn publish_readable(&self, read_closed: bool, urgent: bool) {
+    pub(crate) fn publish_readable(&self, read_closed: bool, urgent: bool) {
         // These conditions stay sticky even when ordinary readiness is cleared.
         self.publish_with((usize::from(read_closed) << 1) | (usize::from(urgent) << 2));
     }
