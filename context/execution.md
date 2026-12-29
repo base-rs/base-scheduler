@@ -12,7 +12,7 @@ Our working principle is to keep ownership local, amortize necessary kernel work
 
 The source of truth is `crates/native/src/worker.rs`:
 
-1. `run_loop` services the worker's timer queue and checks shutdown.
+1. `run_loop` installs the worker's context and calls `work`, which services the worker's timer queue and checks shutdown.
 2. `search` admits remote runnable work, tries the local ready queue, and then attempts stealing. A contention retry yields rather than parking.
 3. With work available after an earlier task batch, the worker calls its driver with a zero timeout before running the next batch.
 4. `run_ready_batch` freezes the existing ready queue. It polls its first task and the remaining frozen tasks; new wakes enter the next queue. Other workers can steal from both generations. This bounds a batch by membership, not time.
