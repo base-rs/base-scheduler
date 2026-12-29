@@ -441,12 +441,9 @@ unsafe fn recv_vectors(
                     Err(error) if error.raw_os_error() == Some(WSAEMSGSIZE) => {
                         Ok((bytes as usize, true, false, None, None, false))
                     }
-                    // Windows refuses every receive after a read shutdown, even of datagrams it has queued.
-                    Err(error)
-                        if receive == Receive::Packet
-                            && error.raw_os_error() == Some(WSAESHUTDOWN) =>
-                    {
-                        Ok((0, false, false, None, None, true))
+                    // Windows refuses every receive after a read shutdown, even of data it has queued: a packet read completes as closed and a stream read ends the stream, as the standard library's `recv` does.
+                    Err(error) if error.raw_os_error() == Some(WSAESHUTDOWN) => {
+                        Ok((0, false, false, None, None, receive == Receive::Packet))
                     }
                     Err(error) => Err(error),
                 }
