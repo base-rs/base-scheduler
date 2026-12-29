@@ -610,6 +610,63 @@ fn registered_would_block_attempts_once_before_waiting() {
     block_on(selector.shutdown());
 }
 
+// Two operations share a writable direction. The first's would-block observed
+// no readiness; an edge then publishes, the second observes it and
+// would-blocks, and a further edge arrives before the second clears. Each
+// edge advances the generation, so the second's clear fails against the
+// further one and leaves readiness set, and neither is left waiting. This
+// guards against a writable edge which finds readiness set and publishes
+// nothing, with or without a retry after a would-block which observed
+// readiness: the first would then wait on a direction showing none.
+#[cfg(unix)]
+#[test]
+fn an_edge_during_another_operations_would_block_reaches_both_writers() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::{future::Future, sync::Mutex, task::Context};
+    let (selector, drivers) =
+        ReadinessSelector::with_workers(crate::SelectorOptions::default(), 1).unwrap();
+    let worker = crate::SelectorDriver::enter(drivers.into_iter().next().unwrap());
+    let socket = socket();
+    let Some(group) = selector.readiness.as_ref() else {
+        return;
+    };
+    let registration = socket.registrations.get(group, socket.get_ref()).unwrap();
+    let (first_calls, second_calls) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let second_result = Mutex::new(None);
+    let mut first = Box::pin(selector.socket_io(&socket, Interest::Writable, |_| {
+        if first_calls.fetch_add(1, Ordering::SeqCst) != 0 {
+            return Ok(());
+        }
+        registration.publish_writable();
+        let second = std::pin::pin!(selector.socket_io(&socket, Interest::Writable, |_| {
+            if second_calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                registration.publish_writable();
+                Err(io::Error::from(io::ErrorKind::WouldBlock))
+            } else {
+                Ok(())
+            }
+        }));
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        *second_result.lock().unwrap() = Some(second.poll(&mut cx).map(|result| result.is_ok()));
+        Err(io::Error::from(io::ErrorKind::WouldBlock))
+    }));
+    let result = block_on(poll_once(&mut first));
+    assert_eq!(
+        *second_result.lock().unwrap(),
+        Some(std::task::Poll::Ready(true)),
+        "the second writer was left waiting"
+    );
+    assert!(
+        matches!(result, Some(Ok(()))),
+        "the first writer was left waiting on a direction showing no readiness"
+    );
+    assert_eq!(first_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(second_calls.load(Ordering::SeqCst), 2);
+    drop(first);
+    drop(worker);
+    block_on(selector.shutdown());
+}
+
 #[cfg(unix)]
 #[test]
 fn readiness_published_during_a_registered_syscall_is_not_cleared() {
