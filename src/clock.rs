@@ -3,10 +3,10 @@
 
 use crate::{Cancellation, OperationResult, TimeoutError};
 use std::{
-    future::{Future, poll_fn},
+    future::Future,
     io,
-    pin::pin,
-    task::Poll,
+    pin::Pin,
+    task::{Context, Poll},
     time::{Duration, Instant},
 };
 
@@ -107,9 +107,11 @@ pub trait Clock: Send + Sync {
     }
 }
 
-// Shared by `Clock::timeout` and `Clock::timeout_local`; the result is `Send` exactly when the operation is, since `Clock` is `Sync` and its sleep future is `Send`.
-// An `async move` block, rather than an `async fn`, avoids keeping both the argument and a copy of `duration` in the future; `tests/cancellation/timeouts.rs` checks the size.
-#[allow(clippy::manual_async_fn)]
+// The cancellation a timeout's timer waits with.
+static NEVER: Cancellation = Cancellation::never();
+
+// Shared by `Clock::timeout` and `Clock::timeout_local`; the result is `Send` exactly when the operation is, since the
+// clock is `Sync` and its sleep future is `Send`.
 fn race<ClockType, FutureType>(
     clock: &ClockType,
     duration: Duration,
@@ -119,21 +121,70 @@ where
     ClockType: Clock + ?Sized,
     FutureType: Future,
 {
-    async move {
-        let mut operation = pin!(operation);
-        let never = Cancellation::never();
-        let mut timer = pin!(async { clock.sleep(duration, &never).await });
-        poll_fn(move |context| {
-            if let Poll::Ready(output) = operation.as_mut().poll(context) {
-                return Poll::Ready(Ok(output));
-            }
-            timer.as_mut().poll(context).map(|result| {
-                Err(match result {
-                    Ok(()) => TimeoutError::Elapsed,
-                    Err(error) => TimeoutError::Clock(error),
-                })
+    Race(Some(Running {
+        timer: None,
+        start: move || clock.sleep(duration, &NEVER),
+        operation,
+    }))
+}
+
+// The operation and its timer, each held once and polled in place until either completes, when both are dropped
+// before the result returns. The timer is created by `start` when the operation is first pending. An `async` block
+// would keep the operation it captures and the copy it pins as separate fields; `tests/cancellation/timeouts.rs`
+// checks the size.
+struct Race<OperationType, StartType, TimerType>(
+    Option<Running<OperationType, StartType, TimerType>>,
+);
+
+// Fields drop in declaration order: the timer, then the operation.
+struct Running<OperationType, StartType, TimerType> {
+    timer: Option<TimerType>,
+    start: StartType,
+    operation: OperationType,
+}
+
+impl<OperationType, StartType, TimerType> Future for Race<OperationType, StartType, TimerType>
+where
+    OperationType: Future,
+    StartType: Fn() -> TimerType,
+    TimerType: Future<Output = OperationResult<()>>,
+{
+    type Output = Result<OperationType::Output, TimeoutError>;
+    fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
+        // SAFETY: The operation and the timer are structurally pinned and
+        // `start` is not: nothing outside this module reaches the fields, which
+        // are only dropped in place, by `Pin::set` here or with `Race`. Neither
+        // `Race` nor `Running` has a `Drop` implementation, and `Race` is
+        // `Unpin` only when every field is.
+        let running = unsafe {
+            self.as_mut().get_unchecked_mut().0.as_mut().map(|running| {
+                (
+                    Pin::new_unchecked(&mut running.operation),
+                    Pin::new_unchecked(&mut running.timer),
+                    &running.start,
+                )
             })
-        })
-        .await
+        };
+        let Some((operation, mut timer, start)) = running else {
+            panic!("a timeout polled after completion");
+        };
+        let output = match operation.poll(context) {
+            Poll::Ready(output) => Ok(output),
+            Poll::Pending => {
+                let polled = loop {
+                    match timer.as_mut().as_pin_mut() {
+                        Some(timer) => break timer.poll(context),
+                        None => timer.set(Some(start())),
+                    }
+                };
+                match polled {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Ok(())) => Err(TimeoutError::Elapsed),
+                    Poll::Ready(Err(error)) => Err(TimeoutError::Clock(error)),
+                }
+            }
+        };
+        self.set(Race(None));
+        Poll::Ready(output)
     }
 }

@@ -8,11 +8,13 @@ use std::{
     cell::{Cell, RefCell},
     error::Error,
     future::{Future, pending, poll_fn, ready},
-    pin::pin,
+    marker::PhantomPinned,
+    pin::{Pin, pin},
+    ptr,
     rc::Rc,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     task::{Context, Poll, Waker},
     time::{Duration, Instant},
@@ -106,6 +108,44 @@ impl Drop for DropFlag<'_> {
     }
 }
 
+// An operation which may not move once polled: each poll records its address in `address` and checks that it is the
+// first poll's, and the third completes with the number of polls.
+struct Fixed<'a> {
+    address: &'a AtomicUsize,
+    polls: Cell<usize>,
+    _pinned: PhantomPinned,
+}
+
+impl<'a> Fixed<'a> {
+    fn new(address: &'a AtomicUsize) -> Self {
+        Self {
+            address,
+            polls: Cell::new(0),
+            _pinned: PhantomPinned,
+        }
+    }
+}
+
+impl Future for Fixed<'_> {
+    type Output = usize;
+    fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<usize> {
+        let address = ptr::from_ref(&*self).addr();
+        let first = self.address.swap(address, Ordering::Relaxed);
+        assert!(
+            first == 0 || first == address,
+            "the operation moved after its first poll"
+        );
+        let polls = self.polls.get() + 1;
+        self.polls.set(polls);
+        if polls < 3 {
+            context.waker().wake_by_ref();
+            Poll::Pending
+        } else {
+            Poll::Ready(polls)
+        }
+    }
+}
+
 // The same contract holds for `timeout` and `timeout_local`; each module runs it against one.
 macro_rules! timeout_semantics {
     ($module:ident, $timeout:ident) => {
@@ -130,6 +170,32 @@ macro_rules! timeout_semantics {
                 let state = clock.state.lock().unwrap();
                 assert_eq!(state.reads, 0);
                 assert!(state.deadline.is_none());
+            }
+
+            #[test]
+            fn the_operation_is_polled_in_place_inside_the_timeout() {
+                let clock = TestClock::new();
+                let address = AtomicUsize::new(0);
+                let mut timeout = pin!(clock.$timeout(Duration::from_secs(5), Fixed::new(&address)));
+                let mut context = Context::from_waker(Waker::noop());
+                assert!(timeout.as_mut().poll(&mut context).is_pending());
+                // A pending operation polls the timer, which registers its deadline.
+                assert!(clock.state.lock().unwrap().deadline.is_some());
+                let start = ptr::from_ref(&*timeout).addr();
+                let inside = start..start + size_of_val(&*timeout);
+                assert!(inside.contains(&address.load(Ordering::Relaxed)));
+                assert!(timeout.as_mut().poll(&mut context).is_pending());
+                assert!(matches!(timeout.as_mut().poll(&mut context), Poll::Ready(Ok(3))));
+            }
+
+            #[test]
+            #[should_panic(expected = "after completion")]
+            fn polling_a_completed_timeout_panics() {
+                let clock = TestClock::new();
+                let mut timeout = pin!(clock.$timeout(Duration::from_secs(5), ready(1)));
+                let mut context = Context::from_waker(Waker::noop());
+                assert!(matches!(timeout.as_mut().poll(&mut context), Poll::Ready(Ok(1))));
+                let _ = timeout.as_mut().poll(&mut context);
             }
 
             #[test]
@@ -348,7 +414,8 @@ fn local_timeouts_accept_non_send_outputs() {
     );
 }
 
-// The implementation before `timeout` and `timeout_local` shared `race`: the reference for their future size, also run against the shared semantics so the copy stays faithful.
+// The implementation before `timeout` and `timeout_local` shared `race`, run against the shared semantics as an
+// independent reference.
 trait ReferenceTimeout {
     fn reference_timeout<FutureType: Future>(
         &self,
@@ -358,7 +425,7 @@ trait ReferenceTimeout {
 }
 
 impl ReferenceTimeout for TestClock {
-    // The `async move` block is the shape whose size is being compared.
+    // An independent composition of the same race, whose behaviour the timeouts must match.
     #[allow(clippy::manual_async_fn)]
     fn reference_timeout<FutureType: Future>(
         &self,
@@ -387,17 +454,77 @@ impl ReferenceTimeout for TestClock {
 
 timeout_semantics!(reference, reference_timeout);
 
+// A large operation, so that a second copy of it in a timeout's state is unmistakable.
+struct Large([u8; 4096]);
+
+impl Future for Large {
+    type Output = u8;
+    fn poll(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<u8> {
+        Poll::Ready(self.0[0])
+    }
+}
+
+// A clock whose `sleep` counts its calls, which do work as soon as they are made.
+struct CountingClock(AtomicUsize);
+
+impl Clock for CountingClock {
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+
+    fn sleep_until(
+        &self,
+        _: Instant,
+        _: &Cancellation,
+    ) -> impl Future<Output = OperationResult<()>> + Send {
+        pending()
+    }
+
+    fn sleep(
+        &self,
+        _: Duration,
+        _: &Cancellation,
+    ) -> impl Future<Output = OperationResult<()>> + Send {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        pending()
+    }
+}
+
 #[test]
-fn timeout_futures_are_no_larger_than_the_reference_composition() {
+fn the_timer_is_created_only_when_the_operation_is_first_pending() {
+    let clock = CountingClock(AtomicUsize::new(0));
+    let mut context = Context::from_waker(Waker::noop());
+    let mut ready_timeout = pin!(clock.timeout(Duration::from_secs(5), ready(1)));
+    let mut ready_local = pin!(clock.timeout_local(Duration::from_secs(5), ready(2)));
+    assert!(matches!(
+        ready_timeout.as_mut().poll(&mut context),
+        Poll::Ready(Ok(1))
+    ));
+    assert!(matches!(
+        ready_local.as_mut().poll(&mut context),
+        Poll::Ready(Ok(2))
+    ));
+    assert_eq!(clock.0.load(Ordering::Relaxed), 0);
+    let address = AtomicUsize::new(0);
+    let mut pending_timeout = pin!(clock.timeout(Duration::from_secs(5), Fixed::new(&address)));
+    for _ in 0..2 {
+        assert!(pending_timeout.as_mut().poll(&mut context).is_pending());
+    }
+    assert_eq!(clock.0.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn timeout_futures_hold_the_operation_once_beside_the_timer() {
     let clock = TestClock::new();
     let duration = Duration::from_secs(5);
-    let reference = size_of_val(&clock.reference_timeout(duration, pending::<u64>()));
-    assert_eq!(
-        size_of_val(&clock.timeout(duration, pending::<u64>())),
-        reference
-    );
-    assert_eq!(
-        size_of_val(&clock.timeout_local(duration, pending::<u64>())),
-        reference
-    );
+    let never = Cancellation::never();
+    let timer = clock.sleep(duration, &never);
+    // The operation once and the timer, with what creates the timer (the clock and the duration) and the state's
+    // discriminant, padded to the timer's alignment.
+    let limit = size_of::<Large>()
+        + size_of_val(&timer)
+        + size_of::<(&TestClock, Duration)>()
+        + align_of_val(&timer);
+    assert!(size_of_val(&clock.timeout(duration, Large([0; 4096]))) <= limit);
+    assert!(size_of_val(&clock.timeout_local(duration, Large([0; 4096]))) <= limit);
 }

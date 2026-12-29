@@ -95,9 +95,9 @@ jobs:
   # them share slots through unsafe ownership code in base-buffer, whose own
   # CI checks it; here Miri runs the pooled-buffer tests through
   # base-scheduler's re-exports and the pool with cancellation built over it,
-  # and the cancellation signal's own list of waiters, under both aliasing
-  # models, on a pinned nightly so that a Miri change cannot fail unrelated
-  # pull requests.
+  # the cancellation signal's own list of waiters, and the timeout future's
+  # pinned operation and timer, under both aliasing models, on a pinned
+  # nightly so that a Miri change cannot fail unrelated pull requests.
   miri:
     name: miri (${{ matrix.model.name }})
     runs-on: ubuntu-latest
@@ -122,6 +122,7 @@ jobs:
         run: |
           cargo miri test --locked -p base-scheduler --test buffers -- pooled_buffer:: buffer_pool::
           cargo miri test --locked -p base-scheduler --test cancellation -- cancellation_wakes::
+          cargo miri test --locked -p base-scheduler --test cancellation -- timeouts::
           cargo miri test --locked -p base-scheduler --lib -- cancellation::
           for seed in 2 3; do
             MIRI_SEED=$seed cargo miri test --locked -p base-scheduler --test buffers -- pooled_buffer::random_splits
