@@ -2,6 +2,8 @@
 // Copyright, 2026, by Samuel Williams.
 
 use crate::TokioScheduler;
+use crate::tokio_socket_packet_batch_reader::TokioSocketPacketBatchReader;
+use crate::tokio_socket_packet_batch_writer::TokioSocketPacketBatchWriter;
 use crate::tokio_socket_packet_reader::TokioSocketPacketReader;
 use crate::tokio_socket_packet_writer::TokioSocketPacketWriter;
 use crate::tokio_socket_stream_reader::TokioSocketStreamReader;
@@ -51,6 +53,26 @@ impl SocketPacketWriting for TokioScheduler {
         socket: &Self::Socket,
     ) -> io::Result<impl SocketPacketWriter + 'scheduler + use<'scheduler>> {
         TokioSocketPacketWriter::new(self, socket)
+    }
+}
+
+impl SocketPacketBatchWriting for TokioScheduler {
+    fn socket_packet_batch_writer<'scheduler>(
+        &'scheduler self,
+        socket: &Self::Socket,
+        capacity: usize,
+    ) -> io::Result<impl SocketPacketBatchWriter + 'scheduler + use<'scheduler>> {
+        TokioSocketPacketBatchWriter::new(self, socket, capacity)
+    }
+}
+
+impl SocketPacketBatchReading for TokioScheduler {
+    fn socket_packet_batch_reader<'scheduler>(
+        &'scheduler self,
+        socket: &Self::Socket,
+        capacity: usize,
+    ) -> io::Result<impl SocketPacketBatchReader + 'scheduler + use<'scheduler>> {
+        TokioSocketPacketBatchReader::new(self, socket, capacity)
     }
 }
 

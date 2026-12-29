@@ -509,6 +509,42 @@ where
     reader.close().await.unwrap();
 }
 
+/// A read that is waiting on a quiet socket completes with the datagram that arrives next.
+pub async fn pending_read_completes<F: PacketBatchFixture>(fixture: &F)
+where
+    <F::Scheduler as SocketOperation>::Socket: 'static,
+{
+    let scheduler = fixture.scheduler();
+    let mut writer = scheduler
+        .socket_packet_batch_writer(fixture.sender(), 1)
+        .unwrap();
+    let mut reader = scheduler
+        .socket_packet_batch_reader(fixture.receiver(), 1)
+        .unwrap();
+    let mut slot = [0; 8];
+    let mut results = [ReceivedPacketBatch::default()];
+    let never = never();
+    let filled = {
+        let mut slots = [IoSliceMut::new(&mut slot)];
+        let mut reading = pin!(reader.read_batches(&mut slots, &mut results, &never));
+        assert!(
+            poll_once(&mut reading).await.is_none(),
+            "a read on a quiet socket completed"
+        );
+        writer
+            .write_batches(
+                &[PacketBatch::datagram(b"next", Some(fixture.destination()))],
+                &never,
+            )
+            .await
+            .unwrap();
+        reading.await.unwrap()
+    };
+    assert_eq!((filled, &slot[..results[0].bytes]), (1, &b"next"[..]));
+    writer.close().await.unwrap();
+    reader.close().await.unwrap();
+}
+
 /// Transfers with a cancelled cancellation return `Cancelled` before sending or receiving anything; closed handles refuse transfers with `BrokenPipe`, and close may be repeated.
 pub async fn closed<F: PacketBatchFixture>(fixture: &F)
 where

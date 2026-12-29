@@ -11,6 +11,7 @@ mod blocking_pool;
 mod blocking_task;
 mod buffer_pooling;
 mod clock;
+mod coalescing;
 mod ecn;
 #[cfg(target_os = "linux")]
 mod file_extensions;
@@ -74,6 +75,10 @@ mod tokio_socket_stream_reader;
 mod tokio_socket_packet_reader;
 
 mod tokio_socket_packet_writer;
+
+mod socket_batch_io;
+mod tokio_socket_packet_batch_reader;
+mod tokio_socket_packet_batch_writer;
 
 mod socket_write_state;
 

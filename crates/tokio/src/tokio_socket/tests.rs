@@ -1337,3 +1337,54 @@ fn descriptors_borrow_the_native_socket() {
         assert_eq!(socket.as_socket().as_raw_socket(), socket.as_raw_socket());
     }
 }
+
+// A batch handle's first attempt clears the readable readiness Tokio still caches from the transfer before, so a transfer that would block makes one system call before it parks.
+#[cfg(unix)]
+#[test]
+fn eager_attempts_clear_cached_readiness_before_waiting() {
+    use base_scheduler::*;
+    use futures_lite::future::{block_on, poll_once};
+    use std::sync::atomic::AtomicUsize;
+    crate::test_support::run(|| {
+        block_on(async {
+            let scheduler = crate::test_support::scheduler();
+            let never = Cancellation::never();
+            let socket = scheduler
+                .socket_open(
+                    SocketDomain::Ipv4,
+                    SocketType::Datagram,
+                    Some(SocketProtocol::Udp),
+                    &never,
+                )
+                .await
+                .unwrap();
+            scheduler
+                .socket_bind(&socket, "127.0.0.1:0".parse().unwrap(), &never)
+                .await
+                .unwrap();
+            let address = socket.local_addr().unwrap();
+            let peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let calls = AtomicUsize::new(0);
+            let receive = |socket: &socket2::Socket| {
+                calls.fetch_add(1, Ordering::Relaxed);
+                crate::socket_io::recv(socket, &mut [0; 8])
+            };
+            // The first transfer registers the socket as it waits; each completion leaves Tokio's readable readiness cached for the next.
+            for _ in 0..3 {
+                calls.store(0, Ordering::Relaxed);
+                let mut receiving = Box::pin(scheduler.socket_io_eager(
+                    &socket,
+                    Interest::Readable,
+                    &never,
+                    receive,
+                ));
+                assert!(poll_once(&mut receiving).await.is_none());
+                assert_eq!(calls.load(Ordering::Relaxed), 1);
+                peer.send_to(b"x", address).unwrap();
+                assert_eq!(receiving.await.unwrap(), 1);
+            }
+            scheduler.socket_close(socket).await.unwrap();
+            scheduler.shutdown().await;
+        });
+    });
+}

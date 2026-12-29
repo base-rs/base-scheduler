@@ -457,7 +457,7 @@ fn borrowed_native_io_enforces_nonblocking_without_allocating_vectors() {
 
 #[cfg(windows)]
 thread_local! {
-    pub(super) static NONBLOCKING_ERROR: std::cell::Cell<Option<io::ErrorKind>> = const { std::cell::Cell::new(None) };
+    pub(crate) static NONBLOCKING_ERROR: std::cell::Cell<Option<io::ErrorKind>> = const { std::cell::Cell::new(None) };
 }
 
 #[cfg(windows)]
