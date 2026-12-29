@@ -189,7 +189,7 @@ impl SocketPacketReader for IoUringSocketPacketReader<'_> {
         let (result, buffers) = self
             .scheduler
             .socket_recvmsg(
-                self.monitor.socket(),
+                &self.monitor,
                 buffers,
                 flags,
                 crate::retained_socket::Receive::Packet,

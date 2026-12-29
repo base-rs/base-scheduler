@@ -118,7 +118,7 @@ impl SocketPacketWriter for IoUringSocketPacketWriter<'_> {
         let (result, message) = self
             .scheduler
             .socket_sendmsg(
-                self.monitor.socket(),
+                &self.monitor,
                 crate::SocketMessage { buffers, address },
                 flags,
                 crate::retained_socket::Transfer::Packet,

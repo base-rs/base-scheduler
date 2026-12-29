@@ -45,7 +45,7 @@ fn rejected_readiness_admission_returns_the_unchanged_owner() {
                     .await;
                 (result.map(drop).map_err(OperationError::from), input)
             } else {
-                selector
+                let (result, input) = selector
                     .wait_ready_owned(
                         Arc::clone(&controller),
                         &receiver,
@@ -53,7 +53,8 @@ fn rejected_readiness_admission_returns_the_unchanged_owner() {
                         Interest::Readable,
                         &token,
                     )
-                    .await
+                    .await;
+                (result.map(drop), input)
             }
         });
         if held.is_some() {

@@ -1,10 +1,11 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-use super::super::tests::{Failures, drain, drive, pair};
+use super::super::tests::{Failures, drain, drive, pair, set_option};
 use super::*;
 use crate::Interest;
 use futures_lite::future::{block_on, poll_once};
+use std::cell::Cell;
 
 #[test]
 fn transient_socket_failures_retry_and_preserve_the_owner() {
@@ -461,5 +462,347 @@ fn abandoned_retry_wait_retains_the_owned_lane_until_poll_retirement() {
     );
     drive(&mut driver, close);
     block_on(selector.socket_close(socket)).unwrap();
+    drain(&selector, &mut driver);
+}
+
+/// A bound datagram socket whose error queue holds the ICMP error of a send to a closed port, kept by `IP_RECVERR`, so that every poll reports `POLLERR` and no other event.
+fn errored(selector: &IoUringSelector) -> NativeSocket {
+    let never = Cancellation::never();
+    let socket =
+        block_on(selector.socket_open(SocketDomain::Ipv4, SocketType::Datagram, None, &never))
+            .unwrap();
+    block_on(selector.socket_bind(&socket, "127.0.0.1:0".parse().unwrap(), &never)).unwrap();
+    set_option(&socket, libc::IPPROTO_IP, libc::IP_RECVERR, 1);
+    let closed = std::net::UdpSocket::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    socket2::SockRef::from(&socket)
+        .send_to(b"x", &closed.into())
+        .unwrap();
+    let mut poll = libc::pollfd {
+        fd: std::os::fd::AsRawFd::as_raw_fd(&socket),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: `poll` is one live `pollfd`.
+    assert_eq!(unsafe { libc::poll(&mut poll, 1, 5000) }, 1);
+    assert_eq!(poll.revents, libc::POLLERR);
+    socket
+}
+
+/// An operation whose attempts would block, counting them in `attempts`, until `done` is set.
+fn blocked(
+    attempts: &Cell<usize>,
+    done: &Cell<bool>,
+) -> impl FnMut(Vec<u8>) -> std::future::Ready<(io::Result<usize>, Vec<u8>)> {
+    move |buffer| {
+        attempts.set(attempts.get() + 1);
+        let result = if done.get() {
+            Ok(1)
+        } else {
+            Err(io::ErrorKind::WouldBlock.into())
+        };
+        std::future::ready((result, buffer))
+    }
+}
+
+/// The readable monitor of an `errored` socket, as a packet reader holds one.
+fn monitored(selector: &IoUringSelector) -> (NativeSocket, MonitorStorage) {
+    let socket = errored(selector);
+    let monitor = selector.socket_monitor(&socket, Interest::Readable);
+    (socket, monitor)
+}
+
+/// Close `monitor`, as its handle's `close()` does, then `socket`, which must no longer be held.
+fn close(
+    selector: &IoUringSelector,
+    driver: &mut IoUringDriver,
+    mut monitor: MonitorStorage,
+    socket: NativeSocket,
+) {
+    drive(driver, selector.socket_monitor_close(&mut monitor)).unwrap();
+    drop(monitor);
+    block_on(selector.socket_close(socket)).unwrap();
+}
+
+/// Poll `operation` 64 times with a driver turn after each, asserting that it stays pending.
+fn park<F: Future + Unpin>(driver: &mut IoUringDriver, operation: &mut F) {
+    for _ in 0..64 {
+        assert!(block_on(poll_once(&mut *operation)).is_none());
+        driver.turn(Some(Duration::ZERO)).unwrap();
+    }
+}
+
+/// Send one datagram to `socket`, which wakes a wait on its readable monitor.
+fn wake(selector: &IoUringSelector, socket: &NativeSocket) {
+    let address = selector.socket_local_address(socket).unwrap();
+    std::net::UdpSocket::bind("127.0.0.1:0")
+        .unwrap()
+        .send_to(b"y", address)
+        .unwrap();
+}
+
+/// Once a one-shot poll reports only `POLLERR`, a retry through its handle's monitor parks on that monitor, retrying only at its reports, and completes at the attempt after the socket becomes readable.
+#[test]
+fn a_retry_whose_readiness_persists_parks_on_its_handle_s_monitor_until_the_socket_is_readable() {
+    let (selector, mut driver) = pair(2);
+    let (socket, monitor) = monitored(&selector);
+    let controller = selector.route();
+    let never = Cancellation::never();
+    let (attempts, done) = (Cell::new(0), Cell::new(false));
+    let mut operation = Box::pin(retry_operation(
+        &selector,
+        &controller,
+        &monitor,
+        vec![1],
+        blocked(&attempts, &done),
+        Wait,
+        Interest::Readable,
+        &never,
+    ));
+    park(&mut driver, &mut operation);
+    // The first attempt, the one after the one-shot poll that found only `POLLERR`, and the one after the monitor's first report.
+    assert_eq!(attempts.get(), 3);
+    assert!(selector.socket_monitor_armed(&monitor));
+    done.set(true);
+    wake(&selector, &socket);
+    let (result, buffer) = drive(&mut driver, operation);
+    assert_eq!(result.unwrap(), 1);
+    assert_eq!(attempts.get(), 4);
+    assert_eq!(buffer, [1]);
+    close(&selector, &mut driver, monitor, socket);
+    drain(&selector, &mut driver);
+}
+
+/// Completes an operation at a `WouldBlock` once `ready` is set.
+struct CompleteWhen<'a>(&'a Cell<bool>);
+
+impl WouldBlock<usize> for CompleteWhen<'_> {
+    type State = ();
+    fn begin(&self) {}
+    fn complete(&self, _state: &mut (), _socket: &impl SocketSource) -> Option<usize> {
+        self.0.get().then_some(5)
+    }
+}
+
+/// A retry parked on its handle's monitor still asks its probe at the `WouldBlock` after a wake, and completes with the probe's result.
+#[test]
+fn a_retry_parked_on_its_handle_s_monitor_completes_with_its_probe_s_result() {
+    let (selector, mut driver) = pair(2);
+    let (socket, monitor) = monitored(&selector);
+    let controller = selector.route();
+    let never = Cancellation::never();
+    let (attempts, done, ready) = (Cell::new(0), Cell::new(false), Cell::new(false));
+    let mut operation = Box::pin(retry_operation(
+        &selector,
+        &controller,
+        &monitor,
+        vec![2],
+        blocked(&attempts, &done),
+        CompleteWhen(&ready),
+        Interest::Readable,
+        &never,
+    ));
+    park(&mut driver, &mut operation);
+    assert_eq!(attempts.get(), 3);
+    ready.set(true);
+    wake(&selector, &socket);
+    let (result, buffer) = drive(&mut driver, operation);
+    assert_eq!(result.unwrap(), 5);
+    assert_eq!(attempts.get(), 4);
+    assert_eq!(buffer, [2]);
+    close(&selector, &mut driver, monitor, socket);
+    drain(&selector, &mut driver);
+}
+
+/// Cancelling a retry parked on its handle's monitor interrupts it, as it interrupts one parked on a one-shot poll.
+#[test]
+fn cancelling_a_retry_parked_on_its_handle_s_monitor_interrupts_it() {
+    let (selector, mut driver) = pair(2);
+    let (socket, monitor) = monitored(&selector);
+    let controller = selector.route();
+    let token = Cancellation::new();
+    let (attempts, done) = (Cell::new(0), Cell::new(false));
+    let mut operation = Box::pin(retry_operation(
+        &selector,
+        &controller,
+        &monitor,
+        vec![3],
+        blocked(&attempts, &done),
+        Wait,
+        Interest::Readable,
+        &token,
+    ));
+    park(&mut driver, &mut operation);
+    assert_eq!(attempts.get(), 3);
+    token.cancel();
+    let (result, buffer) = drive(&mut driver, operation);
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
+    assert_eq!(attempts.get(), 3);
+    assert_eq!(buffer, [3]);
+    close(&selector, &mut driver, monitor, socket);
+    drain(&selector, &mut driver);
+}
+
+/// A retry checks cancellation before an attempt that follows a wait on its handle's monitor and an interrupted attempt.
+#[test]
+fn a_retry_checks_cancellation_before_an_attempt_after_a_wait_on_its_handle_s_monitor() {
+    let (selector, mut driver) = pair(2);
+    let (socket, monitor) = monitored(&selector);
+    let controller = selector.route();
+    let token = Cancellation::new();
+    let attempts = Cell::new(0);
+    let (result, buffer) = drive(
+        &mut driver,
+        retry_operation(
+            &selector,
+            &controller,
+            &monitor,
+            vec![4],
+            |buffer| {
+                attempts.set(attempts.get() + 1);
+                // The third attempt is the first after a wait on the monitor.
+                let result: io::Result<usize> = if attempts.get() < 3 {
+                    Err(io::ErrorKind::WouldBlock.into())
+                } else {
+                    assert!(selector.socket_monitor_armed(&monitor));
+                    token.cancel();
+                    Err(io::ErrorKind::Interrupted.into())
+                };
+                std::future::ready((result, buffer))
+            },
+            Wait,
+            Interest::Readable,
+            &token,
+        ),
+    );
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
+    assert_eq!(attempts.get(), 3);
+    assert_eq!(buffer, [4]);
+    close(&selector, &mut driver, monitor, socket);
+    drain(&selector, &mut driver);
+}
+
+/// Poll a retry of `blocked` attempts through `source` for 16 driver turns while `socket`'s error queue keeps `POLLERR` reported, and return its attempts: a retry that keeps one-shot polls attempts again after each.
+fn one_shot_attempts(
+    selector: &IoUringSelector,
+    driver: &mut IoUringDriver,
+    source: &impl SocketSource,
+) -> usize {
+    let controller = selector.route();
+    let never = Cancellation::never();
+    let (attempts, done) = (Cell::new(0), Cell::new(false));
+    let mut operation = Box::pin(retry_operation(
+        selector,
+        &controller,
+        source,
+        vec![5],
+        blocked(&attempts, &done),
+        Wait,
+        Interest::Readable,
+        &never,
+    ));
+    for _ in 0..16 {
+        assert!(block_on(poll_once(&mut operation)).is_none());
+        driver.turn(Some(Duration::from_millis(10))).unwrap();
+    }
+    done.set(true);
+    assert_eq!(drive(driver, operation).0.unwrap(), 1);
+    attempts.get()
+}
+
+/// A retry on a bare socket, which no handle's monitor serves, keeps waiting on one-shot polls when they keep reporting `POLLERR`.
+#[test]
+fn a_retry_on_a_bare_socket_whose_readiness_persists_keeps_one_shot_polls() {
+    let (selector, mut driver) = pair(2);
+    let socket = errored(&selector);
+    assert!(one_shot_attempts(&selector, &mut driver, &socket) > 8);
+    block_on(selector.socket_close(socket)).unwrap();
+    drain(&selector, &mut driver);
+}
+
+/// A read retry through a writable monitor neither marks nor waits on it, since that monitor reports another direction.
+#[test]
+fn a_read_retry_through_a_writable_monitor_keeps_one_shot_polls() {
+    let (selector, mut driver) = pair(2);
+    let socket = errored(&selector);
+    let monitor = selector.socket_monitor(&socket, Interest::Writable);
+    assert!(one_shot_attempts(&selector, &mut driver, &monitor) > 8);
+    assert!(!selector.socket_monitor_persists(&monitor));
+    assert!(!selector.socket_monitor_armed(&monitor));
+    close(&selector, &mut driver, monitor, socket);
+    drain(&selector, &mut driver);
+}
+
+/// A connected TCP socket with a transmit timestamp in its error queue, which keeps `POLLERR` reported, and a full send buffer, so that a poll for `POLLOUT` reports `POLLERR` alone; and its peer, which has read nothing.
+fn stamped_and_full(selector: &IoUringSelector) -> (NativeSocket, std::net::TcpStream) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let peer = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let socket = selector
+        .register_socket(listener.accept().unwrap().0)
+        .unwrap();
+    set_option(&socket, libc::SOL_SOCKET, libc::SO_SNDBUF, 4096);
+    set_option(&peer, libc::SOL_SOCKET, libc::SO_RCVBUF, 4096);
+    let stamps = libc::SOF_TIMESTAMPING_TX_SOFTWARE
+        | libc::SOF_TIMESTAMPING_SOFTWARE
+        | libc::SOF_TIMESTAMPING_OPT_TSONLY;
+    set_option(
+        &socket,
+        libc::SOL_SOCKET,
+        libc::SO_TIMESTAMPING,
+        stamps as libc::c_int,
+    );
+    let sending = socket2::SockRef::from(&socket);
+    loop {
+        match sending.send(&[0; 1024]) {
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+            Err(error) => panic!("{error}"),
+        }
+    }
+    let mut poll = libc::pollfd {
+        fd: std::os::fd::AsRawFd::as_raw_fd(&socket),
+        events: libc::POLLOUT,
+        revents: 0,
+    };
+    // SAFETY: `poll` is one live `pollfd`.
+    assert_eq!(unsafe { libc::poll(&mut poll, 1, 5000) }, 1);
+    assert_eq!(poll.revents, libc::POLLERR);
+    (socket, peer)
+}
+
+/// Once a one-shot poll for writability reports only `POLLERR`, a write retry through its handle's writable monitor parks on that monitor and completes at the attempt after the socket becomes writable.
+#[test]
+fn a_write_retry_whose_readiness_persists_parks_on_its_handle_s_monitor_until_the_socket_is_writable()
+ {
+    let (selector, mut driver) = pair(2);
+    let (socket, mut peer) = stamped_and_full(&selector);
+    let monitor = selector.socket_monitor(&socket, Interest::Writable);
+    let controller = selector.route();
+    let never = Cancellation::never();
+    let (attempts, done) = (Cell::new(0), Cell::new(false));
+    let mut operation = Box::pin(retry_operation(
+        &selector,
+        &controller,
+        &monitor,
+        vec![6],
+        blocked(&attempts, &done),
+        Wait,
+        Interest::Writable,
+        &never,
+    ));
+    park(&mut driver, &mut operation);
+    // The first attempt, the one after the one-shot poll that found only `POLLERR`, and the one after the monitor's first report.
+    assert_eq!(attempts.get(), 3);
+    done.set(true);
+    peer.set_nonblocking(true).unwrap();
+    let mut sink = [0; 65536];
+    while std::io::Read::read(&mut peer, &mut sink).is_ok() {}
+    let (result, buffer) = drive(&mut driver, operation);
+    assert_eq!(result.unwrap(), 1);
+    assert_eq!(attempts.get(), 4);
+    assert_eq!(buffer, [6]);
+    close(&selector, &mut driver, monitor, socket);
     drain(&selector, &mut driver);
 }

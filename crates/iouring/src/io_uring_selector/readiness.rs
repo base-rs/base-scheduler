@@ -23,13 +23,12 @@ impl<Input: Send + 'static> PendingRequest for ReadinessRequest<Input> {
 
     fn entry(&mut self) -> squeue::Entry {
         let socket = self.socket.as_ref().expect("request retains its socket");
-        let events = match self.interest {
-            Interest::Readable => libc::POLLIN,
-            Interest::Writable => libc::POLLOUT,
-        };
-        opcode::PollAdd::new(types::Fd(socket.get_ref().as_raw_fd()), events as u32)
-            .build()
-            .user_data(self.identifier)
+        opcode::PollAdd::new(
+            types::Fd(socket.get_ref().as_raw_fd()),
+            events(self.interest) as u32,
+        )
+        .build()
+        .user_data(self.identifier)
     }
 
     fn entry_may_wake(&self) -> bool {
@@ -75,6 +74,49 @@ impl<Input: Send + 'static> Drop for ReadinessRequest<Input> {
     }
 }
 
+/// The poll events that `interest` waits for. The kernel adds `POLLERR` and `POLLHUP` to every poll.
+fn events(interest: Interest) -> libc::c_short {
+    match interest {
+        Interest::Readable => libc::POLLIN,
+        Interest::Writable => libc::POLLOUT,
+    }
+}
+
+/// Whether a one-shot poll for `interest` that reported `reported` found readiness that later one-shot polls would keep reporting.
+///
+/// A poll that reports none of the events it waits for leaves `POLLERR` or `POLLHUP`, which the kernel reports whatever a poll asks for. If the operation then still would block, the condition persists: a socket whose error queue holds a message, such as a transmit timestamp, a zero-copy completion or an ICMP error kept by `IP_RECVERR`, reports `POLLERR` until the application reads that queue with `MSG_ERRQUEUE`, which an ordinary receive or send never does. Every later one-shot poll would then complete at once and the operation would retry without end, so the later waits of its handle's owned operations use the handle's socket monitor instead, whose persistent poll reports each wakeup once, as the readiness backends' edge-triggered waits do.
+#[inline]
+pub(super) fn persists(reported: libc::c_short, interest: Interest) -> bool {
+    reported & events(interest) == 0
+}
+
+/// The monitor of `socket`'s handle that an owned operation waiting for `interest` waits on in place of a one-shot poll, once its handle's readiness persists; `None` while one-shot polls serve, and for a bare socket.
+#[inline]
+pub(super) fn persistent_monitor<'a>(
+    selector: &IoUringSelector,
+    socket: &'a impl SocketSource,
+    interest: Interest,
+) -> Option<&'a MonitorStorage> {
+    socket.monitor().filter(|monitor| {
+        monitor.interest() == interest && selector.socket_monitor_persists(monitor)
+    })
+}
+
+/// Record the events a one-shot poll for `interest` reported: if the readiness persists, the waits of the owned operations on `socket`'s handle use its monitor from then on, since the condition belongs to the socket. A bare socket has no monitor and keeps one-shot polls.
+pub(super) fn reported(
+    selector: &IoUringSelector,
+    socket: &impl SocketSource,
+    reported: libc::c_short,
+    interest: Interest,
+) {
+    if persists(reported, interest)
+        && let Some(monitor) = socket.monitor()
+        && monitor.interest() == interest
+    {
+        selector.socket_monitor_mark_persists(monitor);
+    }
+}
+
 impl IoUringSelector {
     #[cfg(test)]
     pub(super) async fn wait_ready(
@@ -87,8 +129,10 @@ impl IoUringSelector {
         self.wait_ready_owned(controller, socket, (), interest, cancellation)
             .await
             .0
+            .map(drop)
     }
 
+    /// An owned operation's wait for `interest` after a `WouldBlock`, taking `input` through. Once one-shot polls would keep reporting readiness for the owned operations of `socket`'s handle, it waits on the handle's monitor; otherwise on a one-shot poll, whose report it records (see `persists`). Both in one future keep the operation's future to the one wait it would have anyway.
     pub(super) async fn wait_ready_owned<Input: Send + 'static>(
         &self,
         controller: Arc<Controller>,
@@ -103,6 +147,13 @@ impl IoUringSelector {
             .and_then(|()| self.check_open().map_err(Into::into))
         {
             return (Err(error), input);
+        }
+        if let Some(monitor) = persistent_monitor(self, socket, interest) {
+            drop(controller);
+            return (
+                self.socket_monitor_wait_shared(monitor, cancellation).await,
+                input,
+            );
         }
         let permit = match controller.capacity.acquire(cancellation).await {
             Ok(permit) => permit,
@@ -124,7 +175,12 @@ impl IoUringSelector {
         };
         let (result, input) =
             Self::submit(controller, Box::new(request), result, cancellation).await;
-        (operation_result(result, cancellation).map(drop), input)
+        // A poll completes with the events it found.
+        (
+            operation_result(result, cancellation)
+                .map(|events| reported(self, socket, events as libc::c_short, interest)),
+            input,
+        )
     }
 }
 

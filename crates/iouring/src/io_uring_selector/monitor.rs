@@ -25,6 +25,8 @@ pub(crate) struct IoUringMonitorRegistration {
     readiness: AtomicU64,
     cleared: AtomicU64,
     multishot: AtomicBool,
+    /// Set once an owned operation on the handle finds readiness that one-shot polls would keep reporting; see `readiness::persists`.
+    persists: AtomicBool,
     status: Arc<Mutex<Status>>,
 }
 #[derive(Default)]
@@ -146,7 +148,7 @@ impl IoUringSelector {
 
     async fn monitor_wait(
         &self,
-        monitor: &mut Storage,
+        monitor: &Storage,
         cancellation: &Cancellation,
     ) -> OperationResult<()> {
         let state = monitor.as_ref();
@@ -318,9 +320,26 @@ impl IoUringSelector {
                 readiness: AtomicU64::new(0),
                 cleared: AtomicU64::new(0),
                 multishot: AtomicBool::new(true),
+                persists: AtomicBool::new(false),
                 status: Arc::new(Mutex::new(Status::default())),
             },
         ))
+    }
+    /// Whether an owned operation on this monitor's handle found readiness that one-shot polls would keep reporting, so that its handle's owned waits use this monitor.
+    #[inline]
+    pub(crate) fn socket_monitor_persists(&self, monitor: &Storage) -> bool {
+        monitor.registration().persists.load(Ordering::Relaxed)
+    }
+    pub(crate) fn socket_monitor_mark_persists(&self, monitor: &Storage) {
+        monitor
+            .registration()
+            .persists
+            .store(true, Ordering::Relaxed);
+    }
+    /// Whether this monitor's persistent poll is armed, which only a wait on it does.
+    #[cfg(test)]
+    pub(crate) fn socket_monitor_armed(&self, monitor: &Storage) -> bool {
+        monitor.registration().status.lock().unwrap().pending
     }
     pub(crate) async fn socket_monitor_wait(
         &self,
@@ -328,6 +347,17 @@ impl IoUringSelector {
         cancellation: &Cancellation,
     ) -> OperationResult<()> {
         self.monitor_wait(monitor, cancellation).await
+    }
+    /// A wait by one of a handle's owned operations on the handle's monitor. The handle's methods borrow it exclusively for the whole operation, which serializes these waits with its other waits, as the exclusive borrow of `socket_monitor_wait` does. The wait consumes the notifications it returns for, and one published during the attempt that follows leaves the monitor ready, so the next wait returns at once.
+    pub(crate) async fn socket_monitor_wait_shared(
+        &self,
+        monitor: &Storage,
+        cancellation: &Cancellation,
+    ) -> OperationResult<()> {
+        self.monitor_wait(monitor, cancellation).await?;
+        let registration = monitor.as_ref().registration();
+        registration.clear_readiness(registration.readiness.load(Ordering::Acquire));
+        Ok(())
     }
     pub(crate) async fn socket_monitor_close(&self, monitor: &mut Storage) -> io::Result<()> {
         self.monitor_close(monitor).await

@@ -105,19 +105,22 @@ impl<B: IoBufMut> PendingRequest for ReadRequest<B> {
         self.identifier
     }
     fn entry(&mut self) -> squeue::Entry {
-        opcode::Recv::new(
+        let receive = opcode::Recv::new(
             types::Fd(self.socket.as_ref().unwrap().get_ref().as_raw_fd()),
             self.pointer,
             self.length,
-        )
-        .build()
-        .user_data(self.identifier)
+        );
+        #[cfg(test)]
+        let receive = receive.flags(tests::ring_receive_flags());
+        receive.build().user_data(self.identifier)
     }
     // All user buffer callbacks run before the command is submitted, while its caller is still polling. Ring preparation cannot wake a task.
     fn entry_may_wake(&self) -> bool {
         false
     }
     fn finish(mut self: Box<Self>, result: io::Result<usize>) {
+        #[cfg(test)]
+        tests::ring_completion(&result);
         let shared = self.reply.take().unwrap();
         drop(self.permit.take());
         shared.publish(Completion::Request(result, self));
@@ -253,40 +256,51 @@ impl State {
         }
     }
 
+    /// Read from `socket`, a retained socket or the monitor of the reader that this state serves.
     pub(crate) async fn read<B: IoBufMut>(
         &mut self,
         selector: &IoUringSelector,
-        socket: &RegisteredSocket,
+        socket: &impl crate::retained_socket::RegisteredSource,
         mut buffer: B,
         cancellation: &Cancellation,
     ) -> BufferResult<B> {
         let controller = selector.route_ref();
+        let interest = crate::Interest::Readable;
         loop {
             if let Err(error) = cancellation.check() {
                 return (Err(error.into()), buffer);
             }
-            let (result, returned) = self
-                .attempt(selector, controller, socket, buffer, cancellation)
+            // The attempt's result ends with this block, before the wait, so that the future keeps no storage for it across the wait.
+            {
+                let (result, returned) = self
+                    .attempt(
+                        selector,
+                        controller,
+                        socket.registered(),
+                        buffer,
+                        cancellation,
+                    )
+                    .await;
+                buffer = returned;
+                match result {
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    result => return (operation_result(result, cancellation), buffer),
+                }
+            }
+            // A stream's read shutdown ends its reads with zero bytes rather than `WouldBlock`, so a wait on the handle's monitor needs no attempt for it.
+            let (result, returned) = selector
+                .wait_ready_owned(
+                    Arc::clone(controller),
+                    socket,
+                    buffer,
+                    interest,
+                    cancellation,
+                )
                 .await;
             buffer = returned;
-            match result {
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    let (result, returned) = selector
-                        .wait_ready_owned(
-                            Arc::clone(controller),
-                            socket,
-                            buffer,
-                            crate::Interest::Readable,
-                            cancellation,
-                        )
-                        .await;
-                    buffer = returned;
-                    if let Err(error) = result {
-                        return (Err(error), buffer);
-                    }
-                }
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                result => return (operation_result(result, cancellation), buffer),
+            if let Err(error) = result {
+                return (Err(error), buffer);
             }
         }
     }

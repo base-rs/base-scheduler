@@ -1,6 +1,7 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
+use super::super::tests::set_option;
 use super::*;
 use base_scheduler_selector::{SelectorDriver, SelectorWorker};
 use futures_lite::future::{block_on, poll_once};
@@ -12,6 +13,29 @@ use std::{
     task::Context,
     time::Instant,
 };
+
+thread_local! {
+    /// Whether this thread's ring receives complete with `EAGAIN` when nothing is queued, as Linux 7.0 completes them in some states, rather than as the running kernel does.
+    static WOULD_BLOCK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Ring receives on this thread that completed with `EAGAIN`.
+    static WOULD_BLOCK_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// A ring receive's flags: one that stands in for Linux 7.0 never waits, so that it completes with `EAGAIN` when nothing is queued.
+pub(super) fn ring_receive_flags() -> libc::c_int {
+    if WOULD_BLOCK.get() {
+        libc::MSG_DONTWAIT
+    } else {
+        0
+    }
+}
+
+/// Count a ring receive's `EAGAIN` completion.
+pub(super) fn ring_completion(result: &io::Result<usize>) {
+    if matches!(result, Err(error) if error.kind() == io::ErrorKind::WouldBlock) {
+        WOULD_BLOCK_COUNT.set(WOULD_BLOCK_COUNT.get() + 1);
+    }
+}
 
 fn sockets(selector: &IoUringSelector) -> (NativeSocket, TcpStream) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -691,4 +715,183 @@ fn interrupted_and_would_block_receives_retry_without_losing_the_owner() {
         }
         drive(&mut worker, &mut context, pin!(reader.close())).unwrap();
     }
+}
+
+/// With Linux 7.0's `EAGAIN` completions, an owned stream read waiting while the socket's error queue holds a transmit timestamp, which keeps `POLLERR` reported, parks on its reader's monitor until data arrives rather than retrying at every poll.
+#[test]
+fn an_owned_read_waiting_while_the_error_queue_holds_a_message_parks_on_its_reader_s_monitor_until_data_arrives()
+ {
+    let (selector, driver) = IoUringSelector::new(IoUringOptions::default()).unwrap();
+    let (socket, mut peer) = sockets(&selector);
+    let mut worker = driver.enter();
+    let wake = worker.waker();
+    let mut context = Context::from_waker(&wake);
+    let never = Cancellation::never();
+    stamp(&socket, &mut peer);
+    let mut reader = selector.socket_stream_reader(&socket).unwrap();
+    {
+        let mut reading = pin!(reader.read_owned(vec![0; 4], &never));
+        for _ in 0..64 {
+            assert!(reading.as_mut().poll(&mut context).is_pending());
+            worker.turn(Some(Duration::ZERO)).unwrap();
+        }
+        // The first attempt, the one after the one-shot poll that found only `POLLERR`, and the one after the persistent poll's first report.
+        assert_eq!(WOULD_BLOCK_COUNT.get(), 3);
+        peer.write_all(b"y").unwrap();
+        let (result, returned) = drive(&mut worker, &mut context, reading.as_mut());
+        assert_eq!(result.unwrap(), 1);
+        assert_eq!(returned[0], b'y');
+    }
+    WOULD_BLOCK.set(false);
+    drive(&mut worker, &mut context, pin!(reader.close())).unwrap();
+}
+
+/// Give `socket` a transmit timestamp in its error queue, which keeps `POLLERR` reported, and make this thread's ring receives complete with `EAGAIN` as Linux 7.0's do.
+fn stamp(socket: &NativeSocket, peer: &mut TcpStream) {
+    let stamps = libc::SOF_TIMESTAMPING_TX_SOFTWARE
+        | libc::SOF_TIMESTAMPING_SOFTWARE
+        | libc::SOF_TIMESTAMPING_OPT_TSONLY;
+    set_option(
+        socket,
+        libc::SOL_SOCKET,
+        libc::SO_TIMESTAMPING,
+        stamps as libc::c_int,
+    );
+    assert_eq!(socket2::SockRef::from(socket).send(b"x").unwrap(), 1);
+    let mut stamped = [0; 1];
+    std::io::Read::read_exact(peer, &mut stamped).unwrap();
+    WOULD_BLOCK.set(true);
+    WOULD_BLOCK_COUNT.set(0);
+}
+
+/// Closing a stream reader after an owned read that waited on its monitor, then dropping it, releases the socket, which then closes.
+#[test]
+fn closing_a_stream_reader_after_an_owned_read_on_its_monitor_releases_the_socket() {
+    let (selector, driver) = IoUringSelector::new(IoUringOptions::default()).unwrap();
+    let (socket, mut peer) = sockets(&selector);
+    let mut worker = driver.enter();
+    let wake = worker.waker();
+    let mut context = Context::from_waker(&wake);
+    let never = Cancellation::never();
+    stamp(&socket, &mut peer);
+    let mut reader = selector.socket_stream_reader(&socket).unwrap();
+    {
+        let mut reading = pin!(reader.read_owned(vec![0; 4], &never));
+        for _ in 0..64 {
+            assert!(reading.as_mut().poll(&mut context).is_pending());
+            worker.turn(Some(Duration::ZERO)).unwrap();
+        }
+        peer.write_all(b"y").unwrap();
+        let (result, _) = drive(&mut worker, &mut context, reading.as_mut());
+        assert_eq!(result.unwrap(), 1);
+    }
+    WOULD_BLOCK.set(false);
+    drive(&mut worker, &mut context, pin!(reader.close())).unwrap();
+    drop(reader);
+    futures_lite::future::block_on(selector.socket_close(socket)).unwrap();
+}
+
+/// A borrowed read after an owned read that waited on the reader's monitor, and so consumed its reports, receives the input that the owned read left queued at once, rather than waiting for a report.
+#[test]
+fn a_borrowed_read_after_an_owned_read_on_its_reader_s_monitor_receives_the_input_left_queued() {
+    let (selector, driver) = IoUringSelector::new(IoUringOptions::default()).unwrap();
+    let (socket, mut peer) = sockets(&selector);
+    let mut worker = driver.enter();
+    let wake = worker.waker();
+    let mut context = Context::from_waker(&wake);
+    let never = Cancellation::never();
+    stamp(&socket, &mut peer);
+    let mut reader = selector.socket_stream_reader(&socket).unwrap();
+    let mut bytes = [0; 8];
+    // A short borrowed read drains the stream, so the next borrowed read trusts readiness.
+    peer.write_all(b"a").unwrap();
+    assert_eq!(
+        drive(
+            &mut worker,
+            &mut context,
+            pin!(reader.read_into(&mut bytes, &never))
+        )
+        .unwrap(),
+        1
+    );
+    {
+        let mut reading = pin!(reader.read_owned(vec![0; 1], &never));
+        for _ in 0..64 {
+            assert!(reading.as_mut().poll(&mut context).is_pending());
+            worker.turn(Some(Duration::ZERO)).unwrap();
+        }
+        peer.write_all(b"yz").unwrap();
+        let (result, returned) = drive(&mut worker, &mut context, reading.as_mut());
+        assert_eq!((result.unwrap(), returned[0]), (1, b'y'));
+    }
+    let reading = pin!(reader.read_into(&mut bytes, &never)).poll(&mut context);
+    assert!(matches!(reading, Poll::Ready(Ok(1))));
+    assert_eq!(bytes[0], b'z');
+    WOULD_BLOCK.set(false);
+    drive(&mut worker, &mut context, pin!(reader.close())).unwrap();
+}
+
+/// Read once from `socket` with `state`, polling the read 64 times with nothing to receive before `peer` writes one byte, and return the `EAGAIN` attempts made before that byte arrived.
+fn read_after_waiting(
+    worker: &mut impl SelectorWorker,
+    context: &mut Context<'_>,
+    selector: &IoUringSelector,
+    state: &mut State,
+    socket: &impl crate::retained_socket::RegisteredSource,
+    peer: &mut TcpStream,
+    byte: u8,
+) -> usize {
+    let never = Cancellation::never();
+    WOULD_BLOCK_COUNT.set(0);
+    let mut reading = pin!(state.read(selector, socket, vec![0; 4], &never));
+    for _ in 0..64 {
+        assert!(reading.as_mut().poll(context).is_pending());
+        worker.turn(Some(Duration::ZERO)).unwrap();
+    }
+    let attempts = WOULD_BLOCK_COUNT.get();
+    peer.write_all(&[byte]).unwrap();
+    let (result, returned) = drive(worker, context, reading.as_mut());
+    assert_eq!(result.unwrap(), 1);
+    assert_eq!(returned[0], byte);
+    attempts
+}
+
+/// Once a reader's monitor serves its owned reads' waits, a later owned read makes one attempt before it parks on the monitor rather than finding the condition again with one-shot polls.
+#[test]
+fn later_owned_reads_on_a_reader_s_monitor_park_after_one_attempt() {
+    let (selector, driver) = IoUringSelector::new(IoUringOptions::default()).unwrap();
+    let (native, mut peer) = sockets(&selector);
+    let mut worker = driver.enter();
+    let wake = worker.waker();
+    let mut context = Context::from_waker(&wake);
+    stamp(&native, &mut peer);
+    let mut monitor = selector.socket_monitor(&native, crate::Interest::Readable);
+    let mut state = State::default();
+    let first = read_after_waiting(
+        &mut worker,
+        &mut context,
+        &selector,
+        &mut state,
+        &monitor,
+        &mut peer,
+        b'a',
+    );
+    let later = read_after_waiting(
+        &mut worker,
+        &mut context,
+        &selector,
+        &mut state,
+        &monitor,
+        &mut peer,
+        b'b',
+    );
+    WOULD_BLOCK.set(false);
+    assert_eq!((first, later), (3, 1));
+    drop(state);
+    drive(
+        &mut worker,
+        &mut context,
+        pin!(selector.socket_monitor_close(&mut monitor)),
+    )
+    .unwrap();
 }

@@ -76,6 +76,26 @@ impl Drop for Failures {
     }
 }
 
+/// Set an integer socket option that `socket2` offers no method for.
+pub(super) fn set_option(
+    socket: &impl std::os::fd::AsRawFd,
+    level: libc::c_int,
+    name: libc::c_int,
+    value: libc::c_int,
+) {
+    // SAFETY: The option value is a live `c_int` of the length passed; the call retains no pointer.
+    let result = unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            level,
+            name,
+            (&value as *const libc::c_int).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    assert_eq!(result, 0, "{}", io::Error::last_os_error());
+}
+
 pub(super) fn pair(request_count_limit: usize) -> (IoUringSelector, IoUringDriver) {
     // Driver wake tests avoid optional persistent file registrations; their lifecycle is covered by file-resource tests.
     IoUringSelector::new(IoUringOptions {
