@@ -128,23 +128,38 @@ thread_local! {
 fn notification_and_reactor_registration_failures_survive() {
     run(async |scheduler| {
         let pid = std::process::id() as i32;
+        // Running out of descriptors fails a pidfd wait; a refusal leaves it to the pool, whose wait for this
+        // process, which is no child of its own, reports ECHILD.
         #[cfg(target_os = "linux")]
-        let name = "pidfd";
+        for (errno, reported) in [(libc::EMFILE, libc::EMFILE), (libc::EPERM, libc::ECHILD)] {
+            let _injection = Injection::new([
+                ("waitpid", Ok(0)),
+                ("pidfd", Err(io::Error::from_raw_os_error(errno))),
+            ]);
+            assert_eq!(
+                scheduler
+                    .process_wait(pid, ProcessWaitFlags::default(), &Cancellation::never())
+                    .await
+                    .unwrap_err()
+                    .raw_os_error(),
+                Some(reported)
+            );
+        }
         #[cfg(any(target_os = "macos", target_os = "freebsd"))]
-        let name = "kqueue";
-        let _injection = Injection::new([
-            ("waitpid", Ok(0)),
-            (name, Err(io::ErrorKind::PermissionDenied.into())),
-        ]);
-        assert_eq!(
-            scheduler
-                .process_wait(pid, ProcessWaitFlags::default(), &Cancellation::never())
-                .await
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::PermissionDenied
-        );
-        drop(_injection);
+        {
+            let _injection = Injection::new([
+                ("waitpid", Ok(0)),
+                ("kqueue", Err(io::ErrorKind::PermissionDenied.into())),
+            ]);
+            assert_eq!(
+                scheduler
+                    .process_wait(pid, ProcessWaitFlags::default(), &Cancellation::never())
+                    .await
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::PermissionDenied
+            );
+        }
         let _injection = Injection::new([("waitpid", Ok(0))]);
         REGISTRATION_ERROR.set(Some(io::ErrorKind::OutOfMemory.into()));
         assert_eq!(
