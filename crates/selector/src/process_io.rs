@@ -163,10 +163,13 @@ impl Process {
             }) {
                 // SAFETY: A successful pidfd_open call returns a new descriptor owned by this call.
                 Ok(fd) => Ok(Some(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })),
+                // Running out of descriptors or memory fails the wait. Any other error leaves it to the pool: a kernel
+                // without pidfd_open (ENOSYS), one which cannot make a pidfd for this process, or a seccomp filter
+                // refusing the call with whatever error it was given, such as EPERM in a container runtime's profile.
                 Err(error)
-                    if matches!(
+                    if !matches!(
                         error.raw_os_error(),
-                        Some(libc::ENOSYS | libc::EINVAL | libc::ENODEV | libc::ESRCH)
+                        Some(libc::EMFILE | libc::ENFILE | libc::ENOMEM)
                     ) =>
                 {
                     Ok(None)

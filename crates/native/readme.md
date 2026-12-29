@@ -88,7 +88,7 @@ On Linux, besides the usual epoll, eventfd and thread calls, Native and the read
 
 - **`epoll_pwait2` (Linux 5.11 and later):** workers driven by the readiness selector pass each positive timeout to `epoll_pwait2`. Where the kernel lacks it, or a filter refuses it with any error, such as `ENOSYS` or `EPERM`, that worker waits with `epoll_pwait` instead, its timeouts rounded up to whole milliseconds.
 - **`prctl`:** every Native worker thread, whatever its selector, sets its timer slack to 1 ns with `prctl(PR_SET_TIMERSLACK)` as it starts. A refusal is harmless and leaves the slack the thread inherited.
-- **`pidfd_open` (Linux 5.3 and later):** a blocking wait for one process's exit opens a pidfd, with the readiness selector and with the io_uring selector where its ring lacks `WAITID`. Where the kernel lacks it, or a filter refuses it with `ENOSYS`, `EINVAL`, `ENODEV` or `ESRCH`, the wait uses a thread of the blocking pool instead; any other error, such as `EPERM`, fails the wait.
+- **`pidfd_open` (Linux 5.3 and later):** a blocking wait for one process's exit opens a pidfd, with the readiness selector and with the io_uring selector where its ring lacks `WAITID`. Where the kernel lacks it, or a filter refuses it with any error, such as `ENOSYS` or `EPERM`, the wait uses a thread of the blocking pool instead; only running out of descriptors or memory fails the wait.
 
 ## Releasing
 

@@ -146,18 +146,6 @@ fn notification_selection_and_setup_failures() {
     let process =
         Process::open(std::process::id() as ProcessId, ProcessWaitFlags::default()).unwrap();
     assert!(process.notification().unwrap().is_some());
-    #[cfg(target_os = "linux")]
-    {
-        let _injection =
-            Injection::new([("pidfd", Err(io::Error::from_raw_os_error(libc::ENOSYS)))]);
-        assert!(process.notification().unwrap().is_none());
-        let _injection =
-            Injection::new([("pidfd", Err(io::Error::from_raw_os_error(libc::EPERM)))]);
-        assert_eq!(
-            process.notification().unwrap_err().raw_os_error(),
-            Some(libc::EPERM)
-        );
-    }
     #[cfg(any(target_os = "macos", target_os = "freebsd"))]
     {
         for name in ["kqueue", "cloexec", "kevent"] {
@@ -171,6 +159,36 @@ fn notification_selection_and_setup_failures() {
         let _injection =
             Injection::new([("kevent", Err(io::Error::from_raw_os_error(libc::ESRCH)))]);
         assert!(process.notification().unwrap().is_none());
+    }
+}
+
+// A seccomp filter refuses `pidfd_open` with whatever error it was given: `EPERM` in some container runtimes' profiles,
+// `ENOSYS` in others, any in systemd's `SystemCallErrorNumber=`. Like a kernel without it, the wait then falls back to
+// the pool. Only running out of descriptors or memory fails it.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_refused_pidfd_falls_back_to_the_pool_and_exhaustion_fails() {
+    let process =
+        Process::open(std::process::id() as ProcessId, ProcessWaitFlags::default()).unwrap();
+    for errno in [
+        libc::ENOSYS,
+        libc::EPERM,
+        libc::EACCES,
+        libc::EINVAL,
+        libc::ENODEV,
+        libc::ESRCH,
+        libc::EIO,
+        libc::EOPNOTSUPP,
+    ] {
+        let _injection = Injection::new([("pidfd", Err(io::Error::from_raw_os_error(errno)))]);
+        assert!(process.notification().unwrap().is_none(), "errno {errno}");
+    }
+    for errno in [libc::EMFILE, libc::ENFILE, libc::ENOMEM] {
+        let _injection = Injection::new([("pidfd", Err(io::Error::from_raw_os_error(errno)))]);
+        assert_eq!(
+            process.notification().unwrap_err().raw_os_error(),
+            Some(errno)
+        );
     }
 }
 
@@ -203,6 +221,7 @@ pub(super) fn windows_injected(name: &'static str) -> Option<u32> {
         }
     })
 }
+
 #[cfg(windows)]
 #[test]
 fn windows_wait_and_exit_code_failures_are_reported() {
