@@ -23,9 +23,11 @@ const LISTED: usize = 8;
 const BUSY: usize = ARMED | REPLACING | WAKING;
 // Notifications advance the generation, by which the slot's waiter tells
 // that one has completed its wait. It wraps after 2^60 notifications, or 2^28
-// with 32-bit words, as the readiness word's generation does: a waiter could
-// mistake a later generation for its own only if, woken, it went that many
-// notifications of its direction without being polled or dropped.
+// with 32-bit words: a slot listener kept after its wait completed, through
+// that many notifications, would then take a later generation for its own.
+// So a waiter replacing or abandoning the slot also requires the slot to be
+// armed and free, as it always is for its own unwrapped generation, and a
+// wrap can at worst lose that listener's wake, never share the slot.
 const GENERATION: usize = 16;
 const GENERATION_MASK: usize = !(GENERATION - 1);
 
@@ -152,8 +154,9 @@ impl Notification {
     // Whether the slot holds a waker which wakes the same task as `waker`. Its
     // armed waiter alone writes it, so only that waiter's answer is stable.
     // Equal data and vtable are taken to wake the same task, as `will_wake`
-    // and tokio take them: a waiter whose wake went to an equal waker of
-    // another's is woken all the same.
+    // and tokio take them. Another waiter's equal waker can be read here only
+    // while that waiter is armed: if it is this one's task, its claim came
+    // before this poll, which then observes the notification it awaited.
     fn holds(&self, waker: &Waker) -> bool {
         self.slot_data.load(Ordering::Relaxed) == waker.data().cast_mut()
             && ptr::eq(self.slot_vtable.load(Ordering::Relaxed), waker.vtable())
@@ -286,7 +289,10 @@ impl Listener<'_> {
         let replacing = self.notification.state.fetch_update(
             Ordering::AcqRel,
             Ordering::Acquire,
-            |state| (state & GENERATION_MASK == generation).then_some(state | REPLACING),
+            |state| {
+                (state & GENERATION_MASK == generation && state & BUSY == ARMED)
+                    .then_some(state | REPLACING)
+            },
         );
         if replacing.is_ok() {
             self.replace(generation, replacement)
@@ -385,7 +391,7 @@ impl Drop for Listener<'_> {
                     Ordering::AcqRel,
                     Ordering::Acquire,
                     |state| {
-                        (state & GENERATION_MASK == generation)
+                        (state & GENERATION_MASK == generation && state & BUSY == ARMED)
                             .then_some((state & !ARMED) | REPLACING)
                     },
                 );

@@ -354,6 +354,8 @@ fn lazy_registration_checks_readiness_and_closure_after_waker_clone() {
         let (group, _drivers) = create(1, Cancellation::new()).unwrap();
         let Some(group) = group else { return };
         let direction = Arc::new(Direction::new());
+        // The hook serves only as a waker whose clone runs a callback; its own
+        // notification is unrelated to the direction's.
         let hook = Hook::new(&Arc::new(Notification::new()));
         let publish = Arc::clone(&direction);
         let owner = Arc::clone(&group);

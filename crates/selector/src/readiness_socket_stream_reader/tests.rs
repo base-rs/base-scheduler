@@ -1022,7 +1022,8 @@ fn a_finished_task_s_waker_is_released_while_its_socket_stays_open() {
         drop(reading);
         drop(reader);
         drop(waker);
-        // A spurious would-block can wake a completed read more than once.
+        // A spurious edge, whose receive would block, can wake the read again
+        // before it completes.
         let wakes = task.0.load(Ordering::Relaxed);
         assert!(if abandoned { wakes == 0 } else { wakes >= 1 });
         let released = Arc::downgrade(&task);

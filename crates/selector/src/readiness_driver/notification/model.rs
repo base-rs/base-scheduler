@@ -302,8 +302,8 @@ fn two_notifications_at_once_wake_the_slot_s_waiter_once() {
 // once, by whichever waker the notifications found armed, or observes them.
 #[test]
 fn two_notifications_racing_a_replacement_lose_no_wake() {
-    // Three threads: the bound keeps the model to a second, rather than
-    // more than a minute unbounded, which also passes.
+    // Three threads: the bound keeps the model to a second. Unbounded, it
+    // took 79 s once, and passed.
     let mut builder = loom::model::Builder::new();
     builder.preemption_bound = Some(3);
     builder.check(|| {
