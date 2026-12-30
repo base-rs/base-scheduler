@@ -53,11 +53,13 @@ impl Waits {
     }
 }
 
-// The listed waits, oldest first.
+// The listed waits, oldest first: in the order they were first listed.
 #[derive(Default)]
 struct List {
     head: Option<NonNull<UnsafeCell<Node>>>,
     tail: Option<NonNull<UnsafeCell<Node>>>,
+    // The sequence of the next wait listed at the back.
+    next: u64,
 }
 
 // SAFETY: The list's pointers are followed only while holding its lock, and
@@ -74,38 +76,56 @@ struct Node {
     waker: Option<Waker>,
     // Set by the notification that took the node off its list.
     notified: bool,
+    // When the wait was first listed, which orders the list.
+    sequence: u64,
 }
 
 impl List {
     // SAFETY: `node` must be alive and off every list, and the lock held.
     unsafe fn push(&mut self, node: NonNull<UnsafeCell<Node>>, place: Place) {
-        // SAFETY: As the caller promises.
+        // SAFETY: As the caller promises; listed nodes are alive.
         unsafe {
-            match place {
+            let next = match place {
                 Place::Back => {
-                    let tail = self.tail;
-                    node.as_ref().with_mut(|node| {
-                        (*node).previous = tail;
-                        (*node).next = None;
-                    });
-                    match tail {
-                        Some(tail) => tail.as_ref().with_mut(|tail| (*tail).next = Some(node)),
-                        None => self.head = Some(node),
-                    }
-                    self.tail = Some(node);
+                    node.as_ref().with_mut(|node| (*node).sequence = self.next);
+                    self.next += 1;
+                    None
                 }
-                Place::Front => {
-                    let head = self.head;
-                    node.as_ref().with_mut(|node| {
-                        (*node).previous = None;
-                        (*node).next = head;
-                    });
-                    match head {
-                        Some(head) => head.as_ref().with_mut(|head| (*head).previous = Some(node)),
-                        None => self.tail = Some(node),
+                // Ahead of the first wait listed after it. The walk passes only
+                // the woken waits older than this one that listed again.
+                Place::Turn => {
+                    let sequence = node.as_ref().with(|node| (*node).sequence);
+                    let mut next = self.head;
+                    while let Some(after) = next {
+                        let (after_sequence, after_next) = after
+                            .as_ref()
+                            .with(|after| ((*after).sequence, (*after).next));
+                        if after_sequence > sequence {
+                            break;
+                        }
+                        next = after_next;
                     }
-                    self.head = Some(node);
+                    next
                 }
+            };
+            // Link the node in before `next`, or at the tail.
+            let previous = match next {
+                Some(next) => next.as_ref().with(|next| (*next).previous),
+                None => self.tail,
+            };
+            node.as_ref().with_mut(|node| {
+                (*node).previous = previous;
+                (*node).next = next;
+            });
+            match previous {
+                Some(previous) => previous
+                    .as_ref()
+                    .with_mut(|previous| (*previous).next = Some(node)),
+                None => self.head = Some(node),
+            }
+            match next {
+                Some(next) => next.as_ref().with_mut(|next| (*next).previous = Some(node)),
+                None => self.tail = Some(node),
             }
         }
     }
@@ -245,11 +265,12 @@ unsafe impl Send for Wait<'_> {}
 // Where a wait goes on its list.
 #[derive(Clone, Copy)]
 pub(super) enum Place {
-    // Behind every wait listed before it.
+    // Behind every wait listed before it: a wait listed for the first time.
     Back,
-    // Ahead of them: a wait whose turn came and went, as a woken wait for room
-    // that a send that had not waited took.
-    Front,
+    // In its turn, ahead of every wait first listed after it: a wait listed
+    // again, as a woken wait for room whose slot a send that had not waited
+    // took.
+    Turn,
 }
 
 // What listing a wait found.
@@ -271,6 +292,7 @@ impl<'a> Wait<'a> {
                 next: None,
                 waker: None,
                 notified: false,
+                sequence: 0,
             }),
             linked: false,
             _pinned: PhantomPinned,

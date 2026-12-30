@@ -60,9 +60,15 @@ pub struct Options {
 pub struct Cpus(pub Vec<usize>);
 
 impl Cpus {
-    /// The CPU for thread `thread`, the consumer's being 0, if pinned.
+    /// The CPU for thread `thread`, if pinned: the first for the consumer, thread 0, and the rest in turn for the
+    /// producers, or the first for them too if it is the only one.
     pub fn for_thread(&self, thread: usize) -> Option<usize> {
-        (!self.0.is_empty()).then(|| self.0[thread % self.0.len()])
+        match self.0.as_slice() {
+            [] => None,
+            [only] => Some(*only),
+            [consumer, ..] if thread == 0 => Some(*consumer),
+            [_, producers @ ..] => Some(producers[(thread - 1) % producers.len()]),
+        }
     }
 }
 

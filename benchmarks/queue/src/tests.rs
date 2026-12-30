@@ -189,18 +189,19 @@ fn options_have_defaults_and_reject_what_does_not_apply() {
             "producers": 1, "work": 0, "cpus": [],
         })
     );
-    let cpus = Cpus(vec![2, 3]);
-    assert_eq!(
-        (0..3)
-            .map(|thread| cpus.for_thread(thread))
-            .collect::<Vec<_>>(),
-        [Some(2), Some(3), Some(2)]
-    );
+    // The consumer on the first, the producers on the rest in turn, or all on the only one.
+    let on = |cpus: &[usize]| {
+        (0..4)
+            .map(|thread| Cpus(cpus.to_vec()).for_thread(thread).unwrap())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(on(&[1, 2, 3]), [1, 2, 3, 2]);
+    assert_eq!(on(&[5]), [5, 5, 5, 5]);
     assert_eq!(defaults.cpus.for_thread(0), None);
     #[cfg(target_os = "linux")]
     {
         let pinned = options(&["--cpus", "2,3"]);
-        assert_eq!(pinned.cpus, cpus);
+        assert_eq!(pinned.cpus, Cpus(vec![2, 3]));
         assert_eq!(pinned.parameters()["cpus"], serde_json::json!([2, 3]));
     }
     assert_eq!(options(&["--workload", "producers"]).producers, 4);

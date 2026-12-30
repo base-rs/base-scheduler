@@ -598,7 +598,7 @@ fn a_woken_send_whose_room_is_taken_keeps_its_place() {
 }
 
 #[test]
-fn a_wait_leaves_from_behind_another_and_rejoins_an_empty_list_at_the_front() {
+fn a_wait_leaves_from_behind_another_and_rejoins_an_empty_list() {
     let (sender, mut receiver) = bounded_queue(1);
     sender.try_send(0).unwrap();
     let first = Hooks::new();
@@ -608,7 +608,7 @@ fn a_wait_leaves_from_behind_another_and_rejoins_an_empty_list_at_the_front() {
     let mut behind = Box::pin(sender.send(2, &never));
     assert!(poll_send(oldest.as_mut(), &first.waker()).is_pending());
     assert!(poll_send(behind.as_mut(), &second.waker()).is_pending());
-    // Dropped while listed behind the oldest, it unlinks itself from between.
+    // Dropped while listed behind the oldest, it unlinks itself as the tail.
     drop(behind);
     assert_eq!(received(&mut receiver), [0]);
     assert_eq!((first.wakes(), second.wakes()), (1, 0));
@@ -623,6 +623,80 @@ fn a_wait_leaves_from_behind_another_and_rejoins_an_empty_list_at_the_front() {
     );
     assert!(!receiver.shared.control().registry.is_room_awaited());
     assert_eq!(received(&mut receiver), [1]);
+}
+
+#[test]
+fn a_wait_listed_after_one_that_rejoined_an_empty_list_waits_behind_it() {
+    let (sender, mut receiver) = bounded_queue(1);
+    sender.try_send(0).unwrap();
+    let first = Hooks::new();
+    let second = Hooks::new();
+    let never = Cancellation::never();
+    let mut oldest = pin!(sender.send(1, &never));
+    assert!(poll_send(oldest.as_mut(), &first.waker()).is_pending());
+    assert_eq!(received(&mut receiver), [0]);
+    sender.try_send(3).unwrap();
+    // Alone on the list again, and then a send listed behind it.
+    assert!(poll_send(oldest.as_mut(), &first.waker()).is_pending());
+    let mut behind = pin!(sender.send(2, &never));
+    assert!(poll_send(behind.as_mut(), &second.waker()).is_pending());
+    assert_eq!(received(&mut receiver), [3]);
+    assert_eq!((first.wakes(), second.wakes()), (2, 0));
+    assert_eq!(
+        poll_send(oldest.as_mut(), &first.waker()),
+        Poll::Ready(Ok(()))
+    );
+    assert_eq!(received(&mut receiver), [1]);
+    assert_eq!(second.wakes(), 1);
+    assert_eq!(
+        poll_send(behind.as_mut(), &second.waker()),
+        Poll::Ready(Ok(()))
+    );
+    assert_eq!(received(&mut receiver), [2]);
+}
+
+#[test]
+fn woken_sends_whose_room_is_taken_keep_their_order() {
+    // The younger listing itself again first, and then the oldest.
+    for younger_first in [true, false] {
+        let (sender, mut receiver) = bounded_queue(2);
+        sender.try_send(0).unwrap();
+        sender.try_send(0).unwrap();
+        let first = Hooks::new();
+        let second = Hooks::new();
+        let never = Cancellation::never();
+        let mut oldest = pin!(sender.send(1, &never));
+        let mut behind = pin!(sender.send(2, &never));
+        assert!(poll_send(oldest.as_mut(), &first.waker()).is_pending());
+        assert!(poll_send(behind.as_mut(), &second.waker()).is_pending());
+        // One drain wakes both, and two sends that had not waited take both
+        // slots before either runs.
+        assert_eq!(received(&mut receiver), [0, 0]);
+        assert_eq!((first.wakes(), second.wakes()), (1, 1));
+        sender.try_send(3).unwrap();
+        sender.try_send(4).unwrap();
+        if younger_first {
+            assert!(poll_send(behind.as_mut(), &second.waker()).is_pending());
+        }
+        assert!(poll_send(oldest.as_mut(), &first.waker()).is_pending());
+        if !younger_first {
+            assert!(poll_send(behind.as_mut(), &second.waker()).is_pending());
+        }
+        // A slot at a time, the oldest first.
+        assert_eq!(receiver.try_receive(1, drop), 1);
+        assert_eq!((first.wakes(), second.wakes()), (2, 1), "{younger_first}");
+        assert_eq!(
+            poll_send(oldest.as_mut(), &first.waker()),
+            Poll::Ready(Ok(()))
+        );
+        assert_eq!(receiver.try_receive(1, drop), 1);
+        assert_eq!((first.wakes(), second.wakes()), (2, 2), "{younger_first}");
+        assert_eq!(
+            poll_send(behind.as_mut(), &second.waker()),
+            Poll::Ready(Ok(()))
+        );
+        assert_eq!(received(&mut receiver), [1, 2]);
+    }
 }
 
 #[test]

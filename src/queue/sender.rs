@@ -54,9 +54,9 @@ impl<T> QueueSender<T> {
     /// queue never fills still gives way; a send that waits gives the unit back, and spends none once woken and queued.
     ///
     /// Sends waiting for room wait without allocating, and are woken oldest first as the receiver frees slots. A send
-    /// that has not waited may take a slot freed for a woken one, which then keeps its place at the front, to be woken
-    /// first again: the order holds among waiting sends, not between them and new ones. Pre-cancellation returns the
-    /// value without queuing it; dropping the future before it completes drops the value unqueued.
+    /// that has not waited may take a slot freed for a woken one, which then keeps its place, ahead of every send that
+    /// began waiting after it: the order holds among waiting sends, not between them and new ones. Pre-cancellation
+    /// returns the value without queuing it; dropping the future before it completes drops the value unqueued.
     ///
     /// ```
     /// use base_scheduler::{Cancellation, bounded_queue};
@@ -92,9 +92,9 @@ impl<T> QueueSender<T> {
         let mut value = Some(value);
         let mut wait = pin!(Wait::new(&self.shared.control().registry, Kind::Room));
         let mut cancelled = pin!(cancellation.cancelled());
-        // Where the wait goes on the list: at the back the first time, and at
-        // the front once a drain has woken it, so that a wait whose room a
-        // send that had not waited took keeps its place.
+        // Where the wait goes on the list: at the back the first time, and in
+        // its turn once a drain has woken it, so that a wait whose room a send
+        // that had not waited took keeps its place.
         let mut place = Place::Back;
         poll_fn(|context| {
             if cancelled.as_mut().poll(context).is_ready() {
@@ -114,7 +114,7 @@ impl<T> QueueSender<T> {
             if wait.as_mut().list(context, place) == Listed::Closed {
                 return Poll::Ready(Err(QueueSendError::Closed(take(&mut value))));
             }
-            place = Place::Front;
+            place = Place::Turn;
             // Listed: look again, so that either this finds the room or the
             // drain that makes it finds the wait listed. A receiver that went
             // meanwhile wakes the wait, which then finds it gone.

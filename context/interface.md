@@ -258,7 +258,7 @@ Dropping an ordinary clock wait releases its registration. Reusable timer waits 
 | Method | Arguments → result | Semantics |
 | --- | --- | --- |
 | `QueueSender::try_send` | `(value) → Result<(), QueueTrySendError<T>>` synchronously | Queue the value at once, or return it as `Full` or, once the receiver is gone, `Closed`. |
-| `send` | `(value, C) → Result<(), QueueSendError<T>>` | Wait for room and queue the value. Waiting sends are woken oldest first; a send that has not waited may take a slot freed for a woken one, which keeps its place at the front. Returns it as `Closed` once the receiver is gone, or `Cancelled`; a pre-cancelled send queues nothing even with room. Dropping a waiting send drops its value, and passes on room it was woken for. |
+| `send` | `(value, C) → Result<(), QueueSendError<T>>` | Wait for room and queue the value. Waiting sends are woken oldest first; a send that has not waited may take a slot freed for a woken one, which keeps its place, ahead of every send that began waiting after it. Returns it as `Closed` once the receiver is gone, or `Cancelled`; a pre-cancelled send queues nothing even with room. Dropping a waiting send drops its value, and passes on room it was woken for. |
 | `is_closed`, `closed` | `() → bool` / `() → ()` asynchronously | Whether, or once, the receiver is gone. |
 | `clone` | `() → QueueSender<T>` | Another sender. The queue ends once every sender is dropped. `QueueSender` is `Send + Sync` for `T: Send`. |
 | `QueueReceiver::try_receive` | `(count_limit, into: FnMut(T)) → usize` synchronously | Move up to `count_limit` ready values into `into`, in order, returning how many. |
