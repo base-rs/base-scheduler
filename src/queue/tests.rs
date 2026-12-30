@@ -598,6 +598,34 @@ fn a_woken_send_whose_room_is_taken_keeps_its_place() {
 }
 
 #[test]
+fn a_wait_leaves_from_behind_another_and_rejoins_an_empty_list_at_the_front() {
+    let (sender, mut receiver) = bounded_queue(1);
+    sender.try_send(0).unwrap();
+    let first = Hooks::new();
+    let second = Hooks::new();
+    let never = Cancellation::never();
+    let mut oldest = pin!(sender.send(1, &never));
+    let mut behind = Box::pin(sender.send(2, &never));
+    assert!(poll_send(oldest.as_mut(), &first.waker()).is_pending());
+    assert!(poll_send(behind.as_mut(), &second.waker()).is_pending());
+    // Dropped while listed behind the oldest, it unlinks itself from between.
+    drop(behind);
+    assert_eq!(received(&mut receiver), [0]);
+    assert_eq!((first.wakes(), second.wakes()), (1, 0));
+    // Woken, its room taken, and listed again on its own.
+    sender.try_send(3).unwrap();
+    assert!(poll_send(oldest.as_mut(), &first.waker()).is_pending());
+    assert_eq!(received(&mut receiver), [3]);
+    assert_eq!(first.wakes(), 2);
+    assert_eq!(
+        poll_send(oldest.as_mut(), &first.waker()),
+        Poll::Ready(Ok(()))
+    );
+    assert!(!receiver.shared.control().registry.is_room_awaited());
+    assert_eq!(received(&mut receiver), [1]);
+}
+
+#[test]
 fn a_notified_send_dropped_unsent_passes_the_room_on() {
     let (sender, mut receiver) = bounded_queue(1);
     sender.try_send(0).unwrap();
