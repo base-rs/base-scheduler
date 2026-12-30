@@ -24,6 +24,13 @@ macro_rules! budget_stream_tests {
             pooled_stream_reads_give_way_when_the_budget_is_spent => |scheduler, sender, receiver| {
                 $crate::budget::pooled_stream_read(scheduler, sender, receiver).await;
             },
+            fresh_reads_that_would_block_park => |scheduler, sender, receiver| {
+                let _ = sender;
+                $crate::budget::fresh_reads_that_would_block(scheduler, receiver).await;
+            },
+            fresh_peeks_that_would_block_park => |scheduler, sender, receiver| {
+                $crate::budget::fresh_peeks_that_would_block(scheduler, sender, receiver).await;
+            },
         }
     };
 }
@@ -65,6 +72,10 @@ macro_rules! budget_datagram_tests {
             },
             pooled_packet_reads_give_way_when_the_budget_is_spent => |scheduler, sender, receiver| {
                 $crate::budget::pooled_packet_read(scheduler, sender, receiver).await;
+            },
+            fresh_packet_reads_that_would_block_park => |scheduler, sender, receiver| {
+                let _ = sender;
+                $crate::budget::fresh_packet_reads_that_would_block(scheduler, receiver).await;
             },
 
         }

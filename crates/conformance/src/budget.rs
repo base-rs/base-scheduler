@@ -218,6 +218,46 @@ pub async fn pooled_stream_read<S: SocketTestScheduler>(
     writer.close().await.unwrap();
 }
 
+/// Fresh reads in each poll: more than the 128 units of Native's and Tokio's budgets.
+const FRESH_READ_COUNT: usize = 200;
+
+/// A parked task is polled once, then again when its timer fires; one that wakes itself is polled thousands of times
+/// in the same 100 ms.
+const PARKED_POLL_LIMIT: usize = 8;
+
+/// 1-byte reads of a quiet stream, each fresh and dropped after its first poll, more of them in each poll of the task
+/// than its budget has units, as an adapter that builds a new read on every poll makes. Each would block, so none may
+/// keep a unit: the task parks until its timer fires, rather than being refused and waking itself.
+pub async fn fresh_reads_that_would_block<S: SocketTestScheduler + Clock>(
+    scheduler: &S,
+    receiver: &S::Socket,
+) {
+    let never = Cancellation::never();
+    let mut reader = scheduler.socket_stream_reader(receiver).unwrap();
+    let mut timer = pin!(scheduler.sleep(Duration::from_millis(100), &never));
+    let mut polls = 0;
+    poll_fn(|context| {
+        polls += 1;
+        for _ in 0..FRESH_READ_COUNT {
+            let mut byte = [0u8; 1];
+            assert!(
+                pin!(reader.read_into(&mut byte, &never))
+                    .poll(context)
+                    .is_pending(),
+                "a read of a quiet stream completed"
+            );
+        }
+        timer.as_mut().poll(context)
+    })
+    .await
+    .unwrap();
+    assert!(
+        polls <= PARKED_POLL_LIMIT,
+        "{polls} polls in 100 ms of {FRESH_READ_COUNT} fresh reads each that would block; expected the task to park"
+    );
+    reader.close().await.unwrap();
+}
+
 /// Already-due sleeps.
 pub async fn due_sleeps<S: Clock>(scheduler: &S) {
     let never = Cancellation::never();
@@ -429,6 +469,84 @@ pub async fn closed_batch_reads<
     gave_way(
         count,
         "batch reads of a datagram socket whose reads are shut down",
+    );
+    reader.close().await.unwrap();
+}
+
+/// Fresh 1-byte peeks of a quiet stream, by a reader that has not waited and then by
+/// one whose read waited, more in each poll than the budget has units: each would block, so the task parks.
+pub async fn fresh_peeks_that_would_block<S: SocketTestScheduler + Clock>(
+    scheduler: &S,
+    sender: &S::Socket,
+    receiver: &S::Socket,
+) {
+    let never = Cancellation::never();
+    let mut writer = scheduler.socket_stream_writer(sender).unwrap();
+    let mut reader = scheduler.socket_stream_reader(receiver).unwrap();
+    for waited in [false, true] {
+        if waited {
+            let mut byte = [0u8; 1];
+            {
+                let mut reading = pin!(reader.read_into(&mut byte, &never));
+                assert!(poll_once(reading.as_mut()).await.is_none());
+                writer.write(&[1], &never).await.unwrap();
+                assert_eq!(reading.await.unwrap(), 1);
+            }
+        }
+        let mut timer = pin!(scheduler.sleep(Duration::from_millis(100), &never));
+        let mut polls = 0;
+        poll_fn(|context| {
+            polls += 1;
+            for _ in 0..FRESH_READ_COUNT {
+                let mut byte = [0u8; 1];
+                assert!(
+                    pin!(reader.read_into_with_flags(&mut byte, PEEK, &never))
+                        .poll(context)
+                        .is_pending(),
+                    "a peek of a quiet stream completed"
+                );
+            }
+            timer.as_mut().poll(context)
+        })
+        .await
+        .unwrap();
+        assert!(
+            polls <= PARKED_POLL_LIMIT,
+            "{polls} polls in 100 ms of {FRESH_READ_COUNT} fresh peeks each that would block (waited before: {waited})"
+        );
+    }
+    reader.close().await.unwrap();
+    writer.close().await.unwrap();
+}
+
+/// Fresh 1-byte reads of a quiet datagram socket, more in each poll than the budget has
+/// units: each would block, so the task parks.
+pub async fn fresh_packet_reads_that_would_block<S: SocketTestScheduler + Clock>(
+    scheduler: &S,
+    receiver: &S::Socket,
+) {
+    let never = Cancellation::never();
+    let mut reader = scheduler.socket_packet_reader(receiver).unwrap();
+    let mut timer = pin!(scheduler.sleep(Duration::from_millis(100), &never));
+    let mut polls = 0;
+    poll_fn(|context| {
+        polls += 1;
+        for _ in 0..FRESH_READ_COUNT {
+            let mut byte = [0u8; 1];
+            assert!(
+                pin!(reader.read_into(&mut byte, &never))
+                    .poll(context)
+                    .is_pending(),
+                "a read of a quiet datagram socket completed"
+            );
+        }
+        timer.as_mut().poll(context)
+    })
+    .await
+    .unwrap();
+    assert!(
+        polls <= PARKED_POLL_LIMIT,
+        "{polls} polls in 100 ms of {FRESH_READ_COUNT} fresh packet reads each that would block"
     );
     reader.close().await.unwrap();
 }

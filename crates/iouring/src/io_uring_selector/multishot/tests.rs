@@ -994,3 +994,39 @@ fn a_completion_batch_preserves_every_queued_datagram() {
     block_on(selector.socket_close(socket)).unwrap();
     drain(&selector, &mut driver);
 }
+
+#[test]
+fn receives_that_wait_give_their_units_back() {
+    let (selector, mut driver) = pair(2);
+    let socket = block_on(async {
+        let never = Cancellation::never();
+        let socket = selector
+            .socket_open(SocketDomain::Ipv4, SocketType::Datagram, None, &never)
+            .await
+            .unwrap();
+        selector
+            .socket_bind(&socket, "127.0.0.1:0".parse().unwrap(), &never)
+            .await
+            .unwrap();
+        socket
+    });
+    let mut receiving = receiver(&selector, &socket, 4, 4);
+    let never = Cancellation::never();
+    let mut context = Context::from_waker(std::task::Waker::noop());
+    let remaining = base_scheduler::budget::budget(|| {
+        // More receives of an empty queue than a budget has units, each waiting: none keeps its unit.
+        for _ in 0..=base_scheduler::budget::BUDGET_COUNT {
+            assert!(
+                pin!(receiving.receive(&never))
+                    .poll(&mut context)
+                    .is_pending()
+            );
+        }
+        pin!(std::future::poll_fn(base_scheduler::budget::poll_proceed))
+            .poll(&mut context)
+            .is_ready()
+    });
+    assert!(remaining, "receives that waited kept their units");
+    drive(&mut driver, receiving.close()).unwrap();
+    drain(&selector, &mut driver);
+}
