@@ -109,8 +109,14 @@ fn the_command_writes_one_record_or_an_error() {
             .collect::<Vec<_>>()
     };
     let (mut out, mut errors) = (Vec::new(), Vec::new());
+    // Measured with a test source of resource usage, which every platform has.
     assert_eq!(
-        command(arguments(&["--messages", "64"]), &mut out, &mut errors),
+        command_with(
+            arguments(&["--messages", "64"]),
+            TestSource::default(),
+            &mut out,
+            &mut errors
+        ),
         ExitCode::SUCCESS
     );
     let record: serde_json::Value = serde_json::from_slice(&out).unwrap();
