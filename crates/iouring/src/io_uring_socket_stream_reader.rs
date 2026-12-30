@@ -323,10 +323,12 @@ impl<const SUPPORT_OOB: bool> SocketStreamReader for IoUringSocketStreamReader<'
             Ok(buffers) => buffers,
             Err((error, buffers)) => return (Err(error), buffers),
         };
+        // An owned read whose waits use the monitor consumes its notifications and may leave input queued, so the next borrowed receive tries the socket before trusting readiness, even if this read is dropped.
+        self.probe = true;
         let (result, buffers) = self
             .scheduler
             .socket_recvmsg(
-                self.monitor.socket(),
+                &self.monitor,
                 buffers,
                 flags,
                 crate::retained_socket::Receive::Stream,
@@ -355,10 +357,12 @@ impl<const SUPPORT_OOB: bool> SocketStreamReader for IoUringSocketStreamReader<'
             Ok(buffer) => buffer,
             Err((error, buffer)) => return (Err(error), buffer),
         };
+        // As in `read_owned_vectored`.
+        self.probe = true;
         let (result, buffer) = self
             .owned
             .get_or_insert_with(Default::default)
-            .read(self.scheduler, self.monitor.socket(), buffer, cancellation)
+            .read(self.scheduler, &self.monitor, buffer, cancellation)
             .await;
         if matches!(result, Ok(0)) {
             self.eof = true;

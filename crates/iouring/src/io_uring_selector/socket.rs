@@ -16,6 +16,11 @@ pub(super) trait WouldBlock<T> {
     fn begin(&self) -> Self::State;
     /// A result to complete with instead of waiting, or `None` to wait.
     fn complete(&self, state: &mut Self::State, socket: &impl SocketSource) -> Option<T>;
+    /// Whether the operation attempts again at once rather than wait on its handle's monitor, whose persistent poll reports each event once; `first` tells whether this `WouldBlock` was the operation's first. A one-shot poll needs no such attempt, since it reports a lasting condition, such as a read shutdown, at once.
+    #[inline(always)]
+    fn again(&self, _state: &Self::State, _first: bool) -> bool {
+        false
+    }
 }
 
 /// Every `WouldBlock` completion waits for readiness.
@@ -53,22 +58,31 @@ where
     let mut wait = false;
     loop {
         if wait {
+            let first = state.is_none();
+            if !first {
+                super::readiness::confirm(selector, socket);
+            }
             let state = state.get_or_insert_with(|| would_block.begin());
             if let Some(result) = would_block.complete(state, socket) {
                 return (Ok(result), buffers);
             }
-            let (result, returned) = selector
-                .wait_ready_owned(
-                    Arc::clone(controller),
-                    socket,
-                    buffers,
-                    interest,
-                    cancellation,
-                )
-                .await;
-            buffers = returned;
-            if let Err(error) = result {
-                return (Err(error.into()), buffers);
+            // A probe may want its next attempt at once where the handle's monitor, which reports each event once, serves the wait.
+            if !would_block.again(state, first)
+                || super::readiness::persistent_monitor(selector, socket).is_none()
+            {
+                let (result, returned) = selector
+                    .wait_ready_owned(
+                        Arc::clone(controller),
+                        socket,
+                        buffers,
+                        interest,
+                        cancellation,
+                    )
+                    .await;
+                buffers = returned;
+                if let Err(error) = result {
+                    return (Err(error.into()), buffers);
+                }
             }
         }
         if let Err(error) = cancellation.check() {
@@ -104,7 +118,7 @@ impl IoUringSelector {
             |buffer| {
                 self.operation(
                     Arc::clone(&controller),
-                    retain_socket(socket),
+                    retain_socket(socket.attempts()),
                     buffer,
                     false,
                     |buffer| buffer.as_mut().as_mut_ptr(),
@@ -123,7 +137,7 @@ impl IoUringSelector {
 impl IoUringSelector {
     pub(crate) async fn socket_write_owned<B: IoBuf>(
         &self,
-        socket: &RegisteredSocket,
+        socket: &impl crate::retained_socket::RegisteredSource,
         buffer: B,
         operations: &mut crate::operation_state::OperationState,
         cancellation: &Cancellation,
@@ -139,7 +153,11 @@ impl IoUringSelector {
         }
         // A ready socket can finish synchronously without publishing a request. No access to the owned buffer survives this nonblocking syscall.
         match syscall("socket-write", || {
-            crate::retained_socket::send(socket, buffer.as_ref(), SocketSendFlags::default())
+            crate::retained_socket::send(
+                socket.registered(),
+                buffer.as_ref(),
+                SocketSendFlags::default(),
+            )
         }) {
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
@@ -159,7 +177,7 @@ impl IoUringSelector {
             |buffer| {
                 self.operation(
                     Arc::clone(&controller),
-                    retain_socket(socket),
+                    retain_socket(socket.attempts()),
                     buffer,
                     true,
                     |buffer| buffer.as_ref().as_ptr().cast_mut(),

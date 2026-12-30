@@ -34,6 +34,12 @@ impl<'a> IoUringSocketPacketWriter<'a> {
             closing: false,
         })
     }
+
+    /// The writer's writable monitor, for tests.
+    #[cfg(test)]
+    pub(crate) fn monitor(&self) -> &MonitorStorage {
+        &self.monitor
+    }
 }
 
 impl SocketPacketWriter for IoUringSocketPacketWriter<'_> {
@@ -118,7 +124,7 @@ impl SocketPacketWriter for IoUringSocketPacketWriter<'_> {
         let (result, message) = self
             .scheduler
             .socket_sendmsg(
-                self.monitor.socket(),
+                &self.monitor,
                 crate::SocketMessage { buffers, address },
                 flags,
                 crate::retained_socket::Transfer::Packet,

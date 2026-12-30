@@ -35,6 +35,12 @@ impl<'a, B: IoBuf> IoUringSocketStreamWriter<'a, B> {
         })
     }
 
+    /// The writer's writable monitor, for tests.
+    #[cfg(test)]
+    pub(crate) fn monitor(&self) -> &MonitorStorage {
+        &self.monitor
+    }
+
     fn check_closed(&self) -> OperationResult<()> {
         if self.closed {
             Err(io::Error::new(io::ErrorKind::BrokenPipe, "stream writer is closed").into())
@@ -161,7 +167,7 @@ impl<B: IoBuf> SocketStreamWriter for IoUringSocketStreamWriter<'_, B> {
         let (result, message) = self
             .scheduler
             .socket_sendmsg(
-                self.monitor.socket(),
+                &self.monitor,
                 crate::SocketMessage {
                     buffers,
                     address: None,
@@ -191,12 +197,7 @@ impl<B: IoBuf> SocketStreamWriter for IoUringSocketStreamWriter<'_, B> {
             return (Err(error.into()), buffer);
         }
         self.scheduler
-            .socket_write_owned(
-                self.monitor.socket(),
-                buffer,
-                &mut self.operations,
-                cancellation,
-            )
+            .socket_write_owned(&self.monitor, buffer, &mut self.operations, cancellation)
             .await
     }
     async fn shutdown_write(&mut self, cancellation: &Cancellation) -> OperationResult<()> {

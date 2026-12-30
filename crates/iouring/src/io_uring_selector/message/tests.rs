@@ -1,7 +1,7 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-use super::super::tests::{drain, drive, pair};
+use super::super::tests::{drain, drive, pair, set_option};
 use super::*;
 use crate::SocketMessage;
 use futures_lite::future::{block_on, poll_once};
@@ -818,4 +818,159 @@ fn submitted_message_keeps_payload_alive_after_waiter_drop_until_driver_retireme
     assert_eq!(drops.load(Ordering::SeqCst), 0);
     drain(&selector, &mut driver);
     assert_eq!(drops.load(Ordering::SeqCst), 1);
+}
+
+/// A bound datagram socket whose first receive reported the ICMP refusal of a send to a closed port, and whose error queue, under `IP_RECVERR`, still holds that error, so that every poll reports `POLLERR`.
+fn refused(selector: &IoUringSelector, driver: &mut IoUringDriver) -> NativeSocket {
+    let socket = block_on(socket(selector));
+    set_option(&socket, libc::IPPROTO_IP, libc::IP_RECVERR, 1);
+    let closed = std::net::UdpSocket::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    socket2::SockRef::from(&socket)
+        .send_to(b"x", &closed.into())
+        .unwrap();
+    let (refused, _) = receive_packet(selector, driver, &socket);
+    assert_eq!(
+        refused.unwrap_err().kind(),
+        io::ErrorKind::ConnectionRefused
+    );
+    socket
+}
+
+/// An owned receive through `reader`, as packet readers' owned reads are.
+fn receive_owned<'a>(
+    reader: &'a mut impl base_scheduler::SocketPacketReader,
+    never: &'a Cancellation,
+) -> impl Future<Output = (OperationResult<SocketReceiveResult>, [Vec<u8>; 1])> + 'a {
+    reader.read_owned_vectored([vec![0; 4]], SocketReceiveFlags::default(), never)
+}
+
+/// Poll `receive` 64 times with a driver turn after each, asserting that it stays pending.
+fn park<F: Future>(driver: &mut IoUringDriver, mut receive: std::pin::Pin<&mut F>) {
+    for _ in 0..64 {
+        assert!(block_on(poll_once(receive.as_mut())).is_none());
+        driver.turn(Some(std::time::Duration::ZERO)).unwrap();
+    }
+}
+
+/// With Linux 7.0's `EAGAIN` completions, a packet reader's owned receive waiting while the socket's error queue holds an ICMP error kept by `IP_RECVERR`, which keeps `POLLERR` reported, parks on the reader's monitor until a datagram arrives rather than retrying at every poll.
+#[test]
+fn a_packet_receive_waiting_while_the_error_queue_holds_a_message_parks_on_its_reader_s_monitor_until_a_datagram_arrives()
+ {
+    use base_scheduler::SocketPacketReading;
+    let (selector, mut driver) = pair(2);
+    let socket = refused(&selector, &mut driver);
+    let mut reader = selector.socket_packet_reader(&socket).unwrap();
+    // The first attempt, the one after the one-shot poll that found only `POLLERR`, and the one after the monitor's first report.
+    let _receives = RingReceives::new(RingReceive::WouldBlock)
+        .after_empty(4, || panic!("the receive retried while nothing changed"));
+    let never = Cancellation::never();
+    let mut receive = std::pin::pin!(receive_owned(&mut reader, &never));
+    park(&mut driver, receive.as_mut());
+    let address = selector.socket_local_address(&socket).unwrap();
+    std::net::UdpSocket::bind("127.0.0.1:0")
+        .unwrap()
+        .send_to(b"data", address)
+        .unwrap();
+    let (result, buffers) = drive(&mut driver, receive);
+    assert_eq!(result.unwrap().bytes, 4);
+    assert_eq!(buffers, [b"data".to_vec()]);
+    drain(&selector, &mut driver);
+}
+
+/// Closing a packet reader after an owned receive that waited on its monitor, then dropping it, releases the socket, which then closes.
+#[test]
+fn closing_a_packet_reader_after_a_receive_on_its_monitor_releases_the_socket() {
+    use base_scheduler::{SocketPacketReader, SocketPacketReading};
+    let (selector, mut driver) = pair(2);
+    let socket = refused(&selector, &mut driver);
+    let mut reader = selector.socket_packet_reader(&socket).unwrap();
+    let _receives = RingReceives::new(RingReceive::WouldBlock);
+    let never = Cancellation::never();
+    {
+        let mut receive = std::pin::pin!(receive_owned(&mut reader, &never));
+        park(&mut driver, receive.as_mut());
+        let address = selector.socket_local_address(&socket).unwrap();
+        std::net::UdpSocket::bind("127.0.0.1:0")
+            .unwrap()
+            .send_to(b"data", address)
+            .unwrap();
+        assert_eq!(drive(&mut driver, receive).0.unwrap().bytes, 4);
+    }
+    drive(&mut driver, reader.close()).unwrap();
+    drop(reader);
+    block_on(selector.socket_close(socket)).unwrap();
+    drain(&selector, &mut driver);
+}
+
+/// A `refused` socket connected to a live peer, as a connected datagram socket that once sent to a closed port is.
+fn refused_and_connected(
+    selector: &IoUringSelector,
+    driver: &mut IoUringDriver,
+) -> (NativeSocket, std::net::UdpSocket) {
+    use base_scheduler::SocketConnect;
+    let socket = refused(selector, driver);
+    let peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    drive(
+        driver,
+        selector.socket_connect(&socket, peer.local_addr().unwrap(), &Cancellation::never()),
+    )
+    .unwrap();
+    (socket, peer)
+}
+
+/// With Linux 7.0's `EAGAIN` completions, a packet reader's owned receive pending on the reader's monitor completes as closed at a read shutdown, which the monitor reports once.
+#[test]
+fn a_packet_receive_pending_on_its_reader_s_monitor_completes_as_closed_at_a_read_shutdown() {
+    use base_scheduler::{SocketPacketReading, SocketShutdown};
+    let (selector, mut driver) = pair(2);
+    let (socket, _peer) = refused_and_connected(&selector, &mut driver);
+    let mut reader = selector.socket_packet_reader(&socket).unwrap();
+    let _receives = RingReceives::new(RingReceive::WouldBlock);
+    let never = Cancellation::never();
+    let mut receive = std::pin::pin!(receive_owned(&mut reader, &never));
+    park(&mut driver, receive.as_mut());
+    drive(
+        &mut driver,
+        selector.socket_shutdown(&socket, std::net::Shutdown::Read),
+    )
+    .unwrap();
+    let (result, _) = drive(&mut driver, receive);
+    assert_eq!(result.unwrap(), crate::retained_socket::closed());
+    drain(&selector, &mut driver);
+}
+
+/// With Linux 7.0's `EAGAIN` completions, a packet reader's owned receive after another that took a datagram and, with it, the monitor's report of a read shutdown, completes as closed without a report of its own: its probe finds the shutdown at its second `WouldBlock`.
+#[test]
+fn a_packet_receive_after_one_that_consumed_a_read_shutdown_s_report_completes_as_closed() {
+    use base_scheduler::{SocketPacketReading, SocketShutdown};
+    let (selector, mut driver) = pair(2);
+    let (socket, peer) = refused_and_connected(&selector, &mut driver);
+    let mut reader = selector.socket_packet_reader(&socket).unwrap();
+    let _receives = RingReceives::new(RingReceive::WouldBlock);
+    let never = Cancellation::never();
+    {
+        let mut receive = std::pin::pin!(receive_owned(&mut reader, &never));
+        park(&mut driver, receive.as_mut());
+        peer.send_to(b"last", socket.local_addr().unwrap()).unwrap();
+        drive(
+            &mut driver,
+            selector.socket_shutdown(&socket, std::net::Shutdown::Read),
+        )
+        .unwrap();
+        // Let the monitor publish both reports before the receive wakes and consumes them.
+        for _ in 0..8 {
+            driver
+                .turn(Some(std::time::Duration::from_millis(1)))
+                .unwrap();
+        }
+        let (result, buffers) = drive(&mut driver, receive);
+        assert_eq!(result.unwrap().bytes, 4);
+        assert_eq!(buffers, [b"last".to_vec()]);
+    }
+    let (result, _) = drive(&mut driver, receive_owned(&mut reader, &never));
+    assert_eq!(result.unwrap(), crate::retained_socket::closed());
+    drain(&selector, &mut driver);
 }

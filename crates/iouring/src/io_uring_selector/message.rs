@@ -77,15 +77,16 @@ impl<B: IoBufSequence> PendingRequest for MessageRequest<B> {
                     header.msg_name = address.cast();
                     header.msg_namelen = destination.len();
                 }
+                let flags = libc::MSG_NOSIGNAL
+                    | if flags.dont_route {
+                        libc::MSG_DONTROUTE
+                    } else {
+                        0
+                    };
+                #[cfg(test)]
+                let flags = flags | super::tests::ring_send_flags();
                 opcode::SendMsg::new(descriptor, self.header.get())
-                    .flags(
-                        (libc::MSG_NOSIGNAL
-                            | if flags.dont_route {
-                                libc::MSG_DONTROUTE
-                            } else {
-                                0
-                            }) as _,
-                    )
+                    .flags(flags as _)
                     .build()
             }
             MessageOperation::Receive(flags, receive) => {
@@ -228,6 +229,10 @@ impl WouldBlock<SocketReceiveResult> for PacketProbe {
                 crate::retained_socket::closed,
             )
             .ok()
+    }
+    /// A packet receive's probe takes its first `WouldBlock` at its word and decides at the one after it finds the reads shut down, so each wants an attempt at once: a shutdown that came before the receive, whose report another operation may have consumed, is found at the second, and one that wakes the receive is found at the first after that wake.
+    fn again(&self, state: &Self::State, first: bool) -> bool {
+        state.as_ref().is_some_and(|probe| first || probe.found())
     }
 }
 
@@ -439,7 +444,7 @@ impl IoUringSelector {
             |buffers| {
                 self.message_operation(
                     Arc::clone(&controller),
-                    socket,
+                    socket.attempts(),
                     buffers,
                     MessageOperation::Send(flags, address),
                     prepare,
@@ -489,7 +494,7 @@ impl IoUringSelector {
             |buffers| {
                 self.message_operation(
                     Arc::clone(&controller),
-                    socket,
+                    socket.attempts(),
                     buffers,
                     MessageOperation::Receive(flags, receive),
                     prepare,

@@ -114,8 +114,11 @@ impl<B: IoBuf> Request<B> {
         let socket = self.socket.as_ref().expect("request retains its socket");
         let descriptor = types::Fd(socket.get_ref().as_raw_fd());
         let entry = if self.write {
+            let flags = libc::MSG_NOSIGNAL;
+            #[cfg(test)]
+            let flags = flags | tests::ring_send_flags();
             opcode::Send::new(descriptor, pointer, length)
-                .flags(libc::MSG_NOSIGNAL)
+                .flags(flags)
                 .build()
         } else {
             opcode::Recv::new(descriptor, pointer, length).build()
@@ -169,6 +172,11 @@ pub(crate) trait PendingRequest: Send {
     }
     fn finish(self: Box<Self>, result: io::Result<usize>);
     fn completion(&self, _result: i32, _flags: u32) {}
+    /// Record a multishot request's completion flagged `MORE`; `true` asks the reactor to cancel the request, whose final completion follows.
+    fn more(&self, result: i32, flags: u32) -> bool {
+        self.completion(result, flags);
+        false
+    }
     // None retires; Some(true) resubmits now; Some(false) waits for a buffer return.
     fn retry(&self, _result: i32) -> Option<bool> {
         None
@@ -878,11 +886,15 @@ impl Reactor {
             let result = completion.result();
             let flags = completion.flags();
             if io_uring::cqueue::more(flags) {
-                self.in_flight
+                if self
+                    .in_flight
                     .0
                     .get(&identifier)
                     .expect("original completion retains its in-flight request")
-                    .completion(result, flags);
+                    .more(result, flags)
+                {
+                    Self::stop(&mut self.cancellations, identifier);
+                }
                 continue;
             }
             // Only a final original CQE ends kernel access. A cancellation CQE cannot release buffers or a multishot request.
@@ -913,6 +925,13 @@ impl Reactor {
         }
 
         Ok(completed)
+    }
+
+    /// Cancel an in-flight multishot request that asked to stop, out of line so that the completion loop keeps its shape for every other completion.
+    #[cold]
+    #[inline(never)]
+    fn stop(cancellations: &mut VecDeque<u64>, identifier: u64) {
+        cancellations.push_back(identifier);
     }
 
     fn cancel(&mut self, identifier: u64) -> bool {
@@ -1239,7 +1258,7 @@ mod socket;
 pub(crate) mod socket_read;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 pub(crate) mod file_monitor;
 

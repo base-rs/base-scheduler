@@ -1,6 +1,7 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
+use crate::MonitorStorage;
 use base_scheduler::vectors;
 use base_scheduler::{SocketReceiveFlags, SocketReceiveResult, SocketSendFlags};
 use base_scheduler_selector::{NativeSocket, ecn};
@@ -16,17 +17,66 @@ type RegisteredSocket = Arc<base_scheduler_selector::RegisteredSocket>;
 
 // Factories and queued requests can retain either a native endpoint or an already-retained registration.
 pub(crate) trait SocketSource: Send + Sync {
+    /// The source an operation's attempts use: the socket itself, or the registration that a handle's monitor holds, so that the attempts of a handle's operations are the same code as those on its retained socket.
+    type Attempts: SocketSource;
+    fn attempts(&self) -> &Self::Attempts;
     fn retain_socket(&self) -> RegisteredSocket;
+    /// The socket monitor of the handle an operation runs on, whose persistent poll its waits use once one-shot polls would keep reporting readiness (see `readiness::persists`); `None` for a bare socket.
+    #[inline]
+    fn monitor(&self) -> Option<&MonitorStorage> {
+        None
+    }
+}
+
+/// A source that holds its registration: a retained socket, or a handle's monitor that holds one.
+pub(crate) trait RegisteredSource: SocketSource {
+    fn registered(&self) -> &RegisteredSocket;
 }
 impl SocketSource for NativeSocket {
+    type Attempts = Self;
+    #[inline]
+    fn attempts(&self) -> &Self {
+        self
+    }
     fn retain_socket(&self) -> RegisteredSocket {
         // SAFETY: Backend state retains the owner through registration and operation retirement, without changing its descriptor or nonblocking mode.
         unsafe { self.retain_native() }
     }
 }
 impl SocketSource for RegisteredSocket {
+    type Attempts = Self;
+    #[inline]
+    fn attempts(&self) -> &Self {
+        self
+    }
     fn retain_socket(&self) -> RegisteredSocket {
         Arc::clone(self)
+    }
+}
+impl RegisteredSource for RegisteredSocket {
+    #[inline]
+    fn registered(&self) -> &RegisteredSocket {
+        self
+    }
+}
+impl SocketSource for MonitorStorage {
+    type Attempts = RegisteredSocket;
+    #[inline]
+    fn attempts(&self) -> &RegisteredSocket {
+        self.socket()
+    }
+    fn retain_socket(&self) -> RegisteredSocket {
+        Arc::clone(self.socket())
+    }
+    #[inline]
+    fn monitor(&self) -> Option<&MonitorStorage> {
+        Some(self)
+    }
+}
+impl RegisteredSource for MonitorStorage {
+    #[inline]
+    fn registered(&self) -> &RegisteredSocket {
+        self.socket()
     }
 }
 #[inline]
@@ -251,6 +301,11 @@ pub(crate) struct ShutdownProbe {
 }
 
 impl ShutdownProbe {
+    /// Whether this probe has found the reads shut down, so that its next `WouldBlock` completes the operation as closed.
+    #[inline]
+    pub(crate) fn found(&self) -> bool {
+        self.shut
+    }
     /// A probe for an operation that has already waited, so that its next `WouldBlock` asks.
     pub(crate) fn woken() -> Self {
         Self {
