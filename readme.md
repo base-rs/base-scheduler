@@ -40,6 +40,11 @@ Prepare a release with `cargo bake cargo:release:patch` (or `minor`, `major`, or
 
 See [releases.md](releases.md) for the full release history.
 
+### v0.10.1
+
+- Check a busy Native worker's timers every 16 task polls within a batch, and poll the tasks they wake first, so that a sleep beside many ready tasks wakes within 16 polls of its deadline rather than a batch later. ([#234](https://github.com/base-rs/base-scheduler/pull/234))
+- Stop `NativeScheduler::block_on` allocating each time its root future returns `Pending`, as it does when it gives way or waits. ([#233](https://github.com/base-rs/base-scheduler/pull/233))
+
 ### v0.10.0
 
 **Breaking changes**
@@ -89,12 +94,6 @@ See [releases.md](releases.md) for the full release history.
 - Update base-project to 0.1.20, bake-test to 0.4.3 and bake to 0.30.1. ([#199](https://github.com/base-rs/base-scheduler/pull/199))
 - Publish each release when its pull request merges, using Bake Cargo 0.15.0. ([#198](https://github.com/base-rs/base-scheduler/pull/198))
 - Have Native's stall monitor watch affine workers while any is awake, so that idle workers no longer wake to watch the tasks they keep. ([#196](https://github.com/base-rs/base-scheduler/pull/196))
-
-### v0.9.1
-
-- Spend less on each worker wake: poll a registered readiness listener with the waker it registered without cloning it, inline the turn's expired-timer check, and hold the worker's local context for its whole loop. ([#193](https://github.com/base-rs/base-scheduler/pull/193))
-- Let a selector's drivers offer a host for Native's stall monitor, so that a platform whose threads stay on their processor runs its passes on an idle one. ([#195](https://github.com/base-rs/base-scheduler/pull/195))
-- Wake no idle worker for an affine Native worker's own tasks while stall rescue is off, since none may take or watch them. ([#194](https://github.com/base-rs/base-scheduler/pull/194))
 
 <!-- bake-readme:releases:end -->
 

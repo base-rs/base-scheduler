@@ -1,5 +1,10 @@
 # Releases
 
+## v0.10.1
+
+- Check a busy Native worker's timers every 16 task polls within a batch, and poll the tasks they wake first, so that a sleep beside many ready tasks wakes within 16 polls of its deadline rather than a batch later. ([#234](https://github.com/base-rs/base-scheduler/pull/234))
+- Stop `NativeScheduler::block_on` allocating each time its root future returns `Pending`, as it does when it gives way or waits. ([#233](https://github.com/base-rs/base-scheduler/pull/233))
+
 ## v0.10.0
 
 **Breaking changes**
