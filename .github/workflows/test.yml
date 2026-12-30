@@ -187,7 +187,7 @@ jobs:
   # scarce to acquire. Such a job reports its matrix as `abandoned`, has no
   # runner and no steps, and carries GitHub's annotation saying so; a macOS job
   # that got a runner and then failed, was cancelled or timed out still fails
-  # here. `main` runs the macOS jobs after each merge and daily, and
+  # here, in this attempt or an earlier one of the same run. `main` runs the macOS jobs after each merge and daily, and
   # `macos-on-main` reports any that ran and failed.
   test-result:
     if: always()
@@ -240,6 +240,17 @@ jobs:
             messages=$(read_api "repos/$GITHUB_REPOSITORY/check-runs/$id/annotations?per_page=100" '.[].message')
             if ! grep -qx 'The job was not acquired by Runner of type hosted even after multiple attempts' <<< "$messages"; then
               echo "Job $id has no annotation saying that it was not acquired by a runner."
+              exit 1
+            fi
+          done
+          # A macOS job that got a runner and did not succeed in an earlier attempt still fails, so that re-running until macOS gets no runner cannot hide it.
+          for ((n = 1; n < GITHUB_RUN_ATTEMPT; n++)); do
+            earlier=$(read_api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$n/jobs?per_page=100" \
+              '.jobs[] | select(((.labels // []) | any(ascii_downcase | startswith("macos"))) and .conclusion != "success"
+                and ((.runner_id // 0) != 0 or (.runner_name // "") != "" or (.steps // [] | length) > 0))
+                | "\(.name) in attempt \(.run_attempt): \(.conclusion), runner \(.runner_name)"')
+            if [ -n "$earlier" ]; then
+              echo "$earlier"
               exit 1
             fi
           done
