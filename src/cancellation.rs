@@ -528,6 +528,44 @@ impl Cancellation {
         }
     }
 
+    /// Keep this signal for new work, as a new child of its parent would be, if nothing else holds it and it is neither cancelled nor asked to stop: returns true if it is kept, and false otherwise, when the caller makes a new child instead. Renewing takes no lock and allocates nothing, where making a child takes three locks and an allocation, and dropping it a fourth lock, so an owner that gives each of a run of jobs a child, such as a connection giving each of its streams one, can keep a job's child for the next once the job is done with it.
+    ///
+    /// A signal is kept only once no clone, watch or child of it is left, and it is not itself watched. It keeps its place among its parent's children, so its parent's cancellation and stop requests still reach it, and stays deferred if it is a [deferred child](Self::deferred_child); a signal made by [`new`](Self::new) is kept as a new one. [`never`](Self::never) is never kept, since a child of it is cancellable.
+    ///
+    /// ```
+    /// use base_scheduler::Cancellation;
+    ///
+    /// let connection = Cancellation::new();
+    /// let mut stream = connection.child();
+    /// let handler = stream.clone();
+    /// // While the stream's handler holds it, it is not renewed.
+    /// assert!(!stream.renew());
+    /// drop(handler);
+    /// assert!(stream.renew());
+    /// stream.cancel();
+    /// // A cancelled signal is not renewed: the next stream gets a new child.
+    /// if !stream.renew() {
+    ///     stream = connection.child();
+    /// }
+    /// assert!(!stream.is_cancelled());
+    /// ```
+    pub fn renew(&mut self) -> bool {
+        let Some(node) = &self.node else {
+            return false;
+        };
+        if self.watch.is_some() || Arc::strong_count(node) != 1 {
+            return false;
+        }
+        // Each clone, watch and child holds the node, and each wait borrows a
+        // value that does. This fence pairs with the release in the drop of the
+        // last of them, as `Arc`'s own drop does, so that a cancellation or
+        // stop requested through a clone before it was dropped is seen below.
+        // A cancellation or stop of an ancestor that comes later reaches the
+        // kept signal as it would a new child, through its parent's children.
+        std::sync::atomic::fence(Ordering::Acquire);
+        node.is_active()
+    }
+
     /// The same signal, watched: every wait on the returned value shares one
     /// registration with the first task that waits on it, so that task's later
     /// waits take no lock, clone no waker and allocate nothing. Waits by other
