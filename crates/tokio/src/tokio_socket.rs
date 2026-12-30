@@ -319,8 +319,31 @@ fn tokio_interest(interest: Interest) -> tokio::io::Interest {
     }
 }
 
+/// The socket's portable reactor registration, and the state with which the scheduler's own read shutdown wakes the reads waiting on it.
 #[cfg(windows)]
-type RegisteredSocket = async_io::Async<socket2::Socket>;
+#[derive(Debug)]
+pub(crate) struct RegisteredSocket {
+    registration: async_io::Async<socket2::Socket>,
+    read_shutdown: crate::read_shutdown::ReadShutdown,
+}
+
+#[cfg(windows)]
+impl RegisteredSocket {
+    fn new_nonblocking(socket: socket2::Socket) -> io::Result<Self> {
+        async_io::Async::new_nonblocking(socket).map(|registration| Self {
+            registration,
+            read_shutdown: Default::default(),
+        })
+    }
+
+    fn get_ref(&self) -> &socket2::Socket {
+        self.registration.get_ref()
+    }
+
+    fn into_inner(self) -> io::Result<socket2::Socket> {
+        self.registration.into_inner()
+    }
+}
 
 // Bounds a readiness wait whose wakeup was still lost; the timer's insertion, not its expiry, normally rescues the wait. Idle waits retry their syscall once per bound.
 #[cfg(windows)]
@@ -451,6 +474,29 @@ impl TokioSocket {
         self.inner.get_ref()
     }
 
+    /// Shut down reads, writes, or both. On Windows a read shutdown also wakes the reads waiting on this socket, which Windows itself does not.
+    pub(super) fn shutdown(&self, how: std::net::Shutdown) -> io::Result<()> {
+        let result = self.get_ref().shutdown(how);
+        #[cfg(windows)]
+        if result.is_ok() && how != std::net::Shutdown::Write {
+            self.inner.read_shutdown.shut();
+        }
+        result
+    }
+
+    /// Test once, without waiting, whether the socket is ready for `interest`. After the scheduler has shut the socket's reads down, a test for readability succeeds, as `poll` reports on Unix, where `WSAPoll` reports nothing, so a wait for readability then completes and the receive that follows fails or ends the stream, rather than the wait parking again.
+    #[cfg(windows)]
+    pub(super) fn wait_attempt(&self, interest: Interest) -> io::Result<()> {
+        let result = crate::socket_io::wait(self.get_ref(), interest);
+        if interest == Interest::Readable
+            && matches!(&result, Err(error) if error.kind() == io::ErrorKind::WouldBlock)
+            && self.inner.read_shutdown.is_shut()
+        {
+            return Ok(());
+        }
+        result
+    }
+
     #[cfg(test)]
     pub(super) async fn io<Output, Operation>(
         &self,
@@ -504,7 +550,7 @@ impl TokioSocket {
         #[cfg(windows)]
         {
             let _ = (read_nonempty, drained);
-            self.windows_io(interest, operation, Ok(())).await
+            self.windows_io(interest, operation, true).await
         }
     }
 
@@ -546,36 +592,47 @@ impl TokioSocket {
         }
         #[cfg(windows)]
         {
-            let ready = self.windows_wait(interest).await;
-            self.windows_io(interest, operation, ready).await
+            self.windows_io(interest, operation, false).await
         }
     }
 
-    /// Attempt after `ready`, waiting for readiness after each `WouldBlock`. A readiness registration error ends the operation in place of the next syscall.
+    /// Attempt, at once if `attempt` is set and otherwise after a wait, waiting for readiness after each `WouldBlock`. A readiness registration error ends the operation in place of the next syscall.
     #[cfg(windows)]
     async fn windows_io<Output, Operation>(
         &self,
         interest: Interest,
         mut operation: Operation,
-        mut ready: io::Result<()>,
+        attempt: bool,
     ) -> io::Result<Output>
     where
         Operation: FnMut(&socket2::Socket) -> io::Result<Output> + Send,
     {
+        if attempt {
+            let result = operation(self.get_ref());
+            if !matches!(&result, Err(error) if error.kind() == io::ErrorKind::WouldBlock) {
+                return result;
+            }
+        }
+        let mut shutdown_seen = false;
         loop {
+            let ready = self.windows_wait(interest, &mut shutdown_seen).await;
             let result = ready.and_then(|()| operation(self.get_ref()));
             if !matches!(&result, Err(error) if error.kind() == io::ErrorKind::WouldBlock) {
                 return result;
             }
-            ready = self.windows_wait(interest).await;
         }
     }
 
+    /// Wait for readiness, or for a read, until the scheduler shuts the socket's reads down, unless this operation has `seen` that already; see `ReadShutdown::or_ready`. Windows reports a read shutdown to no read already waiting.
     #[cfg(windows)]
-    async fn windows_wait(&self, interest: Interest) -> io::Result<()> {
+    async fn windows_wait(&self, interest: Interest, seen: &mut bool) -> io::Result<()> {
+        let registration = &self.inner.registration;
         match interest {
-            Interest::Readable => windows_ready(self.inner.readable()).await,
-            Interest::Writable => windows_ready(self.inner.writable()).await,
+            Interest::Readable => {
+                let ready = std::pin::pin!(windows_ready(registration.readable()));
+                self.inner.read_shutdown.or_ready(ready, seen).await
+            }
+            Interest::Writable => windows_ready(registration.writable()).await,
         }
     }
 
@@ -586,13 +643,11 @@ impl TokioSocket {
             return self.ready_io(interest, |_| Ok(()), false, |_| false).await;
         }
         // Preserve syscall-first handling of unregistered sockets, including unconnected streams whose hangup must not become permanently cached readiness.
-        self.io_with(
-            interest,
-            |socket| crate::socket_io::wait(socket, interest),
-            false,
-            |_| false,
-        )
-        .await
+        #[cfg(unix)]
+        let attempt = |socket: &socket2::Socket| crate::socket_io::wait(socket, interest);
+        #[cfg(windows)]
+        let attempt = |_: &socket2::Socket| self.wait_attempt(interest);
+        self.io_with(interest, attempt, false, |_| false).await
     }
 
     #[cfg(unix)]

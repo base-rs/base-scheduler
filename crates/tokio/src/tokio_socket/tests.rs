@@ -658,7 +658,6 @@ fn established_stream_empty_reads_do_not_require_reactor_progress() {
     block_on(scheduler.shutdown());
 }
 
-#[cfg(unix)]
 fn tcp_pair() -> (std::net::TcpStream, std::net::TcpStream) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
@@ -2126,5 +2125,79 @@ fn a_writability_wait_after_a_socket_error_reports_readiness_at_a_second_error_t
                 .write_waiting
                 .store(false, Ordering::Release);
         }
+    });
+}
+
+// Windows refuses every receive after a read shutdown, but an operation whose attempt still would block, as this stand-in's does, must park again rather than complete each further wait on the shutdown.
+#[cfg(windows)]
+#[test]
+fn an_attempt_that_still_would_block_after_a_read_shutdown_waits_again() {
+    use futures_lite::future::{block_on, poll_once};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    crate::test_support::run(|| {
+        let scheduler = crate::test_support::scheduler();
+        let (native, _peer) = tcp_pair();
+        let socket = TokioSocket::new(&scheduler.runtime, native.into()).unwrap();
+        let attempts = AtomicUsize::new(0);
+        let mut operation = Box::pin(socket.io(Interest::Readable, |_| {
+            attempts.fetch_add(1, Ordering::Relaxed);
+            Err::<(), _>(io::ErrorKind::WouldBlock.into())
+        }));
+        assert!(block_on(poll_once(&mut operation)).is_none());
+        socket.shutdown(std::net::Shutdown::Read).unwrap();
+        assert!(block_on(poll_once(&mut operation)).is_none());
+        // The first attempt; one after the poll, which a Windows wait treats as readiness; and one more on the shutdown.
+        assert_eq!(attempts.load(Ordering::Relaxed), 3);
+    });
+}
+
+// `WSAPoll` reports nothing at a read shutdown, so a readable wait completes on the scheduler's own shutdown instead, as `poll` reports on Unix.
+#[cfg(windows)]
+#[test]
+fn a_pending_readable_wait_completes_at_a_read_shutdown() {
+    use futures_lite::future::{block_on, poll_once};
+    crate::test_support::run(|| {
+        let scheduler = crate::test_support::scheduler();
+        let (native, _peer) = tcp_pair();
+        let socket = TokioSocket::new(&scheduler.runtime, native.into()).unwrap();
+        let mut waiting = Box::pin(socket.wait(Interest::Readable));
+        assert!(block_on(poll_once(&mut waiting)).is_none());
+        socket.shutdown(std::net::Shutdown::Read).unwrap();
+        assert!(matches!(block_on(poll_once(&mut waiting)), Some(Ok(()))));
+    });
+}
+
+// A read that waits for readability between receives, as the pooled readers do, ends after the shutdown rather than waiting or retrying without end.
+#[cfg(windows)]
+#[test]
+fn a_wait_then_receive_loop_ends_at_a_read_shutdown() {
+    use futures_lite::future::{block_on, poll_once};
+    crate::test_support::run(|| {
+        let scheduler = crate::test_support::scheduler();
+        let (native, _peer) = tcp_pair();
+        let socket = TokioSocket::new(&scheduler.runtime, native.into()).unwrap();
+        let mut iterations = 0;
+        let mut reading = Box::pin(async {
+            let mut buffer = [0; 16];
+            loop {
+                iterations += 1;
+                assert!(iterations <= 2, "the loop retries after the shutdown");
+                match crate::socket_io::recv_poll(
+                    socket.get_ref(),
+                    &mut buffer,
+                    base_scheduler::SocketReceiveFlags::default(),
+                ) {
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => (),
+                    result => return result,
+                }
+                socket.wait(Interest::Readable).await?;
+            }
+        });
+        assert!(block_on(poll_once(&mut reading)).is_none());
+        socket.shutdown(std::net::Shutdown::Read).unwrap();
+        assert!(matches!(block_on(poll_once(&mut reading)), Some(Ok(0))));
+        drop(reading);
+        // The receive before the wait, and the one after it that ends the stream.
+        assert_eq!(iterations, 2);
     });
 }

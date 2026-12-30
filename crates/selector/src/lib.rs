@@ -45,6 +45,8 @@ readiness! {
     #[cfg(unix)]
     mod native_subscription;
     mod panic;
+    #[cfg(any(windows, test))]
+    mod read_shutdown;
     #[cfg(unix)]
     mod pipe_io;
     #[cfg(unix)]

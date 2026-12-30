@@ -498,9 +498,11 @@ impl ReadinessSelector {
         interest: Interest,
         cancellation: &Cancellation,
     ) -> OperationResult<()> {
-        self.socket_operation(socket, (), cancellation, interest, move |socket, _| {
-            socket_io::wait(socket, interest)
-        })
+        #[cfg(unix)]
+        let attempt = move |socket: &Socket, _: &mut ()| socket_io::wait(socket, interest);
+        #[cfg(windows)]
+        let attempt = move |_: &Socket, _: &mut ()| socket.wait_attempt(interest);
+        self.socket_operation(socket, (), cancellation, interest, attempt)
         .await
         .0
     }
@@ -587,7 +589,7 @@ impl SocketShutdown for ReadinessSelector {
         let socket = socket.retain();
         let completion = self
             .cleanup
-            .submit(move || socket.get_ref().shutdown(how))
+            .submit(move || socket.shutdown(how))
             .await
             .map_err(|error| io::Error::from(admission_error(error)))?;
         wait_close(completion).await
@@ -597,7 +599,7 @@ impl SocketShutdown for ReadinessSelector {
         self.check_open()?;
         let socket = socket.retain();
         self.cleanup
-            .submit(move || socket.get_ref().shutdown(how))
+            .submit(move || socket.shutdown(how))
             .await
             .map(drop)
             .map_err(|error| io::Error::from(admission_error(error)))

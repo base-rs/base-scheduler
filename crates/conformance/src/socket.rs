@@ -248,8 +248,7 @@ pub async fn reads_after_a_read_shutdown_end_the_stream<S: SocketTestScheduler +
     assert_eq!(result.unwrap(), 0);
 }
 
-/// A stream read pending when the reader's own read side shuts down ends the stream. Windows reports the shutdown to no read already waiting, so this case is not built there.
-#[cfg(not(windows))]
+/// A stream read pending when the reader's own read side shuts down ends the stream.
 pub async fn a_pending_read_ends_the_stream_at_a_read_shutdown<
     S: SocketTestScheduler + SocketShutdown,
 >(
