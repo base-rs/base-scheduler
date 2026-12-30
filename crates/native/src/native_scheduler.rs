@@ -200,7 +200,8 @@ impl<S: Selector> NativeScheduler<S> {
         let waker = Waker::from(Arc::clone(&notification));
         let mut future = pin!(future);
         loop {
-            let listener = notification.0.listen();
+            // On the stack, so that a root that returns `Pending`, whether it waits or gives way, allocates no listener.
+            event_listener::listener!(notification.0 => listener);
             match base_scheduler::budget::budget(|| {
                 future.as_mut().poll(&mut Context::from_waker(&waker))
             }) {
