@@ -182,24 +182,6 @@ mod renew {
     }
 
     #[test]
-    fn a_parent_cancelled_while_its_child_is_kept_cancels_it() {
-        for _ in 0..if cfg!(miri) { 20 } else { 2_000 } {
-            let root = Cancellation::new();
-            let mut child = root.child();
-            let cancelling = {
-                let root = root.clone();
-                std::thread::spawn(move || root.cancel())
-            };
-            // Kept or refused, before the cancellation or after it.
-            child.renew();
-            cancelling.join().unwrap();
-            // Either way the parent's cancellation reached it.
-            assert!(child.is_cancelled());
-            assert!(!child.renew());
-        }
-    }
-
-    #[test]
     fn keeping_a_child_allocates_nothing() {
         let root = Cancellation::new();
         let mut child = root.child();

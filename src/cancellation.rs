@@ -528,7 +528,7 @@ impl Cancellation {
         }
     }
 
-    /// Keep this signal for new work, as a new child of its parent would be, if nothing else holds it and it is neither cancelled nor asked to stop: returns true if it is kept, and false otherwise, when the caller makes a new child instead. Renewing takes no lock and allocates nothing, where making a child takes three locks and an allocation, and dropping it a fourth lock, so an owner that gives each of a run of jobs a child, such as a connection giving each of its streams one, can keep a job's child for the next once the job is done with it.
+    /// Keep this signal for new work, as a new child of its parent would be, if nothing else holds it and it is neither cancelled nor stopping, as a deferred child whose ancestor is asked to stop is not: returns true if it is kept, and false otherwise, when the caller makes a new child instead. Renewing takes no lock and allocates nothing, where making a child takes three locks and an allocation, and dropping it a fourth lock, so an owner that gives each of a run of jobs a child, such as a connection giving each of its streams one, can keep a job's child for the next once the job is done with it.
     ///
     /// A signal is kept only once no clone, watch or child of it is left, and it is not itself watched. It keeps its place among its parent's children, so its parent's cancellation and stop requests still reach it, and stays deferred if it is a [deferred child](Self::deferred_child); a signal made by [`new`](Self::new) is kept as a new one. [`never`](Self::never) is never kept, since a child of it is cancellable.
     ///
@@ -549,6 +549,7 @@ impl Cancellation {
     /// }
     /// assert!(!stream.is_cancelled());
     /// ```
+    #[must_use = "a signal that is not kept may be cancelled or shared; make a new child instead"]
     pub fn renew(&mut self) -> bool {
         let Some(node) = &self.node else {
             return false;

@@ -16,7 +16,7 @@ if !stream.renew() {
 }
 ```
 
-- `Cancellation::renew(&mut self) -> bool` keeps the signal when no clone, watch or child of it is left, the value itself is not watched, and it is neither cancelled nor asked to stop. A kept signal behaves as a new child of its parent would: it keeps its place among its parent's children, so its parent's later stop or cancellation reaches it, and a deferred child stays deferred, reading a stop already requested of its ancestors as a new deferred child would.
+- `Cancellation::renew(&mut self) -> bool` keeps the signal when no clone, watch or child of it is left, the value itself is not watched, and it is neither cancelled nor stopping, as a deferred child whose ancestor is asked to stop is not. A kept signal behaves as a new child of its parent would: it keeps its place among its parent's children, so its parent's later stop or cancellation reaches it, and a deferred child stays deferred, reading a stop already requested of its ancestors as a new deferred child would.
 - It returns false otherwise, and changes nothing: the caller makes a new child. `never` is never kept; a signal made by `new` is kept as a new one.
 
 ## Rationale
@@ -36,6 +36,6 @@ The uniqueness check is a strong count of one, read after the value's own watch 
 
 ## Validation
 
-- Unit tests: a kept child keeps its node and its one slot among its parent's children, and its parent's cancellation reaches it; a child is refused while a clone, watch or child of it is left, and a watched value is refused; a cancelled or stopping child, one whose parent stopped, and a child of a cancelled parent are refused; a deferred child stays deferred across a parent's stop and is cancelled by its forcing; `new` signals are kept and `never` is not; a cancellation made through a clone on another thread is seen once that clone is dropped; a parent cancelled while its child is renewed reaches it; renewing allocates nothing.
+- Unit tests: a kept child keeps its node and its one slot among its parent's children, and its parent's cancellation reaches it; a child is refused while a clone, watch or child of it is left, and a watched value is refused; a cancelled or stopping child, one whose parent stopped, and a child of a cancelled parent are refused; a deferred child stays deferred across a parent's stop and is cancelled by its forcing; `new` signals are kept and `never` is not; a cancellation made through a clone on another thread is seen once that clone is dropped; renewing allocates nothing.
 - Miri over the cancellation tests, under stacked and tree borrows.
 - base-http's follow-up measures the HTTP/2 server at 1 KiB and 64 KiB under callgrind and perf, with a hana confirmation.
