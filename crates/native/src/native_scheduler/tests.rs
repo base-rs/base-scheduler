@@ -4,7 +4,11 @@
 use super::*;
 use base_scheduler::TaskError;
 use futures_lite::future::block_on;
-use std::{sync::Arc, task::Poll};
+use std::{
+    sync::{Arc, Mutex},
+    task::{Poll, Waker},
+    time::Duration,
+};
 
 fn scheduler(blocking_operation_thread_count: usize) -> NativeScheduler {
     NativeScheduler::with_options(NativeOptions {
@@ -73,7 +77,6 @@ fn blocking_options_reach_the_selector() {
     use base_scheduler::{Blocking, Cancellation};
     use futures_lite::future::poll_once;
     use std::sync::mpsc;
-    use std::time::Duration;
 
     // One thread and no queue: while the thread is busy, a further call waits in admission.
     let scheduler = NativeScheduler::with_options(NativeOptions {
@@ -162,6 +165,84 @@ fn block_on_inside_a_worker_is_rejected_without_stopping_execution() {
             block_on(scheduler.spawn(async { 42 }).unwrap()).unwrap(),
             42
         );
+        block_on(scheduler.shutdown());
+    });
+}
+
+// Returns `Pending` `remaining` times. With `slot`, each `Pending` hands the waker to another thread, which wakes it,
+// so the root waits; without, the root wakes itself, as a root that gives way does.
+fn pendings(
+    mut remaining: usize,
+    slot: Option<&Mutex<Option<Waker>>>,
+) -> impl Future<Output = ()> + '_ {
+    std::future::poll_fn(move |context| {
+        if remaining == 0 {
+            return Poll::Ready(());
+        }
+        remaining -= 1;
+        match slot {
+            // A clone of the root's waker only counts a reference.
+            Some(slot) => *slot.lock().unwrap() = Some(context.waker().clone()),
+            None => context.waker().wake_by_ref(),
+        }
+        Poll::Pending
+    })
+}
+
+// The allocations on this thread of a `block_on` whose root returns `Pending` once, and of one whose root returns it
+// 1,000 times, after a sleep and a first `block_on` of the same root, which warm the thread's lazily allocated state:
+// the sleep's root waits, so the thread parks, as a wait that another thread's wake has not yet reached does, and the
+// root locks `slot`.
+fn root_allocations(
+    scheduler: &NativeScheduler,
+    slot: Option<&Mutex<Option<Waker>>>,
+) -> (u64, u64) {
+    use base_scheduler::{Cancellation, Clock};
+    scheduler
+        .block_on(scheduler.sleep(Duration::from_millis(1), &Cancellation::never()))
+        .unwrap();
+    scheduler.block_on(pendings(1, slot));
+    let once = allocation_counter::measure(|| scheduler.block_on(pendings(1, slot)));
+    let many = allocation_counter::measure(|| scheduler.block_on(pendings(1_000, slot)));
+    (once.count_total, many.count_total)
+}
+
+#[test]
+fn block_on_allocates_nothing_for_each_pending_of_a_root_that_wakes_itself() {
+    crate::test_support::run(|| {
+        let scheduler = scheduler(1);
+        let (once, many) = root_allocations(&scheduler, None);
+        assert_eq!(
+            many, once,
+            "1,000 self-wakes allocated {many} times, one {once}"
+        );
+        block_on(scheduler.shutdown());
+    });
+}
+
+#[test]
+fn block_on_allocates_nothing_for_each_wait_of_its_root() {
+    crate::test_support::run(|| {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let scheduler = scheduler(1);
+        let slot = Arc::new(Mutex::new(None::<Waker>));
+        let stop = Arc::new(AtomicBool::new(false));
+        let waking = {
+            let (slot, stop) = (Arc::clone(&slot), Arc::clone(&stop));
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Acquire) {
+                    let taken = slot.lock().unwrap().take();
+                    match taken {
+                        Some(waker) => waker.wake(),
+                        None => std::thread::yield_now(),
+                    }
+                }
+            })
+        };
+        let (once, many) = root_allocations(&scheduler, Some(&slot));
+        stop.store(true, Ordering::Release);
+        waking.join().unwrap();
+        assert_eq!(many, once, "1,000 waits allocated {many} times, one {once}");
         block_on(scheduler.shutdown());
     });
 }
