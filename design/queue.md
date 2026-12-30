@@ -42,20 +42,18 @@ let count = receiver.receive(16, |chunk| list.push(chunk), &cancellation).await?
 
 The ring is Dmitry Vyukov's bounded queue, as crossbeam's `ArrayQueue` implements it, with its consuming side made single-threaded: each slot has a stamp saying whose turn it is, a sender claims a position by moving the tail on with a compare-and-swap, and the receiver keeps its head to itself, so no counter is shared between the two sides. Positions are a lap and an index, with the lap a power of two above the length, so the ring holds exactly `length_limit` values, not a power of two of them. The shared part is three blocks of 128 bytes, the size in which x86-64 fetches adjacent lines and Apple's arm64 caches them: the slots and the lap, which only making the queue writes; the receiver's state and waker, the sender count and the list of waiting senders, which parks, wakes and waits write; and the tail, which every send writes. Before the slots and the lap had a block of their own, every park and wake took the line that every send and drain reads from both sides' caches; giving them one took `busy` on hana from 96 to 91 ns per message.
 
-A study on aiko, a shared host whose times are indicative only, measured the libraries an implementation could adopt, with 256 slots, one producer thread and one consumer thread, each on a minimal executor that parks its thread:
+`benchmarks/queue` measures the queue against the bounded channels of Tokio, kanal and crossbeam, with 256 slots and batches of 32, each thread on a minimal executor that parks it. Instructions per message are callgrind's, on one thread; times are hana's (an Intel Xeon E3-1240 v6, with its services stopped and transparent huge pages off), the median of five rounds of three links with their sections shuffled, with `local` on one CPU and the other workloads' threads pinned to CPUs on different cores, at b3e32ab:
 
-| Queue | Instructions per message, one thread | Receiver wakes per message, two threads | Allocations per message |
-| --- | ---: | ---: | ---: |
-| The ring's prototype | 76 | 0.13 | 0 |
-| Tokio's `mpsc` 1.55 | 251 | 0.67 | about 0 |
-| kanal 0.1.1 | 91 | 0.003 | 0 |
-| flume 0.11 | 237 | 0.002 | up to 1, when the receiver waits for each |
-| async-channel 2 | 459 | 0.024 | 0.2 to 0.38 |
+| Queue | Instructions per message, `local` | `local`, ns per message | `stream` | `busy` | `producers`, two | Consumer wakes per message, `stream` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| This queue | 144.7 | 18.7 | 121.0 | 90.0 | 71.4 | 0.23 |
+| Tokio's `mpsc` 1.54 | 316.1 | 60.5 | 228.0 | 96.3 | 134.8 | 0.73 |
+| kanal 0.1.1 | 143.5 | 16.4 | 31.7 | 81.3 | 31.8 | 0.004 |
+| crossbeam-channel 0.5 | 238.2 | 27.0 | 40.2 | 93.3 | 39.4 | blocks its thread |
 
-- Tokio's channel wakes its receiver's `AtomicWaker` on every send, an atomic read-modify-write even when nothing waits, and takes values one at a time unless through `recv_many`, which copies them into a `Vec`.
-- kanal and crossbeam spin and yield before they park, which buys long batches with CPU time; a task must not spin on a worker that has other tasks to run.
-- flume's and async-channel's waits allocate.
-- futures' `mpsc` boxes a node per message, and gives every sender a slot of its own beyond the bound.
+- Tokio's channel wakes its receiver's `AtomicWaker` on every send, an atomic read-modify-write even when nothing waits, and takes a batch through `recv_many`, which copies it into a `Vec`.
+- kanal takes a batch through `drain_into`, everything ready under its lock, so its consumer frees room in steps of up to the whole ring: with batches of 256, the queue's `busy` is 80.0 ns per message to kanal's 81.2.
+- kanal and crossbeam spin and yield before they park. In `stream` and `producers`, where the consumer keeps up, the queue's consumer parks its thread once every four messages in `stream`, and its producer pays a futex wake for each, which is most of its time; kanal's spins find the next value instead, at 48 ns of CPU time per message to the queue's 240. A task must not spin on a worker that has other tasks to run, so the queue parks, and on a runtime its park is a task's, not a thread's.
 
 ### Waking the receiver
 
@@ -69,7 +67,7 @@ A sender that finds the queue full lists itself on an intrusive list of nodes pi
 
 ### A batch, a budget unit
 
-Taking values one at a time was the expensive part in the study: with a busy consumer, the prototype's batches of 64 cost 19 ns per message where Tokio's channel, taking 1.2 at a time, cost 119. The receiver moves each value into a closure rather than a collection, so a caller pushes it straight where it is going, and a batch, not a value, is the operation that spends the budget.
+Taking values one at a time is the expensive part: on `local`, the queue costs 229.9 instructions per message received one at a time from a ring of one slot, and 144.7 in batches of 32. The receiver moves each value into a closure rather than a collection, so a caller pushes it straight where it is going, and a batch, not a value, is the operation that spends the budget.
 
 ### Hand-off latency across workers
 

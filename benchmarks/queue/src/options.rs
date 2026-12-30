@@ -152,6 +152,7 @@ impl Options {
             cpus: arguments.take("cpus", Cpus::default())?,
         };
         arguments.finish(workload)?;
+        crate::affinity::check(&options.cpus)?;
         if workload == Workload::Local && options.batch > options.length {
             return Err(invalid(
                 "--batch must not exceed --length for the local workload",

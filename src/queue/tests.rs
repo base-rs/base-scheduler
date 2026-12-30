@@ -475,8 +475,15 @@ fn a_send_notified_after_listing_itself_passes_the_notification_on() {
 fn a_notification_spent_on_another_slot_wakes_the_send_behind() {
     type Send = Pin<Box<dyn Future<Output = Result<(), QueueSendError<u32>>> + std::marker::Send>>;
     let (sender, receiver) = bounded_queue::<u32>(2);
-    let sender: &'static QueueSender<u32> = Box::leak(Box::new(sender));
-    let never: &'static Cancellation = Box::leak(Box::new(Cancellation::never()));
+    // Borrowed for `'static` by the hooks, and freed at the end through these.
+    let (sender_box, never_box) = (
+        Box::into_raw(Box::new(sender)),
+        Box::into_raw(Box::new(Cancellation::never())),
+    );
+    // SAFETY: Both stay allocated until the end, after the sends that borrow
+    // them are dropped.
+    let (sender, never): (&'static QueueSender<u32>, &'static Cancellation) =
+        unsafe { (&*sender_box, &*never_box) };
     let receiver_hooks = Hooks::new();
     let mut receiver = receiver;
     let mut values = Vec::new();
@@ -546,14 +553,13 @@ fn a_notification_spent_on_another_slot_wakes_the_send_behind() {
         assert!(!receiver.shared.control().registry.is_room_awaited());
         assert_eq!(received(receiver), [10, 20]);
     }
-    // Free what was leaked for the hooks, once nothing borrows it.
+    // Free the sender and the cancellation, once nothing borrows them.
     drop(send);
     drop(Arc::into_inner(behind).expect("the hook that polled the send is gone"));
-    // SAFETY: Both were leaked from boxes above, and the sends that borrowed
-    // them are dropped.
+    // SAFETY: Made by `Box::into_raw` above, and no longer borrowed.
     unsafe {
-        drop(Box::from_raw(std::ptr::from_ref(sender).cast_mut()));
-        drop(Box::from_raw(std::ptr::from_ref(never).cast_mut()));
+        drop(Box::from_raw(sender_box));
+        drop(Box::from_raw(never_box));
     }
 }
 

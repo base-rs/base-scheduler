@@ -78,7 +78,7 @@ fn run<C: Channel, R: ResourceSource>(options: &Options, source: R) -> io::Resul
     let received = match options.workload {
         Workload::Local => local::<C>(options),
         Workload::Stream | Workload::Producers | Workload::Busy => threads::<C>(options),
-    }?;
+    };
     let mut sample =
         check(&received, options.messages).and_then(|()| interval.finish(options.messages))?;
     if options.queue != Queue::Crossbeam {
@@ -108,17 +108,9 @@ fn check(received: &Received, messages: u64) -> io::Result<()> {
     Ok(())
 }
 
-// Pin the calling thread, `thread` of the workload's, as `options` say.
-fn place(options: &Options, thread: usize) -> io::Result<()> {
-    options
-        .cpus
-        .for_thread(thread)
-        .map_or(Ok(()), affinity::pin)
-}
-
 // Fill the queue with a batch and drain it, on one thread, so that nothing waits.
-fn local<C: Channel>(options: &Options) -> io::Result<Received> {
-    place(options, 0)?;
+fn local<C: Channel>(options: &Options) -> Received {
+    affinity::place(&options.cpus, 0);
     let (sender, mut receiver) = C::new(options.length);
     let batch = options.batch as u64;
     let (mut received, wakes) = block_on(async {
@@ -144,29 +136,28 @@ fn local<C: Channel>(options: &Options) -> io::Result<Received> {
         received
     });
     received.consumer_wakes = wakes;
-    Ok(received)
+    received
 }
 
 // Producer threads send to a consumer on this thread.
-fn threads<C: Channel>(options: &Options) -> io::Result<Received> {
-    place(options, 0)?;
+fn threads<C: Channel>(options: &Options) -> Received {
+    affinity::place(&options.cpus, 0);
     let (sender, mut receiver) = C::new(options.length);
     let share = options.messages / options.producers;
     thread::scope(|scope| {
         let producers: Vec<_> = (0..options.producers)
             .map(|producer| {
                 let sender = sender.clone();
-                scope.spawn(move || -> io::Result<u64> {
-                    // A producer that cannot be placed sends nothing, so that the consumer ends.
-                    place(options, 1 + producer as usize)?;
-                    Ok(block_on(async {
+                scope.spawn(move || {
+                    affinity::place(&options.cpus, 1 + producer as usize);
+                    block_on(async {
                         for value in producer * share..(producer + 1) * share {
                             C::send(&sender, value)
                                 .await
                                 .expect("the receiver outlives every send");
                         }
                     })
-                    .1)
+                    .1
                 })
             })
             .collect();
@@ -192,10 +183,11 @@ fn threads<C: Channel>(options: &Options) -> io::Result<Received> {
             received
         });
         received.consumer_wakes = wakes;
-        for producer in producers {
-            received.producer_wakes += producer.join().unwrap()?;
-        }
-        Ok(received)
+        received.producer_wakes = producers
+            .into_iter()
+            .map(|producer| producer.join().unwrap())
+            .sum();
+        received
     })
 }
 
