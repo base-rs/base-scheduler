@@ -19,6 +19,8 @@ mod file_io;
 mod panic;
 #[cfg(unix)]
 mod pipe_io;
+#[cfg(any(windows, test))]
+mod read_shutdown;
 mod resolver;
 #[cfg(unix)]
 mod signal_service;

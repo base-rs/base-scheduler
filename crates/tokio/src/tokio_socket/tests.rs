@@ -658,7 +658,6 @@ fn established_stream_empty_reads_do_not_require_reactor_progress() {
     block_on(scheduler.shutdown());
 }
 
-#[cfg(unix)]
 fn tcp_pair() -> (std::net::TcpStream, std::net::TcpStream) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
@@ -2126,5 +2125,28 @@ fn a_writability_wait_after_a_socket_error_reports_readiness_at_a_second_error_t
                 .write_waiting
                 .store(false, Ordering::Release);
         }
+    });
+}
+
+// Windows refuses every receive after a read shutdown, but an operation whose attempt still would block, as this stand-in's does, must park again rather than complete each further wait on the shutdown.
+#[cfg(windows)]
+#[test]
+fn an_attempt_that_still_would_block_after_a_read_shutdown_waits_again() {
+    use futures_lite::future::{block_on, poll_once};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    crate::test_support::run(|| {
+        let scheduler = crate::test_support::scheduler();
+        let (native, _peer) = tcp_pair();
+        let socket = TokioSocket::new(&scheduler.runtime, native.into()).unwrap();
+        let attempts = AtomicUsize::new(0);
+        let mut operation = Box::pin(socket.io(Interest::Readable, |_| {
+            attempts.fetch_add(1, Ordering::Relaxed);
+            Err::<(), _>(io::ErrorKind::WouldBlock.into())
+        }));
+        assert!(block_on(poll_once(&mut operation)).is_none());
+        socket.shutdown(std::net::Shutdown::Read).unwrap();
+        assert!(block_on(poll_once(&mut operation)).is_none());
+        // The first attempt; one after the poll, which a Windows wait treats as readiness; and one more on the shutdown.
+        assert_eq!(attempts.load(Ordering::Relaxed), 3);
     });
 }

@@ -15,6 +15,8 @@ pub struct RegisteredSocket {
     // Declared first, so the reactor deregisters before the socket closes.
     fallback: OnceLock<async_io::Async<Descriptor>>,
     registering: Mutex<()>,
+    #[cfg(windows)]
+    read_shutdown: crate::read_shutdown::ReadShutdown,
     socket: socket2::Socket,
 }
 impl RegisteredSocket {
@@ -23,6 +25,8 @@ impl RegisteredSocket {
         socket.set_nonblocking(true).map(|()| Self {
             fallback: OnceLock::new(),
             registering: Mutex::new(()),
+            #[cfg(windows)]
+            read_shutdown: Default::default(),
             socket,
         })
     }
@@ -213,6 +217,15 @@ impl NativeSocket {
     pub(crate) fn get_ref(&self) -> &socket2::Socket {
         self.inner.get_ref()
     }
+    /// Shut down reads, writes, or both. On Windows a read shutdown also wakes the reads waiting on this socket, which Windows itself does not.
+    pub(crate) fn shutdown(&self, how: std::net::Shutdown) -> io::Result<()> {
+        let result = self.get_ref().shutdown(how);
+        #[cfg(windows)]
+        if result.is_ok() && how != std::net::Shutdown::Write {
+            self.inner.read_shutdown.shut();
+        }
+        result
+    }
     pub(crate) async fn io<Output, Operation>(
         &self,
         interest: Interest,
@@ -237,13 +250,25 @@ impl NativeSocket {
     where
         Operation: FnMut(&socket2::Socket) -> io::Result<Output> + Send,
     {
+        #[cfg(windows)]
+        let mut shutdown_seen = false;
         loop {
             // A pending descriptor must observe actual readiness before
             // retrying: an unrelated wake of the containing task says nothing
             // about this socket.
             let fallback = self.inner.fallback()?;
             let ready = match interest {
+                #[cfg(unix)]
                 Interest::Readable => reported(fallback.readable()).await,
+                // Windows reports a read shutdown to no read already waiting; the scheduler's own shutdown wakes it.
+                #[cfg(windows)]
+                Interest::Readable => {
+                    let ready = std::pin::pin!(reported(fallback.readable()));
+                    self.inner
+                        .read_shutdown
+                        .or_ready(ready, &mut shutdown_seen)
+                        .await
+                }
                 Interest::Writable => reported(fallback.writable()).await,
             };
             #[cfg(test)]

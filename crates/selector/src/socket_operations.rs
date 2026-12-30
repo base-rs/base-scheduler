@@ -587,7 +587,7 @@ impl SocketShutdown for ReadinessSelector {
         let socket = socket.retain();
         let completion = self
             .cleanup
-            .submit(move || socket.get_ref().shutdown(how))
+            .submit(move || socket.shutdown(how))
             .await
             .map_err(|error| io::Error::from(admission_error(error)))?;
         wait_close(completion).await
@@ -597,7 +597,7 @@ impl SocketShutdown for ReadinessSelector {
         self.check_open()?;
         let socket = socket.retain();
         self.cleanup
-            .submit(move || socket.get_ref().shutdown(how))
+            .submit(move || socket.shutdown(how))
             .await
             .map(drop)
             .map_err(|error| io::Error::from(admission_error(error)))
