@@ -208,7 +208,7 @@ fn a_parked_wait_reuses_the_slot_of_a_dropped_one() {
 }
 
 #[test]
-fn a_wait_dropped_after_the_shutdown_woke_it_finds_no_slot() {
+fn a_wait_dropped_after_the_shutdown_woke_it_puts_no_waker_back() {
     let shutdown = ReadShutdown::default();
     let (ready, polls) = (Cell::new(None), AtomicUsize::new(0));
     let mut seen = false;
@@ -223,7 +223,7 @@ fn a_wait_dropped_after_the_shutdown_woke_it_finds_no_slot() {
 }
 
 #[test]
-fn a_wait_reports_whether_the_reads_are_shut() {
+fn the_shutdown_state_reports_whether_the_reads_are_shut() {
     let shutdown = ReadShutdown::default();
     assert!(!shutdown.is_shut());
     shutdown.shut();
