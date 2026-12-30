@@ -53,6 +53,11 @@ fn lock(worker: &WorkerState) -> SpinGuard<'_, TimerQueue<Waker>> {
     worker.timers.queue.lock()
 }
 
+/// The registrations each worker's queue holds before refusing one. Every queue reserves the same capacity, and never grows, so the first worker's, which construction requires, stands for all; reading it takes that queue's lock, which keeps it out of `Shared`, whose layout the hot paths depend on.
+pub(crate) fn capacity(shared: &Shared) -> usize {
+    lock(&shared.workers[0]).capacity()
+}
+
 // The published deadline is a lower bound of the queue's earliest live deadline. Registration lowers it under the queue lock, and every pass that flushes the queue refreshes it exactly. Release leaves it early, which can only cause a redundant check. Every change is offered to the stall monitor, which wakes only for a deadline earlier than its plan. Both return whether the monitor needs waking; the caller unparks it after unlocking, keeping the syscall out of the critical section.
 fn lower(shared: &Shared, worker: &WorkerState, deadline: Instant) -> (bool, bool) {
     let deadline = nanos(worker, deadline);

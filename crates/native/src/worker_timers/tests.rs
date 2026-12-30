@@ -144,6 +144,43 @@ fn earlier_external_deadline_interrupts_worker_wait() {
 }
 
 #[test]
+fn every_workers_queue_refuses_registrations_beyond_the_reported_capacity() {
+    test_support::run(|| {
+        let scheduler = NativeScheduler::with_options(NativeOptions {
+            worker_count: 2,
+            timer_capacity: 5,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(scheduler.timer_capacity(), 5);
+        let never = Cancellation::never();
+        let deadline = scheduler.now() + Duration::from_secs(3600);
+        // Registrations from outside the workers alternate between them, so these fill both queues.
+        let mut waits: Vec<_> = (0..2 * scheduler.timer_capacity())
+            .map(|_| Box::pin(scheduler.sleep_until(deadline, &never)))
+            .collect();
+        for wait in &mut waits {
+            assert!(block_on(poll_once(wait)).is_none());
+        }
+        for owner in 0..2 {
+            assert_eq!(inspect(&scheduler.tasks.shared, owner), 5);
+        }
+        // The next two go to each worker in turn, and both are refused at once.
+        for _ in 0..2 {
+            assert_eq!(
+                block_on(scheduler.sleep_until(deadline, &never))
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::WouldBlock
+            );
+        }
+        drop(waits);
+        assert_eq!(scheduler.registrations(), 0);
+        block_on(scheduler.shutdown());
+    });
+}
+
+#[test]
 fn full_capacity_reclaims_cancelled_timers_and_shutdown_rejects_waits() {
     test_support::run(|| {
         let scheduler = NativeScheduler::with_options(NativeOptions {
@@ -154,9 +191,12 @@ fn full_capacity_reclaims_cancelled_timers_and_shutdown_rejects_waits() {
         .unwrap();
         let never = Cancellation::never();
         let deadline = scheduler.now() + Duration::from_secs(3600);
-        // The timer engine can round reservations up to its minimum batch size.
-        let capacity =
-            base_scheduler_timers::local::TimerQueue::<Waker>::with_capacity(1).capacity();
+        // The timer engine can round reservations up to its minimum batch size; the scheduler reports what it reserved, which is where refusal starts.
+        let capacity = scheduler.timer_capacity();
+        assert_eq!(
+            capacity,
+            base_scheduler_timers::local::TimerQueue::<Waker>::with_capacity(1).capacity()
+        );
         let mut waits: Vec<_> = (0..capacity)
             .map(|_| Box::pin(scheduler.sleep_until(deadline, &never)))
             .collect();

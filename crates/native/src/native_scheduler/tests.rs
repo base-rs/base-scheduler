@@ -103,6 +103,30 @@ fn blocking_options_reach_the_selector() {
 }
 
 #[test]
+fn timer_capacity_defaults_to_16_384_per_worker_and_reports_the_reservation() {
+    assert_eq!(NativeOptions::default().timer_capacity, 16_384);
+    assert_eq!(NativeExecutorOptions::default().timer_capacity, 16_384);
+    let scheduler = NativeScheduler::with_options(NativeOptions {
+        worker_count: 2,
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(scheduler.timer_capacity(), 16_384);
+    block_on(scheduler.shutdown());
+    let scheduler = NativeScheduler::with_selector(
+        ReadinessSelector::new().unwrap(),
+        NativeExecutorOptions {
+            worker_count: 2,
+            timer_capacity: 3_000,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(scheduler.timer_capacity(), 3_000);
+    block_on(scheduler.shutdown());
+}
+
+#[test]
 fn zero_executor_workers_and_timer_slots_are_rejected() {
     for options in [
         NativeOptions {
