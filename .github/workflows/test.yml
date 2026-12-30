@@ -268,9 +268,10 @@ jobs:
     needs: [test, test-result]
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    # One report at a time, so that two failing runs do not both open the issue.
+    # One report at a time, so that two failing runs do not both open the issue, and every waiting report kept in order rather than replaced by the newest.
     concurrency:
       group: ${{ github.workflow }}-macos-on-main
+      queue: max
     permissions:
       actions: read
       issues: write
