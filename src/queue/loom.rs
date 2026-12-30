@@ -251,3 +251,34 @@ fn a_notified_send_dropped_unsent_passes_the_room_on() {
         ));
     });
 }
+
+// The receiver takes a value while its sender is still waking it, and parks
+// again; a second send that finds it parked then may leave the wake to the
+// first sender. Counted, as loom's waits may wake spuriously, so that a lost
+// wake shows as a missing count rather than a deadlock.
+#[test]
+fn a_send_left_to_the_waking_sender_wakes_the_receiver() {
+    model(2, || {
+        let (sender, mut receiver) = bounded_queue(4);
+        let other = sender.clone();
+        let woken = Arc::new(AtomicUsize::new(0));
+        let waker = Waker::from(std::sync::Arc::new(Flag(woken.clone())));
+        let mut context = Context::from_waker(&waker);
+        let mut values = Vec::new();
+        let mut poll = |receiver: &mut crate::QueueReceiver<u32>| {
+            receiver.poll_receive(&mut context, 8, |value| values.push(value))
+        };
+        assert!(poll(&mut receiver).is_pending());
+        let first = thread::spawn(move || sender.try_send(1).unwrap());
+        while woken.load(Ordering::Relaxed) == 0 {
+            thread::yield_now();
+        }
+        assert!(poll(&mut receiver).is_ready());
+        assert!(poll(&mut receiver).is_pending());
+        other.try_send(2).unwrap();
+        first.join().unwrap();
+        assert!(woken.load(Ordering::Relaxed) >= 2);
+        assert!(poll(&mut receiver).is_ready());
+        assert_eq!(values, [1, 2]);
+    });
+}

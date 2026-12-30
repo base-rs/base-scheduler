@@ -540,10 +540,55 @@ fn a_notification_spent_on_another_slot_wakes_the_send_behind() {
         Poll::Ready(Ok(()))
     ));
     receiver_hooks.clear();
-    let mut receiver = receiver.lock().unwrap();
-    let receiver = receiver.as_mut().unwrap();
-    assert!(!receiver.shared.control().registry.is_room_awaited());
-    assert_eq!(received(receiver), [10, 20]);
+    {
+        let mut receiver = receiver.lock().unwrap();
+        let receiver = receiver.as_mut().unwrap();
+        assert!(!receiver.shared.control().registry.is_room_awaited());
+        assert_eq!(received(receiver), [10, 20]);
+    }
+    // Free what was leaked for the hooks, once nothing borrows it.
+    drop(send);
+    drop(Arc::into_inner(behind).expect("the hook that polled the send is gone"));
+    // SAFETY: Both were leaked from boxes above, and the sends that borrowed
+    // them are dropped.
+    unsafe {
+        drop(Box::from_raw(std::ptr::from_ref(sender).cast_mut()));
+        drop(Box::from_raw(std::ptr::from_ref(never).cast_mut()));
+    }
+}
+
+#[test]
+fn a_woken_send_whose_room_is_taken_keeps_its_place() {
+    let (sender, mut receiver) = bounded_queue(1);
+    sender.try_send(0).unwrap();
+    let first = Hooks::new();
+    let second = Hooks::new();
+    let never = Cancellation::never();
+    let mut oldest = pin!(sender.send(1, &never));
+    let mut behind = pin!(sender.send(2, &never));
+    assert!(poll_send(oldest.as_mut(), &first.waker()).is_pending());
+    assert!(poll_send(behind.as_mut(), &second.waker()).is_pending());
+    // The drain wakes the oldest send, and a send that had not waited takes
+    // the slot before it runs.
+    assert_eq!(received(&mut receiver), [0]);
+    assert_eq!((first.wakes(), second.wakes()), (1, 0));
+    sender.try_send(3).unwrap();
+    assert!(poll_send(oldest.as_mut(), &first.waker()).is_pending());
+    // The oldest send is still first: the next drain wakes it, not the one
+    // behind.
+    assert_eq!(received(&mut receiver), [3]);
+    assert_eq!((first.wakes(), second.wakes()), (2, 0));
+    assert_eq!(
+        poll_send(oldest.as_mut(), &first.waker()),
+        Poll::Ready(Ok(()))
+    );
+    assert_eq!(received(&mut receiver), [1]);
+    assert_eq!(second.wakes(), 1);
+    assert_eq!(
+        poll_send(behind.as_mut(), &second.waker()),
+        Poll::Ready(Ok(()))
+    );
+    assert_eq!(received(&mut receiver), [2]);
 }
 
 #[test]

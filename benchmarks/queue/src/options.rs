@@ -50,6 +50,34 @@ pub struct Options {
     pub producers: u64,
     /// Dependent multiply-add steps for each message the `Busy` consumer takes.
     pub work: u64,
+    /// The CPUs the threads are pinned to, the consumer to the first and the producers to the rest in turn, or none
+    /// to leave them where the operating system puts them.
+    pub cpus: Cpus,
+}
+
+/// A list of CPUs, written `2,3`.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Cpus(pub Vec<usize>);
+
+impl Cpus {
+    /// The CPU for thread `thread`, the consumer's being 0, if pinned.
+    pub fn for_thread(&self, thread: usize) -> Option<usize> {
+        (!self.0.is_empty()).then(|| self.0[thread % self.0.len()])
+    }
+}
+
+impl FromStr for Cpus {
+    type Err = String;
+
+    fn from_str(list: &str) -> Result<Self, String> {
+        list.split(',')
+            .map(|cpu| {
+                cpu.parse()
+                    .map_err(|_| "expected CPU numbers, as 2,3".to_owned())
+            })
+            .collect::<Result<_, _>>()
+            .map(Self)
+    }
 }
 
 impl Workload {
@@ -121,6 +149,7 @@ impl Options {
             } else {
                 0
             },
+            cpus: arguments.take("cpus", Cpus::default())?,
         };
         arguments.finish(workload)?;
         if workload == Workload::Local && options.batch > options.length {
@@ -144,6 +173,7 @@ impl Options {
             "batch": self.batch,
             "producers": self.producers,
             "work": self.work,
+            "cpus": self.cpus.0,
         })
     }
 }
@@ -212,6 +242,7 @@ const OPTIONS: &[&str] = &[
     "batch",
     "producers",
     "work",
+    "cpus",
 ];
 
 fn invalid(message: impl Into<String>) -> io::Error {

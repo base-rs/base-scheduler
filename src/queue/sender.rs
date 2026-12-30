@@ -2,7 +2,7 @@
 // Copyright, 2026, by Samuel Williams.
 
 use super::shared::{PARKED, RECEIVER_GONE, SENDERS_GONE, Shared};
-use super::waiters::{Kind, Listed, Wait};
+use super::waiters::{Kind, Listed, Place, Wait};
 use crate::sync::{Arc, Ordering, fence};
 use crate::{Cancellation, QueueSendError, QueueTrySendError, budget};
 use std::fmt;
@@ -11,7 +11,8 @@ use std::mem::ManuallyDrop;
 use std::pin::{Pin, pin};
 use std::task::{Context, Poll};
 
-/// The sending side of a [`bounded_queue`](crate::bounded_queue()): cloned for each producer, and usable from any thread or task.
+/// The sending side of a [`bounded_queue`](crate::bounded_queue()): cloned for each producer, and usable from any
+/// thread or task.
 ///
 /// A send moves its value into a slot of the queue's ring, allocating nothing, and wakes the receiver only if it waits.
 pub struct QueueSender<T> {
@@ -49,10 +50,13 @@ impl<T> QueueSender<T> {
     /// Queue `value`, waiting while the queue is full, or return it: [`Closed`](QueueSendError::Closed) once the
     /// receiver is gone, and [`Cancelled`](QueueSendError::Cancelled) if `cancellation` is requested first.
     ///
-    /// A send that finds room at once spends a unit of the [cooperative budget](crate::budget), so a producer whose queue
-    /// never fills still gives way; a send that waits gives the unit back, and spends none once woken and queued. Senders waiting for room are woken oldest first, as the receiver frees slots, and wait
-    /// without allocating. Pre-cancellation returns the value without queuing it; dropping the future before it
-    /// completes drops the value unqueued.
+    /// A send that finds room at once spends a unit of the [cooperative budget](crate::budget), so a producer whose
+    /// queue never fills still gives way; a send that waits gives the unit back, and spends none once woken and queued.
+    ///
+    /// Sends waiting for room wait without allocating, and are woken oldest first as the receiver frees slots. A send
+    /// that has not waited may take a slot freed for a woken one, which then keeps its place at the front, to be woken
+    /// first again: the order holds among waiting sends, not between them and new ones. Pre-cancellation returns the
+    /// value without queuing it; dropping the future before it completes drops the value unqueued.
     ///
     /// ```
     /// use base_scheduler::{Cancellation, bounded_queue};
@@ -88,6 +92,10 @@ impl<T> QueueSender<T> {
         let mut value = Some(value);
         let mut wait = pin!(Wait::new(&self.shared.control().registry, Kind::Room));
         let mut cancelled = pin!(cancellation.cancelled());
+        // Where the wait goes on the list: at the back the first time, and at
+        // the front once a drain has woken it, so that a wait whose room a
+        // send that had not waited took keeps its place.
+        let mut place = Place::Back;
         poll_fn(|context| {
             if cancelled.as_mut().poll(context).is_ready() {
                 return Poll::Ready(Err(QueueSendError::Cancelled(take(&mut value))));
@@ -95,7 +103,7 @@ impl<T> QueueSender<T> {
             if wait.as_mut().poll_notified(context).is_pending() {
                 return Poll::Pending;
             }
-            // Not listed, or taken off by a drain: look for room.
+            // Not listed yet, or taken off by a drain: look for room.
             match self.try_send(take(&mut value)) {
                 Ok(()) => return Poll::Ready(Ok(())),
                 Err(QueueTrySendError::Closed(back)) => {
@@ -103,9 +111,10 @@ impl<T> QueueSender<T> {
                 }
                 Err(QueueTrySendError::Full(back)) => value = Some(back),
             }
-            if wait.as_mut().list(context) == Listed::Closed {
+            if wait.as_mut().list(context, place) == Listed::Closed {
                 return Poll::Ready(Err(QueueSendError::Closed(take(&mut value))));
             }
+            place = Place::Front;
             // Listed: look again, so that either this finds the room or the
             // drain that makes it finds the wait listed. A receiver that went
             // meanwhile wakes the wait, which then finds it gone.
@@ -156,7 +165,7 @@ impl<T> QueueSender<T> {
                 // Only the receiver going away takes the wait off.
                 return wait.as_mut().poll_notified(context);
             }
-            if wait.as_mut().list(context) == Listed::Closed {
+            if wait.as_mut().list(context, Place::Back) == Listed::Closed {
                 return Poll::Ready(());
             }
             listed = true;

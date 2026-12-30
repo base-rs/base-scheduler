@@ -55,8 +55,9 @@ impl<T> QueueReceiver<T> {
     /// It returns 0 once every sender is gone and the queue is empty, and at once for a `count_limit` of 0.
     ///
     /// A batch spends one unit of the [cooperative budget](crate::budget), however many values it moves. Waiting
-    /// stores the task's waker, cloning it only when it changed, and is woken at most once, by the sender that next
-    /// publishes a value. Pre-cancellation returns [`Cancelled`] without receiving; values ready when it is polled
+    /// stores the task's waker, cloning it only when it changed, and is woken once, by the first value or the last
+    /// sender's drop; a receiver polled and waiting again while a sender is still waking it may be woken once more.
+    /// Pre-cancellation returns [`Cancelled`] without receiving; values ready when it is polled
     /// win over a cancellation requested while it waited, unless that poll gives way to the budget.
     ///
     /// ```
@@ -148,8 +149,9 @@ impl<T> QueueReceiver<T> {
         let shared = &*self.shared;
         let state = &shared.control().state;
         if current & WAKING != 0 {
-            // A sender is waking the waker stored before, which it will wake
-            // again if this parks: park, if it is this task's.
+            // A sender is waking the waker stored before, and one that finds
+            // this parked meanwhile leaves the wake to it: park, if it is
+            // this task's.
             // SAFETY: Only the receiver writes the cell.
             if !unsafe { shared.stored_waker_wakes(context) } {
                 // Another task's, as after the receiver moved: wake this one,

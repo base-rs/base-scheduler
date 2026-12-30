@@ -82,6 +82,49 @@ fn every_workload_carries_every_message_on_every_queue() {
     }
 }
 
+// Pinned to the CPU each thread already runs on, and failing where a thread cannot be pinned, with no record.
+#[cfg(target_os = "linux")]
+#[test]
+fn threads_run_on_the_cpus_given() {
+    // SAFETY: Reads the calling thread's CPU.
+    let cpu = unsafe { libc::sched_getcpu() }.to_string();
+    let pinned = |workload: &str, cpus: &str| {
+        let arguments = ["--workload", workload, "--messages", "64", "--cpus", cpus];
+        // On a thread of its own, which pinning would otherwise leave pinned.
+        let options = options(&arguments);
+        thread::spawn(move || measure(&options, TestSource::default()))
+            .join()
+            .unwrap()
+    };
+    for workload in ["local", "stream"] {
+        let record = pinned(workload, &cpu).unwrap();
+        let record = serde_json::to_value(record).unwrap();
+        assert_eq!(record["parameters"]["cpus"][0], cpu.parse::<u64>().unwrap());
+    }
+    let beyond = pinned("local", "100000").unwrap_err();
+    assert_eq!(beyond.kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(beyond.to_string(), "CPU 100000 is beyond a CPU set's 1024");
+    // The consumer is placed, and its producer is not.
+    let producer = pinned("stream", &format!("{cpu},100000")).unwrap_err();
+    assert_eq!(producer.kind(), io::ErrorKind::InvalidInput);
+    // The highest CPU a set holds, which no test host has.
+    let absent = pinned("local", "1023").unwrap_err();
+    assert!(
+        absent
+            .to_string()
+            .starts_with("pinning a thread to CPU 1023: "),
+        "{absent}"
+    );
+}
+
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn threads_are_pinned_only_on_linux() {
+    let error = measure(&options(&["--cpus", "0"]), TestSource::default()).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+    assert_eq!(error.to_string(), "--cpus pins threads only on Linux");
+}
+
 #[test]
 fn a_measurement_without_resource_usage_fails() {
     let options = options(&["--messages", "8"]);
@@ -142,9 +185,19 @@ fn options_have_defaults_and_reject_what_does_not_apply() {
         defaults.parameters(),
         serde_json::json!({
             "workload": "local", "queue": "base", "messages": 3_200_000, "length": 256, "batch": 32,
-            "producers": 1, "work": 0,
+            "producers": 1, "work": 0, "cpus": [],
         })
     );
+    let pinned = options(&["--cpus", "2,3"]);
+    assert_eq!(pinned.cpus, Cpus(vec![2, 3]));
+    assert_eq!(pinned.parameters()["cpus"], serde_json::json!([2, 3]));
+    assert_eq!(
+        (0..3)
+            .map(|thread| pinned.cpus.for_thread(thread))
+            .collect::<Vec<_>>(),
+        [Some(2), Some(3), Some(2)]
+    );
+    assert_eq!(defaults.cpus.for_thread(0), None);
     assert_eq!(options(&["--workload", "producers"]).producers, 4);
     assert_eq!(options(&["--workload", "busy"]).work, 40);
     assert_eq!(options(&["--workload", "busy", "--work", "0"]).work, 0);
@@ -179,6 +232,10 @@ fn options_have_defaults_and_reject_what_does_not_apply() {
         (
             &["--workload", "busy", "--work", "some"],
             "invalid --work \"some\": invalid digit found in string",
+        ),
+        (
+            &["--cpus", "2,x"],
+            "invalid --cpus \"2,x\": expected CPU numbers, as 2,3",
         ),
         (&["--size", "1"], "unknown option --size"),
         (

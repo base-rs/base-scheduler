@@ -29,7 +29,7 @@
 // fences, then loads the state: either the receiver's second look finds the
 // value, or the sender finds `PARKED`. The one sender that exchanges `PARKED`
 // for `WAKING` wakes the stored waker by reference, and clears `WAKING`. So a
-// receiver is woken at most once each time it parks, and while it is busy
+// receiver is woken once each time it parks, and while it is busy
 // senders only read the state, whose line then stays shared in their caches.
 // The waker cell belongs to the receiver while neither bit is set, and to the
 // waking sender while `WAKING` is.
@@ -40,7 +40,8 @@
 // look, so it wakes the receiver again only if another sender, finding it
 // parked meanwhile, left the wake to it, which that sender records with
 // `WAKE_AGAIN`. A sender streaming to a receiver that keeps up so wakes it
-// once per park, rather than once more each time it catches up.
+// once per park, rather than once more each time it catches up; a park made
+// while a sender is waking the one before may be woken by both.
 
 use super::waiters::Registry;
 use crate::sync::{Arc, AtomicUsize, Ordering, UnsafeCell, fence};

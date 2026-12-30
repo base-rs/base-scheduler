@@ -13,9 +13,10 @@ target/release/base-scheduler-benchmark-queue --workload stream --queue base --m
 | `--queue` | `base` | `base`, `tokio`, `kanal` or `crossbeam`. Crossbeam blocks threads rather than waiting as a future, and kanal spins and yields before it waits; both trade CPU time for fewer wakes. |
 | `--messages` | 3,200,000 | Messages in all, a multiple of `--producers`. |
 | `--length` | 256 | The queue's length limit. |
-| `--batch` | 32 | The most messages one receive takes, and for `local` the messages sent before each drain, at most `--length`. Kanal and crossbeam take a batch by trying to receive after the first message. |
+| `--batch` | 32 | The most messages one receive takes, and for `local` the messages sent before each drain, at most `--length`. Tokio takes a batch with `recv_many`, kanal with `drain_into`, which takes everything ready under one lock and keeps what is beyond the batch for the next receive, and crossbeam by trying to receive after the first message. |
 | `--producers` | 4 | Producer threads, for `producers` only. |
 | `--work` | 40 | Dependent multiply-add steps per message on the consumer, for `busy` only. |
+| `--cpus` | none | CPUs to pin the threads to, on Linux, as `2,3`: the consumer to the first, the producers to the rest in turn, or to the first if there is only one. The record's parameters carry the list, empty when the threads are left where the operating system puts them. For a cross-thread workload, give CPUs on different physical cores. |
 
 The process writes one `base-benchmark` record: wall and CPU time for all the messages, and for the asynchronous queues `consumer_wakes` and `producer_wakes`, the thread wakes on each side. It checks that every message arrived once, and fails without a record otherwise. For instructions per message, run it under `callgrind` or `perf stat -e instructions:u` at two message counts and take the difference, which removes start-up.
 

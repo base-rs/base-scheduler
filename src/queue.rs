@@ -25,7 +25,8 @@ pub use sender::QueueSender;
 /// The queue's ring is allocated here, once, and a value moves into a slot of it and out again, so sending and
 /// receiving allocate nothing and copy only the value itself: a [`SharedBuffer`](crate::SharedBuffer) or an
 /// [`OwnedBuffer`](crate::OwnedBuffer) carries its payload across without copying it. The receiver takes values in
-/// batches, and a sender wakes it only when it waits, at most once each time it does.
+/// batches, and a sender wakes it only when it waits, once each time it does, or twice if it waits again while being
+/// woken.
 ///
 /// A full queue makes [`QueueSender::send`] wait, which is the producer's backpressure, and
 /// [`QueueSender::try_send`] return its value. Once the receiver is gone, sends fail with their value, except that a

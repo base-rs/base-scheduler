@@ -78,20 +78,36 @@ struct Node {
 
 impl List {
     // SAFETY: `node` must be alive and off every list, and the lock held.
-    unsafe fn push(&mut self, node: NonNull<UnsafeCell<Node>>) {
-        let tail = self.tail;
+    unsafe fn push(&mut self, node: NonNull<UnsafeCell<Node>>, place: Place) {
         // SAFETY: As the caller promises.
         unsafe {
-            node.as_ref().with_mut(|node| {
-                (*node).previous = tail;
-                (*node).next = None;
-            });
-            match tail {
-                Some(tail) => tail.as_ref().with_mut(|tail| (*tail).next = Some(node)),
-                None => self.head = Some(node),
+            match place {
+                Place::Back => {
+                    let tail = self.tail;
+                    node.as_ref().with_mut(|node| {
+                        (*node).previous = tail;
+                        (*node).next = None;
+                    });
+                    match tail {
+                        Some(tail) => tail.as_ref().with_mut(|tail| (*tail).next = Some(node)),
+                        None => self.head = Some(node),
+                    }
+                    self.tail = Some(node);
+                }
+                Place::Front => {
+                    let head = self.head;
+                    node.as_ref().with_mut(|node| {
+                        (*node).previous = None;
+                        (*node).next = head;
+                    });
+                    match head {
+                        Some(head) => head.as_ref().with_mut(|head| (*head).previous = Some(node)),
+                        None => self.tail = Some(node),
+                    }
+                    self.head = Some(node);
+                }
             }
         }
-        self.tail = Some(node);
     }
 
     // SAFETY: `node` must be on this list, and the lock held.
@@ -226,6 +242,16 @@ pub(super) struct Wait<'a> {
 // fields.
 unsafe impl Send for Wait<'_> {}
 
+// Where a wait goes on its list.
+#[derive(Clone, Copy)]
+pub(super) enum Place {
+    // Behind every wait listed before it.
+    Back,
+    // Ahead of them: a wait whose turn came and went, as a woken wait for room
+    // that a send that had not waited took.
+    Front,
+}
+
 // What listing a wait found.
 #[derive(Debug, Eq, PartialEq)]
 pub(super) enum Listed {
@@ -324,8 +350,8 @@ impl<'a> Wait<'a> {
         }
     }
 
-    // List the wait, unlisted, to wake `context`'s waker.
-    pub(super) fn list(self: Pin<&mut Self>, context: &mut Context<'_>) -> Listed {
+    // List the wait, unlisted, at `place`, to wake `context`'s waker.
+    pub(super) fn list(self: Pin<&mut Self>, context: &mut Context<'_>, place: Place) -> Listed {
         let (registry, kind, node, linked) = self.parts();
         debug_assert!(!*linked);
         let waker = context.waker().clone();
@@ -342,7 +368,7 @@ impl<'a> Wait<'a> {
                 (*node).waker = Some(waker);
                 (*node).notified = false;
             });
-            waits.list(kind).push(node);
+            waits.list(kind).push(node, place);
         }
         if kind == Kind::Room {
             registry.room_waiting.store(

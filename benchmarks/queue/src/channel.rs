@@ -115,36 +115,58 @@ impl Channel for Tokio {
 
 pub struct Kanal;
 
+/// Kanal's receiver, with the values its last drain took beyond a batch.
+pub struct KanalReceiver {
+    receiver: kanal::AsyncReceiver<u64>,
+    drained: Vec<u64>,
+    // The first of `drained` not yet received.
+    next: usize,
+}
+
 impl Channel for Kanal {
     type Sender = kanal::AsyncSender<u64>;
-    type Receiver = kanal::AsyncReceiver<u64>;
+    type Receiver = KanalReceiver;
 
     fn new(length: usize) -> (Self::Sender, Self::Receiver) {
-        kanal::bounded_async(length)
+        let (sender, receiver) = kanal::bounded_async(length);
+        (
+            sender,
+            KanalReceiver {
+                receiver,
+                // A drain takes the queue and the values of waiting senders, so that it reserves more only beyond
+                // `length` waiting senders.
+                drained: Vec::with_capacity(2 * length),
+                next: 0,
+            },
+        )
     }
 
     async fn send(sender: &Self::Sender, value: u64) -> Result<(), Closed> {
         sender.send(value).await.map_err(|_| Closed)
     }
 
-    // Kanal takes one value at a time: wait for the first, then take what else is ready.
-    async fn receive(
-        receiver: &mut Self::Receiver,
-        batch: usize,
-        mut each: impl FnMut(u64),
-    ) -> usize {
-        let Ok(first) = receiver.recv().await else {
-            return 0;
-        };
-        each(first);
-        let mut count = 1;
-        while count < batch {
-            match receiver.try_recv() {
-                Ok(Some(value)) => each(value),
-                _ => break,
+    // Kanal's batch is `drain_into`, which takes everything ready under one lock: take that, waiting for one value
+    // when nothing is, and receive it a batch at a time.
+    async fn receive(receiver: &mut Self::Receiver, batch: usize, each: impl FnMut(u64)) -> usize {
+        if receiver.next == receiver.drained.len() {
+            receiver.drained.clear();
+            receiver.next = 0;
+            // Fails only once the receiver is gone, which it is not while borrowed.
+            let _ = receiver.receiver.drain_into(&mut receiver.drained);
+            if receiver.drained.is_empty() {
+                let Ok(first) = receiver.receiver.recv().await else {
+                    return 0;
+                };
+                receiver.drained.push(first);
             }
-            count += 1;
         }
+        let end = receiver.drained.len().min(receiver.next + batch);
+        receiver.drained[receiver.next..end]
+            .iter()
+            .copied()
+            .for_each(each);
+        let count = end - receiver.next;
+        receiver.next = end;
         count
     }
 }

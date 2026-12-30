@@ -14,6 +14,9 @@ kanal = "0.1.1"
 serde_json = "1"
 tokio = { version = "1.53.3", features = ["sync"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
 # Scenarios for `cargo bake benchmark:*` and the `base-benchmark` command. Message counts are in `measure-arguments`, so that smoke runs replace them. Each scenario compares the queues in each round.
 [package.metadata.base-benchmark]
 smoke-arguments = ["--messages", "1000"]

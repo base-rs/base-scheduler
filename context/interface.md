@@ -258,11 +258,11 @@ Dropping an ordinary clock wait releases its registration. Reusable timer waits 
 | Method | Arguments → result | Semantics |
 | --- | --- | --- |
 | `QueueSender::try_send` | `(value) → Result<(), QueueTrySendError<T>>` synchronously | Queue the value at once, or return it as `Full` or, once the receiver is gone, `Closed`. |
-| `send` | `(value, C) → Result<(), QueueSendError<T>>` | Wait for room, oldest waiting send first, and queue the value. Returns it as `Closed` once the receiver is gone, or `Cancelled`; a pre-cancelled send queues nothing even with room. Dropping a waiting send drops its value, and passes on room it was woken for. |
+| `send` | `(value, C) → Result<(), QueueSendError<T>>` | Wait for room and queue the value. Waiting sends are woken oldest first; a send that has not waited may take a slot freed for a woken one, which keeps its place at the front. Returns it as `Closed` once the receiver is gone, or `Cancelled`; a pre-cancelled send queues nothing even with room. Dropping a waiting send drops its value, and passes on room it was woken for. |
 | `is_closed`, `closed` | `() → bool` / `() → ()` asynchronously | Whether, or once, the receiver is gone. |
 | `clone` | `() → QueueSender<T>` | Another sender. The queue ends once every sender is dropped. `QueueSender` is `Send + Sync` for `T: Send`. |
 | `QueueReceiver::try_receive` | `(count_limit, into: FnMut(T)) → usize` synchronously | Move up to `count_limit` ready values into `into`, in order, returning how many. |
-| `poll_receive` | `(&mut Context, count_limit, into) → Poll<usize>` | As `try_receive`, waiting when nothing is ready; `Ready(0)` once every sender is gone and nothing remains, or at once for a limit of 0. A waiting receiver is woken once, by the first value or the last sender's drop. |
+| `poll_receive` | `(&mut Context, count_limit, into) → Poll<usize>` | As `try_receive`, waiting when nothing is ready; `Ready(0)` once every sender is gone and nothing remains, or at once for a limit of 0. A waiting receiver is woken once, by the first value or the last sender's drop, or twice if it waits again while a sender is still waking it. |
 | `receive` | `(count_limit, into, C) → Result<usize, Cancelled>` | `poll_receive` as a future. Pre-cancelled, it takes nothing; once waiting, values ready when it is polled win over cancellation, unless that poll gives way to the budget. |
 | `ready_values` | `() → impl Iterator<Item = &T>` | Lend the values ready now, which stay ready until this receiver takes them. |
 | `is_closed` | `() → bool` | Whether every sender is gone; values may remain. |
