@@ -30,8 +30,17 @@ impl SpawnFixture for NativeScheduler {
     }
 }
 fn run(test: impl AsyncFnOnce(&NativeScheduler) + Send + 'static) {
+    run_on(test_support::scheduler, test);
+}
+fn run_exclusive(test: impl AsyncFnOnce(&NativeScheduler) + Send + 'static) {
+    run_on(test_support::exclusive_scheduler, test);
+}
+fn run_on(
+    build: fn() -> NativeScheduler,
+    test: impl AsyncFnOnce(&NativeScheduler) + Send + 'static,
+) {
     test_support::run(move || {
-        let scheduler = test_support::scheduler();
+        let scheduler = build();
         let result = catch_unwind(AssertUnwindSafe(|| block_on(test(&scheduler))));
         block_on(scheduler.shutdown());
         if let Err(payload) = result {
@@ -45,6 +54,13 @@ mod conformance {
 mod dispatch {
     base_scheduler_conformance::spawn_dispatch_tests!(run: super::run);
 }
+// The same, under exclusive placement (`design/exclusive-placement.md`, requirement 5).
+mod exclusive_conformance {
+    base_scheduler_conformance::spawn_tests!(run: super::run_exclusive);
+}
+mod exclusive_dispatch {
+    base_scheduler_conformance::spawn_dispatch_tests!(run: super::run_exclusive);
+}
 
 impl SpawnScopedFixture for NativeScheduler {
     type Scheduler = Self;
@@ -56,17 +72,27 @@ impl SpawnScopedFixture for NativeScheduler {
     }
 }
 // Two workers, so that scoped tasks can be observed running in parallel.
-fn scoped_scheduler() -> NativeScheduler {
+fn scoped_scheduler(placement: crate::TaskPlacement) -> NativeScheduler {
     NativeScheduler::with_options(crate::NativeOptions {
         worker_count: 2,
         blocking_operation_thread_count: 4,
+        placement,
         ..Default::default()
     })
     .unwrap()
 }
 fn run_scoped(test: impl FnOnce(&NativeScheduler) + Send + 'static) {
+    run_scoped_under(crate::TaskPlacement::WorkStealing, test);
+}
+fn run_scoped_exclusive(test: impl FnOnce(&NativeScheduler) + Send + 'static) {
+    run_scoped_under(crate::TaskPlacement::Exclusive, test);
+}
+fn run_scoped_under(
+    placement: crate::TaskPlacement,
+    test: impl FnOnce(&NativeScheduler) + Send + 'static,
+) {
     test_support::run(move || {
-        let scheduler = scoped_scheduler();
+        let scheduler = scoped_scheduler(placement);
         let result = catch_unwind(AssertUnwindSafe(|| test(&scheduler)));
         block_on(scheduler.shutdown());
         if let Err(payload) = result {
@@ -76,6 +102,9 @@ fn run_scoped(test: impl FnOnce(&NativeScheduler) + Send + 'static) {
 }
 mod scoped {
     base_scheduler_conformance::spawn_scoped_tests!(run: super::run_scoped);
+}
+mod exclusive_scoped {
+    base_scheduler_conformance::spawn_scoped_tests!(run: super::run_scoped_exclusive);
 }
 
 #[test]
@@ -217,7 +246,8 @@ fn rejected_future_destructors_can_close_admission_again() {
         }
     }
     test_support::run(|| {
-        let service = Arc::new(TaskService::new(1, 8, true).unwrap());
+        let service =
+            Arc::new(TaskService::new(1, 8, true, crate::TaskPlacement::WorkStealing).unwrap());
         service.close();
         let guard = CloseOnDrop(Arc::clone(&service));
         assert!(matches!(
@@ -683,7 +713,7 @@ fn independently_driven_selectors_also_report_worker_startup_failures() {
     // The third thread is the stall monitor.
     for fail_after in [0, 1, 2] {
         thread::FAIL_AFTER.set(Some(fail_after));
-        assert!(TaskService::new(2, 8, true).is_err());
+        assert!(TaskService::new(2, 8, true, crate::TaskPlacement::WorkStealing).is_err());
         thread::FAIL_AFTER.set(None);
     }
 }

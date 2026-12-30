@@ -321,3 +321,41 @@ fn idle_workers_assist_only_victims_marked_stuck() {
     assert!(!assist(&shared, 0, &mut expired));
     drop(held);
 }
+
+// A host that runs a pass on one of the scheduler's own workers breaks `MonitorHost::start`'s contract, which debug builds check.
+#[cfg(debug_assertions)]
+#[test]
+fn a_pass_run_on_a_worker_breaks_the_hosts_contract() {
+    crate::test_support::run(|| {
+        let scheduler = Arc::new(
+            crate::NativeScheduler::with_options(crate::NativeOptions {
+                worker_count: 1,
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        let shared = Arc::downgrade(&scheduler.tasks.shared);
+        crate::test_support::step("running a pass on the worker");
+        let task = scheduler
+            .spawn_on_worker(0, async move {
+                let mut passes = Passes::new(shared);
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| passes.run()))
+                    .map(|_| ())
+                    .map_err(|payload| {
+                        payload
+                            .downcast_ref::<&str>()
+                            .map(|message| message.to_string())
+                    })
+            })
+            .unwrap();
+        let outcome = futures_lite::future::block_on(task).unwrap();
+        assert_eq!(
+            outcome,
+            Err(Some(String::from(
+                "a monitor pass must not run on its scheduler's workers (`MonitorHost::start`)"
+            )))
+        );
+        crate::test_support::step("shutting down");
+        futures_lite::future::block_on(scheduler.shutdown());
+    });
+}

@@ -1049,3 +1049,180 @@ fn freezing_a_batch_leaves_the_emptied_queue_for_wakes() {
     stolen.sort_unstable();
     assert_eq!(stolen, [4, 5]);
 }
+
+/// As `workers`, with rescue on, under exclusive placement (`TaskPlacement::Exclusive`).
+fn exclusive_workers(
+    count: usize,
+) -> (
+    std::sync::Arc<crate::task_service::Shared>,
+    crate::task_service::TaskService,
+    super::LocalWorker,
+    Vec<[Worker<Runnable>; 2]>,
+) {
+    use crate::task_service::{Shared, TaskService};
+    use std::sync::Arc;
+    let mut queues: Vec<[Worker<Runnable>; 2]> = (0..count)
+        .map(|_| std::array::from_fn(|_| Worker::new_fifo()))
+        .collect();
+    let shared = Arc::new(Shared::new(&queues, 8, true).placed(crate::TaskPlacement::Exclusive));
+    let service = TaskService {
+        shared: Arc::clone(&shared),
+    };
+    let local = super::LocalWorker::new(0, Arc::downgrade(&shared), queues.remove(0));
+    (shared, service, local, queues)
+}
+
+#[test]
+fn an_exclusive_search_takes_nothing_from_another_worker() {
+    use super::search;
+    let (shared, service, local, victims) = exclusive_workers(2);
+    let victim = &victims[0];
+    // Tasks in both of worker 1's ready generations and in its inbox, which a search under work stealing would take.
+    let first = queued(&shared, &service, &victim[0]);
+    let second = queued(&shared, &service, &victim[1]);
+    // Queued through a scratch queue, since `victim[0]` already holds a task ahead of it.
+    let scratch = Worker::new_fifo();
+    let inbox = queued(&shared, &service, &scratch);
+    shared.workers[1].incoming.push(scratch.pop().unwrap());
+    assert!(shared.has_runnables());
+    assert!(matches!(search(&shared, &local, 1), Steal::Empty));
+    // Nor when the monitor has marked it stuck, or affine and stuck.
+    shared.workers[1].set_stuck(Some(Stuck::Poll));
+    assert!(matches!(search(&shared, &local, 2), Steal::Empty));
+    shared.workers[1].affine.store(true, Ordering::Relaxed);
+    shared.affine.store(true, Ordering::Relaxed);
+    assert!(matches!(search(&shared, &local, 3), Steal::Empty));
+    shared.workers[1].set_stuck(None);
+    // Its own inbox is still admitted.
+    let own = queued_on(&shared, &service, 0, &scratch);
+    shared.workers[0].incoming.push(scratch.pop().unwrap());
+    search(&shared, &local, 4).success().unwrap().run();
+    shared.retire_runnable();
+    futures_lite::future::block_on(own).unwrap();
+    // Worker 1 runs its own.
+    scratch.push(shared.workers[1].incoming.steal().success().unwrap());
+    ran(&shared, &scratch, inbox);
+    ran(&shared, &victim[0], first);
+    ran(&shared, &victim[1], second);
+}
+
+#[test]
+fn exclusive_wakes_ignore_stuck_marks() {
+    use super::{CURRENT_WORKER, DRIVING, schedule};
+    let (shared, _service, local, _victims) = exclusive_workers(3);
+    let preferring = |worker: usize| {
+        let runnable = runnable();
+        runnable.metadata().worker.store(worker, Ordering::Relaxed);
+        runnable
+    };
+    // A remote wake for a stuck worker goes to its inbox anyway.
+    shared.workers[1].set_stuck(Some(Stuck::Poll));
+    schedule(&shared, preferring(1));
+    assert_eq!(shared.workers[1].incoming.len(), 1);
+    assert!(shared.workers[2].incoming.is_empty());
+    CURRENT_WORKER.with(|context| context.replace(Some(local)));
+    // On another worker of the scheduler, too, rather than staying there.
+    schedule(&shared, preferring(1));
+    assert_eq!(shared.workers[1].incoming.len(), 2);
+    // A wake by this worker's driver turn still stays here.
+    DRIVING.set(true);
+    schedule(&shared, preferring(1));
+    DRIVING.set(false);
+    assert_eq!(shared.workers[1].incoming.len(), 2);
+    // A task preferring this worker stays here, as always.
+    schedule(&shared, preferring(0));
+    let local = CURRENT_WORKER.with(|context| context.take()).unwrap();
+    assert_eq!(local.ready().len(), 2);
+    assert!(shared.workers[0].incoming.is_empty());
+    assert!(shared.workers[2].incoming.is_empty());
+}
+
+#[test]
+fn an_exclusive_wake_of_sleeping_workers_wakes_only_the_preferred_one() {
+    let (shared, _service, _local, _victims) = exclusive_workers(3);
+    for worker in &shared.workers {
+        worker.thread.set(std::thread::current()).unwrap();
+    }
+    shared.workers[2].set_sleeping(true);
+    // The preferred worker is awake, so no worker is woken in its place.
+    shared.wake_idle(1);
+    assert!(shared.workers[2].is_sleeping());
+    // Nor for a wake that prefers none.
+    shared.wake_idle(usize::MAX);
+    assert!(shared.workers[2].is_sleeping());
+    shared.wake_idle(2);
+    assert!(!shared.workers[2].is_sleeping());
+}
+
+#[test]
+fn an_exclusive_worker_that_keeps_its_tasks_wakes_no_other_worker() {
+    use super::wake_for_local;
+    let (shared, _service, _local, _victims) = exclusive_workers(3);
+    shared.workers[2]
+        .thread
+        .set(std::thread::current())
+        .unwrap();
+    let wakes = |preferred: usize| {
+        shared.workers[2].set_sleeping(true);
+        wake_for_local(&shared, 1, preferred);
+        let woke = !shared.workers[2].is_sleeping();
+        shared.workers[2].set_sleeping(false);
+        woke
+    };
+    // Not affine, it wakes no worker to take its tasks, whichever it names, since none would.
+    assert!(!wakes(1), "not affine");
+    assert!(!wakes(usize::MAX), "a batch");
+    // Affine, and affine and stuck, likewise: its mark opens nothing. Nor does it have the monitor watch its queues, which no other worker can take.
+    shared.affine.store(true, Ordering::Relaxed);
+    shared.workers[1].affine.store(true, Ordering::Relaxed);
+    assert!(!wakes(1), "affine");
+    shared.workers[1].set_stuck(Some(Stuck::Poll));
+    assert!(!wakes(1), "affine and stuck");
+    assert!(!shared.monitor.is_watching());
+    assert!(!super::WATCHED.get());
+}
+
+#[test]
+fn an_exclusive_monitor_does_not_watch_affine_queues_but_still_rescues_timers() {
+    use crate::monitor::{STALL, State};
+    use crate::worker_timers::NO_DEADLINE;
+    use std::sync::Arc;
+    #[derive(Default)]
+    struct Probe(AtomicUsize);
+    impl std::task::Wake for Probe {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    let (shared, service, local, victims) = exclusive_workers(2);
+    let victim = &victims[0];
+    let mut state = State::new(&shared);
+    shared.affine.store(true, Ordering::Relaxed);
+    shared.workers[1].affine.store(true, Ordering::Relaxed);
+    let due = crate::worker_timers::now(&shared);
+    let start = crate::worker_timers::clock(&shared);
+    // Worker 1, awake and affine, holds a task: under work stealing the monitor would look within `LOOK` and mark it after the stall.
+    let task = queued(&shared, &service, &victim[0]);
+    assert_eq!(state.look(&shared, start), (NO_DEADLINE, false));
+    assert_eq!(state.pass(&shared, start), NO_DEADLINE);
+    assert_eq!(state.pass(&shared, start + STALL * 4), NO_DEADLINE);
+    assert_eq!(shared.workers[1].stuck(), None);
+    assert!(!shared.monitor.is_watching());
+    // A timer due on it, held past the stall, is still found by the timer pass, which marks the worker and fires the timer.
+    let probe = Arc::new(Probe::default());
+    shared.timer_next.store(1, Ordering::Relaxed);
+    let registration =
+        crate::worker_timers::register(&shared, due, std::task::Waker::from(Arc::clone(&probe)))
+            .unwrap();
+    state.pass(&shared, start + STALL * 6);
+    assert!(shared.workers[1].stuck().is_some());
+    assert_eq!(probe.0.load(Ordering::SeqCst), 1);
+    // The mark opens nothing.
+    assert!(matches!(super::search(&shared, &local, 1), Steal::Empty));
+    // Its next turn boundary ends the mark, at the timer pass that samples it.
+    shared.workers[1].beat();
+    state.pass(&shared, start + STALL * 8);
+    assert_eq!(shared.workers[1].stuck(), None);
+    drop(registration);
+    ran(&shared, &victim[0], task);
+}

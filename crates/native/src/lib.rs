@@ -15,6 +15,7 @@ mod panic;
 mod rescue_statistics;
 mod selector_operations;
 mod spin_lock;
+mod task_placement;
 mod task_service;
 #[cfg(test)]
 mod test_support;
@@ -39,5 +40,6 @@ pub use native_scheduler::NativeScheduler;
 pub use native_task::{NativeScopedTask, NativeTask};
 #[cfg(feature = "diagnostics")]
 pub use rescue_statistics::RescueStatistics;
+pub use task_placement::TaskPlacement;
 
 pub use worker_timers::NativeTimer;

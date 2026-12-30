@@ -55,6 +55,7 @@ impl NativeScheduler {
                 worker_count: options.worker_count,
                 timer_capacity: options.timer_capacity,
                 stall_rescue: options.stall_rescue,
+                placement: options.placement,
             },
         )
     }
@@ -76,6 +77,7 @@ impl<S: Selector> NativeScheduler<S> {
                 options.worker_count,
                 options.timer_capacity,
                 options.stall_rescue,
+                options.placement,
             )
         })();
         match result {
@@ -108,6 +110,7 @@ impl<S: Selector> NativeScheduler<S> {
                 drivers,
                 options.timer_capacity,
                 options.stall_rescue,
+                options.placement,
             )
         };
         match result {
@@ -140,6 +143,30 @@ impl<S: Selector> NativeScheduler<S> {
     /// Number of configured task workers.
     pub fn worker_count(&self) -> usize {
         self.tasks.shared.workers.len()
+    }
+
+    /// Spawn a task on worker `worker`, below `worker_count`, rather than on the next worker in turn as `spawn` does, leaving `spawn`'s round-robin cursor unchanged. The spawn is the task's first wake, placed as any wake for that worker is: queued on it, in its local ready queue when called from that worker and otherwise in its inbox; but kept by the calling worker if it calls from within its driver turn, and, under `TaskPlacement::WorkStealing`, sent to another worker if `worker` is stuck. Afterwards, a wake by another worker's driver turn moves it to that worker, and under `TaskPlacement::WorkStealing` idle workers may take it. With `current_worker`, a program can place the tasks it spawns on the spawning worker; they stay there under `TaskPlacement::Exclusive` only, and only when spawned outside a driver turn, since a spawn from within one, like any wake, is kept by the driving worker. No scoped variant is provided.
+    ///
+    /// Fails with `SpawnError::SchedulerClosed`, dropping `future` without polling it, once the scheduler is closed.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `worker` is not below `worker_count`.
+    pub fn spawn_on_worker<F>(
+        &self,
+        worker: usize,
+        future: F,
+    ) -> Result<NativeTask<F::Output>, SpawnError>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        self.tasks.spawn_on_worker(worker, future)
+    }
+
+    /// The calling thread's worker, below `worker_count`, if it is one of this scheduler's task workers, or `None` on any other thread, such as a root future's (`block_on`), a blocking operation's, or another scheduler's worker.
+    pub fn current_worker(&self) -> Option<usize> {
+        crate::worker::current(&self.tasks.shared)
     }
 
     /// Poll a root future on this thread while workers execute spawned tasks. The root may borrow local state and need not be `Send`.
@@ -232,3 +259,6 @@ mod tests;
 
 #[cfg(test)]
 mod driver_tests;
+
+#[cfg(all(test, feature = "readiness"))]
+mod placement_tests;
