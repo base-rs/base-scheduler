@@ -1960,25 +1960,18 @@ fn a_pending_established_read_keeps_the_read_waker_reserved_until_dropped() {
     });
 }
 
-/// Wait until Tokio has cached writability itself, not only write closure, for `descriptor`.
+/// Wait until Tokio's driver delivers an event raised now. Every batch of events it collected before has then been dispatched, and the epoll wait that collects this event, or any later one, reports each socket's state as it is from now on.
 #[cfg(any(target_os = "linux", target_os = "android"))]
-fn cached_writability(descriptor: &TokioSocket) {
-    let registration = descriptor.inner.registration.get().unwrap();
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    loop {
-        let ready =
-            futures_lite::future::block_on(registration.ready(tokio::io::Interest::WRITABLE))
-                .unwrap()
-                .ready();
-        if !(ready & tokio::io::Ready::WRITABLE).is_empty() {
-            return;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "Tokio never reported writability"
-        );
-        std::thread::sleep(Duration::from_millis(1));
-    }
+fn driver_turn() {
+    let (barrier, trigger) = std::os::unix::net::UnixDatagram::pair().unwrap();
+    let barrier = TokioSocket::new(
+        crate::test_support::runtime().handle(),
+        socket2::Socket::from(std::os::fd::OwnedFd::from(barrier)),
+    )
+    .unwrap();
+    let registration = futures_lite::future::block_on(barrier.inner.registration()).unwrap();
+    trigger.send(b"x").unwrap();
+    drop(futures_lite::future::block_on(registration.readable()).unwrap());
 }
 
 /// A socket whose send buffer stays full, whose cached writability is cleared, and that has one datagram queued to its peer, so that the peer's disconnect brings a socket error alone, without writability: first, or, with `again`, after an earlier error. Returns it, its peer and the socket holding its send buffer.
@@ -1999,10 +1992,10 @@ fn unwritable_awaiting_an_error(
         let (descriptor, peer, _) = connected_pair();
         (descriptor, peer)
     };
-    // Once Tokio has seen the socket writable, filling its buffer brings no later edge to undo the clearing below.
-    cached_writability(&descriptor);
     crate::socket_io::send(descriptor.get_ref(), b"q").unwrap();
     let third = full_toward_a_third_socket(&descriptor);
+    // Writability that Tokio collected before the buffer filled is dispatched by then, and any later report finds the buffer full, so none can undo the clearing below.
+    driver_turn();
     // A write's `WouldBlock` clears the cached writability, as it would before any wait.
     assert_eq!(
         descriptor
@@ -2016,10 +2009,11 @@ fn unwritable_awaiting_an_error(
     (descriptor, peer, third)
 }
 
-/// A write that would block fails with a first socket error that arrives, without writability, while it waits, whether it holds the polling waker or waits on the waiter list.
+/// A write that would block fails with a first socket error that arrives, without writability or input, while it waits, whether it holds the polling waker or waits on the waiter list.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 #[test]
-fn a_write_fails_with_a_first_error_that_arrives_while_the_socket_cannot_take_writes() {
+fn a_write_fails_with_a_first_error_that_arrives_without_input_while_the_socket_cannot_take_writes()
+{
     crate::test_support::run(|| {
         for reserved in [false, true] {
             let (descriptor, peer, _third) = unwritable_awaiting_an_error(false);
@@ -2075,10 +2069,10 @@ fn a_write_waiting_after_a_socket_error_fails_with_a_second_error_that_arrives_w
     });
 }
 
-/// A wait for writability reports readiness at a first socket error that arrives, without writability, while it waits, and leaves the error for the next operation, whether it holds the polling waker or waits on the waiter list.
+/// A wait for writability reports readiness at a first socket error that arrives, without writability or input, while it waits, and leaves the error for the next operation, whether it holds the polling waker or waits on the waiter list.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 #[test]
-fn a_writability_wait_reports_readiness_at_a_first_error_that_arrives_while_the_socket_cannot_take_writes()
+fn a_writability_wait_reports_readiness_at_a_first_error_that_arrives_without_input_while_the_socket_cannot_take_writes()
  {
     crate::test_support::run(|| {
         for reserved in [false, true] {

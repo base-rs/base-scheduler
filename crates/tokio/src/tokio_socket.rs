@@ -114,7 +114,7 @@ impl RegisteredSocket {
     }
 
     fn into_inner(self) -> socket2::Socket {
-        // The rescue's duplicate would keep the socket open past its close.
+        // The rescue's duplicate is closed here, before the socket is returned for closing, as it would be at the end of this function anyway; dropping it first states that order.
         #[cfg(any(target_os = "linux", target_os = "android"))]
         drop(self.rescue);
         drop(self.registration);
