@@ -900,7 +900,7 @@ impl Default for Cancellation {
     }
 }
 
-mod event;
+pub(crate) mod event;
 
 #[cfg(test)]
 mod tests;

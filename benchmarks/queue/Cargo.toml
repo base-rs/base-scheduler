@@ -1,0 +1,45 @@
+[package]
+name = "base-scheduler-benchmark-queue"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.88"
+publish = false
+
+[dependencies]
+# Records and `Interval` only; the runner is not linked into the measured binary.
+base-benchmark = { version = "0.4.0", default-features = false }
+base-scheduler = { path = "../.." }
+crossbeam-channel = "0.5.15"
+kanal = "0.1.1"
+serde_json = "1"
+tokio = { version = "1.53.3", features = ["sync"] }
+
+# Scenarios for `cargo bake benchmark:*` and the `base-benchmark` command. Message counts are in `measure-arguments`, so that smoke runs replace them. Each scenario compares the queues in each round.
+[package.metadata.base-benchmark]
+smoke-arguments = ["--messages", "1000"]
+variants = [
+    { name = "base", arguments = ["--queue", "base"] },
+    { name = "tokio", arguments = ["--queue", "tokio"] },
+    { name = "kanal", arguments = ["--queue", "kanal"] },
+    { name = "crossbeam", arguments = ["--queue", "crossbeam"] },
+]
+
+[[package.metadata.base-benchmark.scenario]]
+name = "local"
+arguments = ["--workload", "local"]
+measure-arguments = ["--messages", "3200000"]
+
+[[package.metadata.base-benchmark.scenario]]
+name = "stream"
+arguments = ["--workload", "stream"]
+measure-arguments = ["--messages", "3200000"]
+
+[[package.metadata.base-benchmark.scenario]]
+name = "producers"
+arguments = ["--workload", "producers", "--producers", "4"]
+measure-arguments = ["--messages", "3200000"]
+
+[[package.metadata.base-benchmark.scenario]]
+name = "busy"
+arguments = ["--workload", "busy", "--work", "40"]
+measure-arguments = ["--messages", "3200000"]

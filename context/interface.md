@@ -251,6 +251,24 @@ Dropping an ordinary clock wait releases its registration. Reusable timer waits 
 
 `IoBuf` and `IoBufMut` are unsafe stable-storage contracts. Moving the owner must not move its initialized byte allocation or change the exposed range while an operation owns it. `Vec<u8>`, boxed storage, and pooled `OwnedBuffer`s can satisfy this contract; inline byte arrays cannot. `IoBuf::slice(self, range)` retains an owned subrange without copying. `HeapBufferPool` provides `OwnedBuffer`s, which `share` makes `SharedBuffer`s; shared buffers can retain subranges, potentially pinning an entire slot. `OwnedBuffer::split_to(n)` takes the buffer's first `n` bytes as an `OwnedBuffer` of their own and keeps the rest writable, the pieces holding the slot together; `SharedBuffer::try_unique` gives the last holder an `OwnedBuffer` back. Buffer representation and recycling policy remain implementation details.
 
+## Bounded queues
+
+[`queue(length_limit)`](https://github.com/base-rs/base-scheduler/blob/main/src/queue.rs) returns a `QueueSender<T>` and a `QueueReceiver<T>`, which carry values from any number of tasks to one, on any threads, holding at most `length_limit` of them. It allocates the ring once; sending, receiving, waiting and waking allocate nothing, and a value moves through without its payload being copied. It panics on a length of zero, or one too large to number the ring's positions. The [design](../design/queue.md) records the protocol and its measurements.
+
+| Method | Arguments → result | Semantics |
+| --- | --- | --- |
+| `QueueSender::try_send` | `(value) → Result<(), QueueTrySendError<T>>` synchronously | Queue the value at once, or return it as `Full` or, once the receiver is gone, `Closed`. Spends no budget. |
+| `send` | `(value, C) → Result<(), QueueSendError<T>>` | Wait for room, oldest waiting send first, and queue the value. Returns it as `Closed` once the receiver is gone, or `Cancelled`; a pre-cancelled send queues nothing even with room. Spends one budget unit when it finds room, and gives it back when it waits. Dropping a waiting send drops its value, and passes on room it was woken for. |
+| `is_closed`, `closed` | `() → bool` / `() → ()` asynchronously | Whether, or once, the receiver is gone. |
+| `clone` | `() → QueueSender<T>` | Another sender. The queue ends once every sender is dropped. `QueueSender` is `Send + Sync` for `T: Send`. |
+| `QueueReceiver::try_receive` | `(count_limit, into: FnMut(T)) → usize` synchronously | Move up to `count_limit` ready values into `into`, in order, returning how many. Spends no budget. |
+| `poll_receive` | `(&mut Context, count_limit, into) → Poll<usize>` | As `try_receive`, waiting when nothing is ready; `Ready(0)` once every sender is gone and nothing remains, or at once for a limit of 0. A batch spends one budget unit. A waiting receiver is woken once, by the first value or the last sender's drop. |
+| `receive` | `(count_limit, into, C) → Result<usize, Cancelled>` | `poll_receive` as a future. Pre-cancelled, it takes nothing; once waiting, values ready when it is polled win over cancellation. |
+| `ready_values` | `() → impl Iterator<Item = &T>` | Lend the values ready now, which stay ready until this receiver takes them. |
+| `is_closed` | `() → bool` | Whether every sender is gone; values may remain. |
+
+`QueueTrySendError` and `QueueSendError` return the value through `into_inner`, and format without `T: Debug`. Dropping the receiver drops the values queued, on its thread, and fails waiting and later sends. `QueueReceiver` is `Send` for `T: Send`, and `Sync` only for `T: Sync`, since it lends values.
+
 ## Cooperative budget
 
 [`base_scheduler::budget`](https://github.com/base-rs/base-scheduler/blob/main/src/budget.rs) lets an executor bound how many charged operations one task poll completes, and lets a backend's operations take part.

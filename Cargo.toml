@@ -19,6 +19,7 @@ members = [
     "benchmarks/buffers",
     "benchmarks/writes",
     "benchmarks/blocking",
+    "benchmarks/queue",
     "examples",
     "crates/conformance",
     "crates/tokio",
@@ -40,12 +41,15 @@ notes-exclude = ["benchmarks", "design", "performance", "results.md"]
 base-buffer = "0.5.0"
 
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(coverage)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(coverage)', 'cfg(loom)'] }
 
 [dev-dependencies]
 allocation-counter = "0.8.1"
 futures-channel = "0.3.31"
 futures-lite = "2.6.1"
+
+[target."cfg(loom)".dev-dependencies]
+loom = { version = "0.7.2", features = ["futures"] }
 
 [target."cfg(unix)".dev-dependencies]
 libc = "0.2"

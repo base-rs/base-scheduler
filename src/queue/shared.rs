@@ -1,0 +1,436 @@
+// Released under the MIT License.
+// Copyright, 2026, by Samuel Williams.
+
+// The ring that a queue's senders and its receiver share: Dmitry Vyukov's
+// bounded queue, as crossbeam's `ArrayQueue` implements it, with its consuming
+// side made single-threaded.
+//
+// Each slot has a stamp saying whose turn it is. A position is a lap and an
+// index: `one_lap` is a power of two above the length, so the index is the
+// position's low bits and the lap its high bits, and the ring holds exactly
+// `length` values. A slot whose stamp is its position is free for that
+// position's sender; one whose stamp is the position plus one holds that
+// position's value.
+//
+// - A sender reads the tail, checks its slot's stamp, claims the position by
+//   moving the tail on with a compare-and-swap, writes its value, and stores
+//   the stamp one on.
+// - The receiver keeps its head to itself: it checks the stamp at its head,
+//   moves the value out, and stores the stamp the next lap's sender expects.
+//
+// No counter is shared between the two sides, so the receiver writes nothing
+// that senders read except the stamps it frees.
+//
+// # Waking the receiver
+//
+// The receiver's state word says whether it is parked, with its waker stored
+// beside it. A receiver that finds nothing stores its waker, sets `PARKED`,
+// fences, and looks again before it waits. A sender that has published a value
+// fences, then loads the state: either the receiver's second look finds the
+// value, or the sender finds `PARKED`. The one sender that exchanges `PARKED`
+// for `WAKING` wakes the stored waker by reference, and clears `WAKING`. So a
+// receiver is woken at most once each time it parks, and while it is busy
+// senders only read the state, whose line then stays shared in their caches.
+// The waker cell belongs to the receiver while neither bit is set, and to the
+// waking sender while `WAKING` is.
+
+use super::sync::{Arc, AtomicUsize, Ordering, UnsafeCell, fence};
+use super::waiters::Registry;
+use std::mem::MaybeUninit;
+use std::task::{Context, Waker};
+
+// The receiver waits, its waker stored.
+pub(super) const PARKED: usize = 1;
+// A sender is waking the stored waker.
+pub(super) const WAKING: usize = 2;
+// The receiver is gone: sends fail.
+pub(super) const RECEIVER_GONE: usize = 4;
+// Every sender is gone: once empty, the queue stays empty.
+pub(super) const SENDERS_GONE: usize = 8;
+
+// Keeps what senders write on every send off the line they only read, and both
+// off the allocator's neighbours. 128 bytes, as adjacent lines are fetched in
+// pairs on x86-64 and Apple's arm64 lines are 128 bytes.
+#[repr(align(128))]
+pub(super) struct Padded<T>(pub(super) T);
+
+struct Slot<T> {
+    stamp: AtomicUsize,
+    value: UnsafeCell<MaybeUninit<T>>,
+}
+
+#[repr(C)]
+pub(super) struct Shared<T> {
+    // Read by every send and receive; written when the receiver parks or is
+    // woken, when senders wait, and as senders are cloned and dropped.
+    pub(super) control: Padded<Control<T>>,
+    // The next position a sender claims, written by every send.
+    tail: Padded<AtomicUsize>,
+}
+
+pub(super) struct Control<T> {
+    pub(super) state: AtomicUsize,
+    // The receiver's waker, while it is parked or being woken.
+    waker: UnsafeCell<Option<Waker>>,
+    pub(super) senders: AtomicUsize,
+    pub(super) registry: Registry,
+    slots: Box<[Slot<T>]>,
+    one_lap: usize,
+}
+
+// SAFETY: Values move from senders to the receiver, so they must be `Send`; a
+// slot's value is reached only by the sender that claimed it, before it
+// publishes it, and then by the receiver, after it is published. The waker cell
+// is reached as the module comment says.
+unsafe impl<T: Send> Send for Shared<T> {}
+unsafe impl<T: Send> Sync for Shared<T> {}
+
+impl<T> Shared<T> {
+    pub(super) fn new(length_limit: usize) -> Arc<Self> {
+        assert!(length_limit != 0, "a queue holds at least one value");
+        let one_lap = length_limit
+            .checked_add(1)
+            .and_then(usize::checked_next_power_of_two)
+            .expect("the queue's length limit is too large");
+        let slots = (0..length_limit)
+            .map(|index| Slot {
+                stamp: AtomicUsize::new(index),
+                value: UnsafeCell::new(MaybeUninit::uninit()),
+            })
+            .collect();
+        Arc::new(Self {
+            control: Padded(Control {
+                state: AtomicUsize::new(0),
+                waker: UnsafeCell::new(None),
+                senders: AtomicUsize::new(1),
+                registry: Registry::new(),
+                slots,
+                one_lap,
+            }),
+            tail: Padded(AtomicUsize::new(0)),
+        })
+    }
+
+    #[inline(always)]
+    pub(super) fn control(&self) -> &Control<T> {
+        &self.control.0
+    }
+
+    #[inline(always)]
+    pub(super) fn length(&self) -> usize {
+        self.control().slots.len()
+    }
+
+    // The slot and the position after `position`.
+    #[inline(always)]
+    fn at(&self, position: usize) -> (&Slot<T>, usize) {
+        let control = self.control();
+        let index = position & (control.one_lap - 1);
+        // SAFETY: A position's index is below the length: positions start at
+        // zero, and `next` moves to the next lap after the last index.
+        let slot = unsafe { control.slots.get_unchecked(index) };
+        let next = if index + 1 < control.slots.len() {
+            position.wrapping_add(1)
+        } else {
+            (position & !(control.one_lap - 1)).wrapping_add(control.one_lap)
+        };
+        (slot, next)
+    }
+
+    // Claim a slot and publish `value` in it, without waking the receiver, or
+    // return it if every slot holds a value or is claimed by a sender that has
+    // not yet published.
+    #[inline]
+    pub(super) fn push(&self, value: T) -> Result<(), T> {
+        let mut tail = self.tail.0.load(Ordering::Relaxed);
+        loop {
+            let (slot, next) = self.at(tail);
+            #[cfg(test)]
+            race::at(race::Point::Stamp);
+            // Acquire: the receiver's move out of the slot happened before.
+            let stamp = slot.stamp.load(Ordering::Acquire);
+            if stamp == tail {
+                #[cfg(test)]
+                race::at(race::Point::Claim);
+                match self.tail.0.compare_exchange_weak(
+                    tail,
+                    next,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => {
+                        // SAFETY: The claimed slot is free and this sender's
+                        // alone until it publishes the stamp.
+                        slot.value.with_mut(|cell| unsafe { (*cell).write(value) });
+                        slot.stamp.store(tail.wrapping_add(1), Ordering::Release);
+                        return Ok(());
+                    }
+                    Err(current) => tail = current,
+                }
+            } else if (stamp.wrapping_sub(tail) as isize) < 0 {
+                // The slot is a lap behind: it holds the value of the position
+                // a length before, or that position's sender has claimed it and
+                // not yet published, which the receiver must take first.
+                return Err(value);
+            } else {
+                // Another sender claimed the position: look again.
+                tail = self.tail.0.load(Ordering::Relaxed);
+            }
+        }
+    }
+
+    // After publishing: wake the receiver if it parked. The fence pairs with
+    // the receiver's after it sets `PARKED`.
+    #[inline(always)]
+    pub(super) fn wake_receiver(&self) {
+        fence(Ordering::SeqCst);
+        let state = self.control().state.load(Ordering::Relaxed);
+        if state & PARKED != 0 {
+            self.wake_parked(state);
+        }
+    }
+
+    // Wake the parked receiver, unless another sender does, or it has taken
+    // its waker back. A sender that finds another waking it leaves the wake to
+    // that sender, which looks for a new park once it has woken the waker.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn wake_parked(&self, mut state: usize) {
+        let control = self.control();
+        while self.claim_wake(&mut state) {
+            // SAFETY: `WAKING` gives this sender a read of the cell, which
+            // holds the waker that the receiver stored before it parked, until
+            // it is cleared; the receiver only reads it meanwhile.
+            control.waker.with(|waker| {
+                // Clears `WAKING` also if the wake unwinds.
+                struct Clear<'a>(&'a AtomicUsize);
+                impl Drop for Clear<'_> {
+                    fn drop(&mut self) {
+                        self.0.fetch_and(!WAKING, Ordering::Release);
+                    }
+                }
+                let clear = Clear(&control.state);
+                unsafe { &*waker }
+                    .as_ref()
+                    .expect("a parked receiver has stored its waker")
+                    .wake_by_ref();
+                std::mem::forget(clear);
+            });
+            // The receiver may have parked again while its waker was woken,
+            // with the same waker, which this wake may have preceded.
+            state = control.state.fetch_and(!WAKING, Ordering::AcqRel) & !WAKING;
+        }
+    }
+
+    // Exchange `PARKED` for `WAKING`, unless the receiver is not parked or
+    // another sender holds `WAKING`.
+    #[inline(always)]
+    fn claim_wake(&self, state: &mut usize) -> bool {
+        // Acquire: the receiver's store of its waker happened before.
+        // `fetch_update` is deprecated for `try_update`, which neither this
+        // crate's minimum Rust version nor loom has.
+        #[allow(deprecated)]
+        let claimed =
+            self.control()
+                .state
+                .fetch_update(Ordering::Acquire, Ordering::Relaxed, |state| {
+                    (state & (PARKED | WAKING) == PARKED).then_some((state & !PARKED) | WAKING)
+                });
+        *state = match claimed {
+            Ok(state) | Err(state) => state,
+        };
+        claimed.is_ok()
+    }
+
+    // Move what is ready from `head` on, up to `limit` values, into `into`, and
+    // return how many. Only the receiver calls it.
+    #[inline]
+    pub(super) fn drain(&self, head: &mut usize, limit: usize, into: &mut impl FnMut(T)) -> usize {
+        // Announces the room once per batch, also if `into` unwinds.
+        struct Freed<'a, T> {
+            shared: &'a Shared<T>,
+            count: usize,
+        }
+        impl<T> Drop for Freed<'_, T> {
+            #[inline(always)]
+            fn drop(&mut self) {
+                if self.count != 0 {
+                    self.shared.announce_room(self.count);
+                }
+            }
+        }
+        let one_lap = self.control().one_lap;
+        let mut freed = Freed {
+            shared: self,
+            count: 0,
+        };
+        while freed.count < limit {
+            let position = *head;
+            let (slot, next) = self.at(position);
+            // Acquire: the sender's write of the value happened before.
+            if slot.stamp.load(Ordering::Acquire) != position.wrapping_add(1) {
+                break;
+            }
+            // SAFETY: The stamp says the slot holds the position's value, which
+            // only the receiver takes.
+            let value = slot
+                .value
+                .with(|cell| unsafe { (*cell).assume_init_read() });
+            slot.stamp
+                .store(position.wrapping_add(one_lap), Ordering::Release);
+            *head = next;
+            freed.count += 1;
+            into(value);
+        }
+        freed.count
+    }
+
+    // Drop the values ready from `head` on, as the receiver goes, leaving
+    // their slots full to senders, so that a send racing the receiver's drop
+    // finds no room it made, and empty to the ring's own drop.
+    pub(super) fn discard(&self, head: &mut usize) {
+        loop {
+            let position = *head;
+            let (slot, next) = self.at(position);
+            if slot.stamp.load(Ordering::Acquire) != position.wrapping_add(1) {
+                return;
+            }
+            // SAFETY: The slot holds the position's value; once its stamp is
+            // the position again, a lap behind every sender, nothing reads it.
+            let value = slot
+                .value
+                .with(|cell| unsafe { (*cell).assume_init_read() });
+            slot.stamp.store(position, Ordering::Relaxed);
+            *head = next;
+            drop(value);
+        }
+    }
+
+    // The values ready from `head` on, oldest first, without taking them.
+    pub(super) fn ready(&self, head: usize) -> impl Iterator<Item = &T> + '_ {
+        let mut position = head;
+        std::iter::from_fn(move || {
+            let (slot, next) = self.at(position);
+            if slot.stamp.load(Ordering::Acquire) != position.wrapping_add(1) {
+                return None;
+            }
+            position = next;
+            // SAFETY: The slot holds a published value, which stays there until
+            // the receiver takes it, and the receiver is borrowed while the
+            // reference lives.
+            Some(slot.value.with(|cell| unsafe { (*cell).assume_init_ref() }))
+        })
+    }
+
+    // After freeing slots: wake as many senders waiting for room. The fence
+    // pairs with a waiting sender's after it lists itself.
+    #[inline(always)]
+    fn announce_room(&self, count: usize) {
+        fence(Ordering::SeqCst);
+        let registry = &self.control().registry;
+        if registry.is_room_awaited() {
+            registry.notify_room(count);
+        }
+    }
+
+    // The receiver's waker cell, while the receiver owns it.
+    //
+    // SAFETY: The caller must be the receiver, with neither `PARKED` nor
+    // `WAKING` set since it last observed them clear with Acquire ordering.
+    #[inline(always)]
+    pub(super) unsafe fn store_waker(&self, context: &Context<'_>) {
+        self.control().waker.with_mut(|cell| {
+            // SAFETY: As the caller promises.
+            let cell = unsafe { &mut *cell };
+            match cell {
+                Some(waker) if waker.will_wake(context.waker()) => {}
+                _ => *cell = Some(context.waker().clone()),
+            }
+        });
+    }
+
+    // Whether the stored waker wakes `context`'s task, read while a sender may
+    // be reading it to wake it.
+    //
+    // SAFETY: The caller must be the receiver, which alone writes the cell.
+    #[inline(always)]
+    pub(super) unsafe fn stored_waker_wakes(&self, context: &Context<'_>) -> bool {
+        // SAFETY: Reads beside a waking sender's read; the receiver writes the
+        // cell only while no sender reads it.
+        self.control().waker.with(|cell| unsafe {
+            (*cell)
+                .as_ref()
+                .is_some_and(|waker| waker.will_wake(context.waker()))
+        })
+    }
+
+    // Take the receiver's waker, to drop it.
+    //
+    // SAFETY: As for `store_waker`.
+    pub(super) unsafe fn take_waker(&self) -> Option<Waker> {
+        // SAFETY: As the caller promises.
+        self.control()
+            .waker
+            .with_mut(|cell| unsafe { (*cell).take() })
+    }
+}
+
+impl<T> Drop for Shared<T> {
+    // Drops the values that senders published after the receiver's last drain,
+    // as it went away: a slot holds a value when its stamp's index is one past
+    // its own.
+    fn drop(&mut self) {
+        let control = &self.control.0;
+        let mask = control.one_lap - 1;
+        for (index, slot) in control.slots.iter().enumerate() {
+            if slot.stamp.load(Ordering::Relaxed) & mask == index + 1 {
+                // SAFETY: The slot holds a published value, and nothing else
+                // reaches the ring any more.
+                slot.value
+                    .with_mut(|cell| unsafe { (*cell).assume_init_drop() });
+            }
+        }
+    }
+}
+
+// Deterministic races for the unit tests: a hook that runs at one point of the
+// next send, wake or park on this thread, standing in for another thread that
+// gets there first.
+#[cfg(test)]
+pub(super) mod race {
+    use std::cell::RefCell;
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub(crate) enum Point {
+        // A send has read the tail, and not yet the slot's stamp.
+        Stamp,
+        // A send has found its slot free, and not yet claimed it.
+        Claim,
+        // The receiver has parked, and not yet looked again.
+        Parked,
+    }
+
+    type Hook = (Point, Box<dyn FnOnce()>);
+
+    thread_local! {
+        static HOOK: RefCell<Option<Hook>> = const { RefCell::new(None) };
+    }
+
+    // Run `hook` when this thread next reaches `point`.
+    pub(crate) fn on(point: Point, hook: impl FnOnce() + 'static) {
+        HOOK.with(|slot| *slot.borrow_mut() = Some((point, Box::new(hook))));
+    }
+
+    pub(crate) fn at(point: Point) {
+        let hook = HOOK.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            match &*slot {
+                Some((at, _)) if *at == point => slot.take(),
+                _ => None,
+            }
+        });
+        if let Some((_, hook)) = hook {
+            hook();
+        }
+    }
+}

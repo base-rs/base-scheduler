@@ -1,0 +1,20 @@
+# Queue Benchmark
+
+Measures carrying `u64` messages through a bounded queue: `base_scheduler::queue` against Tokio's `mpsc::channel`, kanal's `bounded_async` and crossbeam's `bounded`, each through its own interface. Every thread runs one future on a minimal executor that parks the thread while the future waits, and counts the wakes that unpark it, so the figures are the queue's own and a thread wake's, without a scheduler's.
+
+```bash
+cargo build --release -p base-scheduler-benchmark-queue
+target/release/base-scheduler-benchmark-queue --workload stream --queue base --messages 3200000
+```
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `--workload` | `local` | `local`: one thread sends a batch and receives it, again and again, so nothing waits. `stream`: one producer thread, one consumer thread, which waits whenever it catches up. `producers`: several producer threads, one consumer. `busy`: as `stream`, with work for each message on the consumer, which then falls behind and the producer waits for room. |
+| `--queue` | `base` | `base`, `tokio`, `kanal` or `crossbeam`. Crossbeam blocks threads rather than waiting as a future, and kanal spins and yields before it waits; both trade CPU time for fewer wakes. |
+| `--messages` | 3,200,000 | Messages in all, a multiple of `--producers`. |
+| `--length` | 256 | The queue's length limit. |
+| `--batch` | 32 | The most messages one receive takes, and for `local` the messages sent before each drain, at most `--length`. Kanal and crossbeam take a batch by trying to receive after the first message. |
+| `--producers` | 4 | Producer threads, for `producers` only. |
+| `--work` | 40 | Dependent multiply-add steps per message on the consumer, for `busy` only. |
+
+The process writes one `base-benchmark` record: wall and CPU time for all the messages, and for the asynchronous queues `consumer_wakes` and `producer_wakes`, the thread wakes on each side. It checks that every message arrived once, and fails without a record otherwise. For instructions per message, run it under `callgrind` or `perf stat -e instructions:u` at two message counts and take the difference, which removes start-up.

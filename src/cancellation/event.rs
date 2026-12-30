@@ -167,8 +167,8 @@ impl List {
 const BATCH: usize = 32;
 
 // Wakers taken under the lock, to wake after releasing it, in the order they
-// were taken, without allocating.
-struct Batch {
+// were taken, without allocating. The queue's waits use it too.
+pub(crate) struct Batch {
     wakers: [MaybeUninit<Waker>; BATCH],
     // The wakers from `woken` to `len` are initialized and not yet woken.
     woken: usize,
@@ -176,7 +176,7 @@ struct Batch {
 }
 
 impl Batch {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             wakers: [const { MaybeUninit::uninit() }; BATCH],
             woken: 0,
@@ -184,9 +184,13 @@ impl Batch {
         }
     }
 
-    fn push(&mut self, waker: Waker) {
+    pub(crate) fn push(&mut self, waker: Waker) {
         self.wakers[self.len].write(waker);
         self.len += 1;
+    }
+
+    pub(crate) fn is_full(&self) -> bool {
+        self.len == BATCH
     }
 
     // The next waker not yet woken, no longer counted, so that it is read once.
@@ -200,7 +204,7 @@ impl Batch {
     }
 
     // Wake each waker, emptying the batch.
-    fn wake(&mut self) {
+    pub(crate) fn wake(&mut self) {
         while let Some(waker) = self.next() {
             waker.wake();
         }

@@ -1,0 +1,93 @@
+# Bounded queues
+
+Accepted 2026-12-31, and implemented in `base-scheduler`; not yet released.
+
+## Requirement
+
+A task on one worker hands values to a task on another, such as the body chunks of a request that a handler writes on one worker while its connection's task, on another, sends them. The handing over is a bounded queue from any number of senders to one receiver, with these properties:
+
+- No allocation per value, per wait, or per wake, and no copy of a value's payload: a `SharedBuffer` moves into the queue and out again, and its bytes stay where they are.
+- Backpressure: a full queue makes a sender wait, and the bound is exactly the length asked for.
+- The receiver takes values in batches, and is woken at most once each time it waits, however many values arrive meanwhile.
+- A send that does not complete, because it is cancelled or the receiver is gone, returns its value, as the scheduler's single-transfer operations return their owner.
+- Both sides spend the cooperative budget, so a task draining a busy queue, or filling one with room, still gives way.
+- It runs under every backend, needing only atomics and `Waker`, as `Cancellation` does, and adds no dependency.
+
+Nothing in the interface passed values between tasks before: `Notify` delivers to a callback, and the Native backend's injector carries runnables, unbounded.
+
+### Interface
+
+```rust
+let (sender, mut receiver) = base_scheduler::queue::<SharedBuffer>(32);
+
+// Any task, any thread; `sender` is `Clone + Send + Sync`.
+sender.send(chunk, &cancellation).await?;          // waits for room; Err gives the chunk back
+sender.try_send(chunk)?;                           // Full(chunk) or Closed(chunk) at once
+
+// One task; `receiver` is `Send`.
+let count = receiver.receive(16, |chunk| list.push(chunk), &cancellation).await?; // 0: ended
+```
+
+- `queue(length_limit)` allocates the ring and returns the two halves. It panics on a length of zero, or one too large to number the ring's positions.
+- `QueueSender`: `try_send`, `send(value, &Cancellation)`, `is_closed`, and `closed()`, which waits for the receiver to go.
+- `QueueReceiver`: `try_receive(count_limit, into)`, `poll_receive(context, count_limit, into)` for hand-written futures, `receive(count_limit, into, &Cancellation)`, `ready_values()`, which lends the values a batch would take, so that a caller can promise exactly what its next read returns, and `is_closed`.
+- `QueueTrySendError<T>` is `Full(T)` or `Closed(T)`, and `QueueSendError<T>` is `Closed(T)` or `Cancelled(T)`. Each has `into_inner`, and formats without `T: Debug`.
+- Once the receiver is gone, every send fails with its value, and what was queued is dropped on the receiver's thread. Once every sender is gone, the receiver takes what is left, and then a receive returns 0, as `read(2)` does at the end of a file.
+- A pre-cancelled `send` queues nothing and a pre-cancelled `receive` takes nothing, although there is room or a value; once waiting, values ready when a receive is polled win over its cancellation.
+- `receive` spends one unit of the budget per batch, and `send` one when it finds room; either gives its unit back when it waits. The `try_` forms spend nothing.
+
+## Rationale
+
+### The ring
+
+The ring is Dmitry Vyukov's bounded queue, as crossbeam's `ArrayQueue` implements it, with its consuming side made single-threaded: each slot has a stamp saying whose turn it is, a sender claims a position by moving the tail on with a compare-and-swap, and the receiver keeps its head to itself, so no counter is shared between the two sides. Positions are a lap and an index, with the lap a power of two above the length, so the ring holds exactly `length_limit` values, not a power of two of them.
+
+A study on aiko, a shared host whose times are indicative only, measured the libraries an implementation could adopt, with 256 slots, one producer thread and one consumer thread, each on a minimal executor that parks its thread:
+
+| Queue | Instructions per message, one thread | Receiver wakes per message, two threads | Allocations per message |
+| --- | ---: | ---: | ---: |
+| The ring's prototype | 76 | 0.13 | 0 |
+| Tokio's `mpsc` 1.55 | 251 | 0.67 | about 0 |
+| kanal 0.1.1 | 91 | 0.003 | 0 |
+| flume 0.11 | 237 | 0.002 | up to 1, when the receiver waits for each |
+| async-channel 2 | 459 | 0.024 | 0.2 to 0.38 |
+
+- Tokio's channel wakes its receiver's `AtomicWaker` on every send, an atomic read-modify-write even when nothing waits, and takes values one at a time unless through `recv_many`, which copies them into a `Vec`.
+- kanal and crossbeam spin and yield before they park, which buys long batches with CPU time; a task must not spin on a worker that has other tasks to run.
+- flume's and async-channel's waits allocate.
+- futures' `mpsc` boxes a node per message, and gives every sender a slot of its own beyond the bound.
+
+### Waking the receiver
+
+The receiver's state word holds `PARKED` and `WAKING`, with the waker stored beside it. A receiver that finds nothing stores its waker, unless the one stored already `will_wake` it, sets `PARKED`, fences, and looks again before it waits. A sender that has published a value fences, then loads the state: either the receiver's second look finds the value, or the sender finds `PARKED`. While the receiver is busy senders only read the state, so its cache line stays shared. The one sender that exchanges `PARKED` for `WAKING` wakes the stored waker by reference, so nothing is cloned or dropped, and then clears `WAKING`, waking again if the receiver parked once more meanwhile. A receiver polled while a sender holds `WAKING` waits on without touching the waker if the stored one wakes it, and otherwise wakes its own task to look again.
+
+The fence is the price per message: folding it into the stamp's store as an exchange measured no different.
+
+### Waiting senders
+
+A sender that finds the queue full lists itself on an intrusive list of nodes pinned in the send futures, under a lock, and looks for room again; a drain that freed slots fences, loads how many senders are listed, and only then takes the lock, to wake as many as it freed, oldest first, after releasing it. So waiting allocates nothing, a drain with nobody waiting costs a fence and a load, and wakers run outside the lock. The lists reuse the batch of wakers that cancellation's waits use. A send that a drain woke but that is dropped before it tries passes the room on to the next.
+
+### A batch, a budget unit
+
+Taking values one at a time was the expensive part in the study: with a busy consumer, the prototype's batches of 64 cost 19 ns per message where Tokio's channel, taking 1.2 at a time, cost 119. The receiver moves each value into a closure rather than a collection, so a caller pushes it straight where it is going, and a batch, not a value, is the operation that spends the budget.
+
+### Not in this version
+
+- Closing the receiver while keeping it, to drain what is left: dropping it serves the uses so far.
+- Sending a batch with one compare-and-swap and one fence, and a single-producer form with a plain store for the tail, each worth measuring for producers that send in chunks.
+- One allocation for the ring and its header, rather than two.
+
+## Scope
+
+- `base-scheduler`: `queue`, `QueueSender`, `QueueReceiver`, `QueueTrySendError` and `QueueSendError`, in `src/queue/`.
+- `benchmarks/queue`, comparing the queue with Tokio's, kanal's and crossbeam's bounded channels.
+- base-http's bodies and WebSocket senders across workers are to use the queue after a release, and are out of this change.
+
+## Validation
+
+- Unit tests of the ring's races, made deterministic by hooks at the points where they can happen: a send whose position is taken, a park that a send races, a receiver polled by another task while it is woken, a waker that panics, a receiver dropped while it is woken, and sends listed, notified and dropped in each order.
+- Integration tests: order, the exact bound lap after lap, the panics, every error with its value, waiting senders woken oldest first, cancellation before and while waiting, the end of the queue, one wake per park, the budget, `ready_values`, `closed`, values dropped with the receiver, a `SharedBuffer` received at the address it was sent from, four producer threads, and the handles' and futures' `Send` and `Sync`.
+- An allocation test: sending, receiving, parking, waking, and waiting for room allocate nothing.
+- loom models of a send racing a park, two senders racing for slots, waiting for room, a drain waking a sender, the last sender ending a parked receive, the receiver's drop failing waiting sends and dropping values that race it, `closed`, and a woken send dropped unsent passing on its room.
+- Miri, under Stacked and Tree Borrows, over the unit and integration tests.
+- Complete region coverage of the queue and its benchmark.
