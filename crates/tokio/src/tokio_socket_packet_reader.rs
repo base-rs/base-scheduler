@@ -66,9 +66,8 @@ impl SocketPacketReader for TokioSocketPacketReader<'_> {
         }
         let pool = self.pool.as_ref().unwrap();
         let mut probe = ShutdownProbe::default();
-        // Charged once, here: the receive below is polled without a budget, since its `Pending` must mean that the
-        // socket would block.
-        tokio::task::coop::consume_budget().await;
+        // Whether the attempt below follows a wait, which spent tokio's budget itself.
+        let mut waited = false;
         loop {
             let mut buffer = pool.acquire(cancellation).await?;
             let result = {
@@ -83,7 +82,21 @@ impl SocketPacketReader for TokioSocketPacketReader<'_> {
                         cancellation,
                     )
                 ));
-                poll_fn(|context| Poll::Ready(receive.as_mut().poll(context))).await
+                // An attempt that follows no wait is charged here, and given back if it would block; the receive is
+                // polled without a budget, since its `Pending` must mean that the socket would block.
+                poll_fn(|context| {
+                    let progress = if waited {
+                        None
+                    } else {
+                        Some(std::task::ready!(tokio::task::coop::poll_proceed(context)))
+                    };
+                    let poll = receive.as_mut().poll(context);
+                    if let (Poll::Ready(_), Some(progress)) = (&poll, &progress) {
+                        progress.made_progress();
+                    }
+                    Poll::Ready(poll)
+                })
+                .await
             };
             match result {
                 Poll::Ready(result) => {
@@ -102,6 +115,7 @@ impl SocketPacketReader for TokioSocketPacketReader<'_> {
                 .await?;
             // After a read shutdown the wait completes at once, every time; the next `WouldBlock` asks whether that is why.
             probe = ShutdownProbe::woken();
+            waited = true;
         }
     }
 

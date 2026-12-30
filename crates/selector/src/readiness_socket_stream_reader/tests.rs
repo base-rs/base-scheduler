@@ -1048,3 +1048,32 @@ fn a_finished_task_s_waker_is_released_while_its_socket_stays_open() {
         drop(socket);
     }
 }
+
+// A registered reader's peek, whose first attempt is made inline, fails its checks before any attempt, and a wake
+// without data makes its retry would block and wait again.
+#[cfg(unix)]
+#[test]
+fn registered_peeks_check_first_and_retry_after_a_wake_without_data() {
+    let (selector, mut worker, socket, mut peer) = setup();
+    if selector.readiness.is_none() {
+        return;
+    }
+    let mut reader = ReadinessSocketStreamReader::<false>::new(&selector, &socket).unwrap();
+    prime(&mut reader, &mut peer, &mut worker);
+    let registration = std::sync::Arc::clone(reader.registration.as_ref().unwrap());
+    let peek = SocketReceiveFlags { peek: true };
+    let mut bytes = [0; 8];
+    let cancelled = Cancellation::new();
+    cancelled.cancel();
+    assert!(matches!(
+        block_on(reader.read_into_with_flags(&mut bytes, peek, &cancelled)),
+        Err(base_scheduler::OperationError::Cancelled(_))
+    ));
+    let never = Cancellation::never();
+    let mut peeking = Box::pin(reader.read_into_with_flags(&mut bytes, peek, &never));
+    assert!(block_on(poll_once(&mut peeking)).is_none());
+    registration.direction(Interest::Readable).publish();
+    assert!(block_on(poll_once(&mut peeking)).is_none());
+    peer.write_all(b"y").unwrap();
+    assert_eq!(drive(peeking, &mut worker).unwrap(), 1);
+}

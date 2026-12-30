@@ -456,97 +456,113 @@ impl<B: IoBuf> IoUringStreamWriter<B> {
         if let Err(error) = self.wait(cancellation).await {
             return Err((error, buffer));
         }
-        // A send that the socket takes whole completes the submission at once: charged before it.
-        base_scheduler::budget::proceed().await;
-        if let Err(error) = selector.check_open() {
-            return Err((error.into(), buffer));
-        }
-        if let Err(error) = cancellation.check() {
-            return Err((error.into(), buffer));
-        }
-        // Acceptance happens before the first syscall. Every later error belongs to this logical write and is reported by flush or the next submit.
-        let length = buffer.as_ref().len();
-        if length == 0 {
-            return Ok(());
-        }
-        let result = {
-            let send = || {
-                syscall("stream-write", || {
-                    self.socket.get_ref().send_with_flags(
-                        &buffer.as_ref()[..length.min(i32::MAX as usize)],
-                        libc::MSG_NOSIGNAL | libc::MSG_DONTWAIT,
-                    )
-                })
+        // A send that the socket takes whole completes the submission at once: charged before the checks, so that
+        // they follow any give-way, and given back if the submission waits for the ring. Every other completion,
+        // including a failed check, keeps the unit.
+        let progress = poll_fn(base_scheduler::budget::poll_proceed).await;
+        {
+            let checked = selector
+                .check_open()
+                .map_err(OperationError::from)
+                .and_then(|()| cancellation.check().map_err(OperationError::from));
+            if let Err(error) = checked {
+                progress.made_progress();
+                return Err((error, buffer));
+            }
+            // Acceptance happens before the first syscall. Every later error belongs to this logical write and is reported by flush or the next submit.
+            let length = buffer.as_ref().len();
+            if length == 0 {
+                progress.made_progress();
+                return Ok(());
+            }
+            let result = {
+                let send = || {
+                    syscall("stream-write", || {
+                        self.socket.get_ref().send_with_flags(
+                            &buffer.as_ref()[..length.min(i32::MAX as usize)],
+                            libc::MSG_NOSIGNAL | libc::MSG_DONTWAIT,
+                        )
+                    })
+                };
+                #[cfg(test)]
+                {
+                    tests::send(send)
+                }
+                #[cfg(not(test))]
+                {
+                    send()
+                }
             };
-            #[cfg(test)]
-            {
-                tests::send(send)
-            }
-            #[cfg(not(test))]
-            {
-                send()
-            }
-        };
-        let offset = match result {
-            Ok(count) if count == length => return Ok(()),
-            Ok(0) => {
-                self.error = Some(io::Error::from(io::ErrorKind::WriteZero).into());
-                return Ok(());
-            }
-            Ok(count) => count,
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-                ) =>
-            {
-                0
-            }
-            Err(error) => {
-                self.error = Some(error.into());
-                return Ok(());
-            }
-        };
-        let controller = selector.route();
-        let identifier = match controller.next_identifier() {
-            Ok(identifier) => identifier,
-            Err(error) => {
-                self.error = Some(error.into());
-                return Ok(());
-            }
-        };
-        let mut request = self
-            .cached
-            .take()
-            .unwrap_or_else(|| Box::new(WriteRequest::empty()));
-        request.identifier = identifier;
-        request.socket = Some(Arc::clone(&self.socket));
-        request.buffer = Some(buffer);
-        request.length = length;
-        request.offset.set(offset);
-        request.step.set(Step::Send);
-        request.cancelling.set(false);
-        request.watch_cancellation(&controller, cancellation);
-        request.reply.set(Some(Arc::clone(&self.shared)));
-        request.announced = false;
-        self.shared.ready.store(false, Ordering::Relaxed);
-        self.shared.submitted.store(false, Ordering::Relaxed);
-        self.running = Some(RingBinding::new(&controller, identifier));
-        // The persistent writer bounds itself to one active logical write, just as a persistent readiness monitor bounds itself to one waiter. It does not occupy the transient-operation admission pool.
-        controller.submit(request);
-        // A complete immediate send returns above. An asynchronous send returns only after the driver observes the kernel consume its SQE, or the accepted write ends before that acknowledgement. This crosses a real loop boundary even if the caller is stolen to another worker.
-        poll_fn(|context| {
-            self.shared.waker.register(context.waker());
-            if self.shared.submitted.load(Ordering::Acquire)
-                || self.shared.ready.load(Ordering::Acquire)
-            {
-                Poll::Ready(())
-            } else {
-                Poll::Pending
-            }
-        })
-        .await;
-        Ok(())
+            let offset = match result {
+                Ok(count) if count == length => {
+                    progress.made_progress();
+                    return Ok(());
+                }
+                Ok(0) => {
+                    progress.made_progress();
+                    self.error = Some(io::Error::from(io::ErrorKind::WriteZero).into());
+                    return Ok(());
+                }
+                Ok(count) => count,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    0
+                }
+                Err(error) => {
+                    progress.made_progress();
+                    self.error = Some(error.into());
+                    return Ok(());
+                }
+            };
+            let controller = selector.route();
+            let identifier = match controller.next_identifier() {
+                Ok(identifier) => identifier,
+                Err(error) => {
+                    progress.made_progress();
+                    self.error = Some(error.into());
+                    return Ok(());
+                }
+            };
+            drop(progress);
+            let mut request = self
+                .cached
+                .take()
+                .unwrap_or_else(|| Box::new(WriteRequest::empty()));
+            request.identifier = identifier;
+            request.socket = Some(Arc::clone(&self.socket));
+            request.buffer = Some(buffer);
+            request.length = length;
+            request.offset.set(offset);
+            request.step.set(Step::Send);
+            request.cancelling.set(false);
+            request.watch_cancellation(&controller, cancellation);
+            request.reply.set(Some(Arc::clone(&self.shared)));
+            request.announced = false;
+            self.shared.ready.store(false, Ordering::Relaxed);
+            self.shared.submitted.store(false, Ordering::Relaxed);
+            self.running = Some(RingBinding::new(&controller, identifier));
+            // The persistent writer bounds itself to one active logical write, just as a persistent readiness monitor bounds itself to one waiter. It does not occupy the transient-operation admission pool.
+            controller.submit(request);
+            // A complete immediate send returns above. An asynchronous send returns only after the driver observes the kernel consume its SQE, or the accepted write ends before that acknowledgement. This crosses a real loop boundary even if the caller is stolen to another worker.
+            // Acknowledged at once, it completes without waiting: one more attempt, given back if it waits. The unit was
+            // just given back, so this charge is never refused.
+            base_scheduler::budget::charge(poll_fn(|context| {
+                self.shared.waker.register(context.waker());
+                if self.shared.submitted.load(Ordering::Acquire)
+                    || self.shared.ready.load(Ordering::Acquire)
+                {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            }))
+            .await;
+            Ok(())
+        }
     }
 
     pub(crate) async fn flush(

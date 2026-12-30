@@ -26,7 +26,7 @@ scheduler.shutdown().await;
 
 ## Runtime ownership
 
-The application owns the Tokio runtime and keeps it alive and driven, with I/O and time enabled. Both current-thread and multithreaded runtimes are supported. Operation futures may be polled by another executor or thread while the selected runtime continues driving its services. Construction takes a runtime handle explicitly; the adapter does not discover an implicit current scheduler or create a runtime. `TokioOptions` configures the dedicated native-work pool's threads and how many admitted blocking operations wait for them; cleanup has its own one-thread pool. Operations that can complete without waiting spend the task's Tokio cooperative budget, as Tokio's own I/O does, including the waits on Tokio's waiter list, so a task whose operations are always ready still gives way.
+The application owns the Tokio runtime and keeps it alive and driven, with I/O and time enabled. Both current-thread and multithreaded runtimes are supported. Operation futures may be polled by another executor or thread while the selected runtime continues driving its services. Construction takes a runtime handle explicitly; the adapter does not discover an implicit current scheduler or create a runtime. `TokioOptions` configures the dedicated native-work pool's threads and how many admitted blocking operations wait for them; cleanup has its own one-thread pool. Operations that can complete without waiting spend the task's Tokio cooperative budget, as Tokio's own I/O does, including the waits on Tokio's waiter list, and give it back when they would block, so a task whose operations are always ready still gives way, and one whose operations wait parks.
 
 ## Tasks and shutdown
 

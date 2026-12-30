@@ -51,14 +51,22 @@ impl<B> TokioStreamWriter<'_, B> {
         &self,
         mut send: impl FnMut(&socket2::Socket) -> io::Result<usize> + Send,
     ) -> OperationResult<usize> {
-        // The send can complete at once: charged once, before the checks, so that they follow any give-way.
-        tokio::task::coop::consume_budget().await;
-        self.scheduler.check_socket(&self.socket)?;
+        // The send can complete at once: charged before the checks, so that they follow any give-way, and given back if
+        // it would block. A failed check completes the send, so it keeps the unit.
+        let progress = std::future::poll_fn(tokio::task::coop::poll_proceed).await;
+        if let Err(error) = self.scheduler.check_socket(&self.socket) {
+            progress.made_progress();
+            return Err(error.into());
+        }
         match send(self.socket.get_ref()) {
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                drop(progress);
                 Ok(self.socket.write_after_would_block(send).await?)
             }
-            result => Ok(result?),
+            result => {
+                progress.made_progress();
+                Ok(result?)
+            }
         }
     }
 }
@@ -207,8 +215,9 @@ impl<B: IoBuf> SocketStreamWriter for TokioStreamWriter<'_, B> {
         if let Err(error) = self.state.flush(cancellation).await {
             return Err((error, buffer));
         }
-        // A send that the socket takes whole completes the submission at once: charged before it, and before the
-        // checks, so that they follow any give-way.
+        // A submission is accepted at once, whatever the socket takes, since the rest of its output proceeds in a task
+        // of its own: charged before the checks, so that they follow any give-way. It never waits, so it keeps the
+        // unit.
         tokio::task::coop::consume_budget().await;
         if let Err(error) = cancellation.check() {
             return Err((error.into(), buffer));

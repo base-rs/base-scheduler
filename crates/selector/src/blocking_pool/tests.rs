@@ -564,7 +564,7 @@ fn immediate_admission_and_empty_drain_need_no_listeners_or_allocations() {
     block_on(pool.drain());
     pool.shared.state.lock().unwrap().queue.reserve(1);
     let cancellation = Cancellation::new();
-    let mut admission = pin!(pool.admit(&cancellation, || {
+    let mut admission = pin!(pool.admit(&cancellation, false, || {
         assert_eq!(pool.shared.capacity.total_listeners(), 0);
         (
             Job {
@@ -1152,4 +1152,74 @@ fn forgetting_an_accepted_completion_can_leak_storage_but_does_not_block_retirem
         // The forgotten completion still owns the returned input. Capacity belongs to live operations, not result collection.
         assert_eq!(pool.execute((), &NEVER, |_| Ok(42)).await.0.unwrap(), 42);
     });
+}
+
+// A submission that kept a unit for an admission at once gets it back when admission waits for capacity, and keeps it
+// when admission is at once.
+#[test]
+fn a_submission_whose_admission_waits_gives_its_unit_back() {
+    use base_scheduler::budget::{BUDGET_COUNT, budget, poll_proceed};
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    let mut spend = |count: u32| (0..count).for_each(|_| match poll_proceed(&mut context) {
+        std::task::Poll::Ready(progress) => progress.made_progress(),
+        std::task::Poll::Pending => panic!("the budget ran out early"),
+    });
+    for waits in [true, false] {
+        let pool = BlockingPool::new(1, 1);
+        let held = waits.then(|| hold(&pool));
+        let mut submitting = Box::pin(pool.execute_submit_retiring((), &NEVER, |_| Ok(()), |_| {}, true));
+        let (polled, left) = budget(|| {
+            // Every unit spent, the last by the submission itself, which kept it.
+            spend(BUDGET_COUNT);
+            let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+            let polled = submitting.as_mut().poll(&mut context);
+            let left = poll_proceed(&mut context).map(|progress| progress.made_progress()).is_ready();
+            (polled, left)
+        });
+        assert_eq!(polled.is_pending(), waits);
+        assert_eq!(left, waits, "a unit left after an admission that waited: {waits}");
+        if let Some((release, running)) = held {
+            release.send(()).unwrap();
+            block_on(running).unwrap();
+        }
+        let admitted = match polled {
+            std::task::Poll::Ready(admitted) => admitted,
+            std::task::Poll::Pending => block_on(submitting),
+        };
+        match admitted {
+            Ok(completion) => block_on(completion).0.unwrap(),
+            Err((error, _)) => panic!("admission failed: {error:?}"),
+        }
+        block_on(pool.drain());
+    }
+}
+
+// An admission that waits for a caller that kept no unit for it gives nothing back.
+#[test]
+fn an_admission_that_waits_refunds_only_when_asked() {
+    use base_scheduler::budget::{BUDGET_COUNT, budget, poll_proceed};
+    let pool = BlockingPool::new(1, 1);
+    let (release, running) = hold(&pool);
+    let mut submitting = Box::pin(pool.execute_submit_retiring((), &NEVER, |_| Ok(()), |_| {}, false));
+    let (polled, left) = budget(|| {
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        for _ in 0..BUDGET_COUNT {
+            match poll_proceed(&mut context) {
+                std::task::Poll::Ready(progress) => progress.made_progress(),
+                std::task::Poll::Pending => panic!("the budget ran out early"),
+            }
+        }
+        let polled = submitting.as_mut().poll(&mut context).is_pending();
+        let left = poll_proceed(&mut context).map(|progress| progress.made_progress()).is_ready();
+        (polled, left)
+    });
+    assert!(polled, "admission was at once");
+    assert!(!left, "an admission that waited gave back a unit its caller never kept");
+    release.send(()).unwrap();
+    block_on(running).unwrap();
+    match block_on(submitting) {
+        Ok(completion) => block_on(completion).0.unwrap(),
+        Err((error, _)) => panic!("admission failed: {error:?}"),
+    }
+    block_on(pool.drain());
 }

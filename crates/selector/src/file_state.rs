@@ -71,6 +71,7 @@ impl<'scheduler> FileState<'scheduler> {
                     drop(file.take());
                     guard.retire();
                 },
+                false,
             )
             .await
         {

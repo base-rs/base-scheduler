@@ -73,9 +73,6 @@ impl SocketPacketReader for IoUringSocketPacketReader<'_> {
         }
         let pool = self.pool.as_ref().unwrap();
         let mut probe = ShutdownProbe::default();
-        // Charged once, here: the receive below is polled without a budget, since its `Pending` must mean that the
-        // socket would block.
-        base_scheduler::budget::proceed().await;
         loop {
             let mut buffer = pool.acquire(cancellation).await?;
             let result = {
@@ -88,10 +85,16 @@ impl SocketPacketReader for IoUringSocketPacketReader<'_> {
                     probe,
                     cancellation,
                 ));
+                // Each attempt is charged here, and given back if it would block, and the receive is polled without a
+                // budget, since its `Pending` must mean that the socket would block.
                 poll_fn(|context| {
-                    Poll::Ready(base_scheduler::budget::unconstrained(|| {
-                        receive.as_mut().poll(context)
-                    }))
+                    let progress = std::task::ready!(base_scheduler::budget::poll_proceed(context));
+                    let poll =
+                        base_scheduler::budget::unconstrained(|| receive.as_mut().poll(context));
+                    if poll.is_ready() {
+                        progress.made_progress();
+                    }
+                    Poll::Ready(poll)
                 })
                 .await
             };

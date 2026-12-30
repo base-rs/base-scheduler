@@ -100,7 +100,9 @@ impl<S: Selector> Timers for NativeScheduler<S> {
                 // Refused, it gives way once and completes when polled again, so that it still fires beside an
                 // operation that spends the budget on every poll.
                 if std::mem::take(&mut first)
-                    && base_scheduler::budget::poll_proceed(context).is_pending()
+                    && base_scheduler::budget::poll_proceed(context)
+                        .map(base_scheduler::budget::Progress::made_progress)
+                        .is_pending()
                 {
                     return Poll::Pending;
                 }

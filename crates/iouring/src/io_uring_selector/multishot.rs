@@ -125,34 +125,42 @@ impl<B: IoBuf> RecvMsgMultishot<B> {
         &mut self,
         cancellation: &Cancellation,
     ) -> OperationResult<Option<IoUringReceiveMessage<B>>> {
-        // A queued message completes the receive at once, however many the ring has queued: charged once, before it.
-        base_scheduler::budget::proceed().await;
-        let mut cancelled = pin!(cancellation.cancelled());
-        loop {
-            // Completed batches need no listener registration. Listen and recheck only when the queue is empty, closing the race with completion publication.
-            if let Some(result) = self.state.next() {
-                return result;
-            }
-            #[cfg(test)]
-            tests::before_receive_listen();
-            let was_cancelled = {
-                event_listener::listener!(self.state.changed => listener);
+        // A queued message completes the receive at once, however many the ring has queued: charged before it, and
+        // given back if the receive waits.
+        let progress = poll_fn(base_scheduler::budget::poll_proceed).await;
+        if let Some(result) = self.state.next() {
+            progress.made_progress();
+            return result;
+        }
+        drop(progress);
+        {
+            let mut cancelled = pin!(cancellation.cancelled());
+            loop {
+                // Completed batches need no listener registration. Listen and recheck only when the queue is empty, closing the race with completion publication.
                 if let Some(result) = self.state.next() {
                     return result;
                 }
-                let mut listener = pin!(listener);
-                poll_fn(|context: &mut Context<'_>| {
-                    if listener.as_mut().poll(context).is_ready() {
-                        Poll::Ready(false)
-                    } else {
-                        cancelled.as_mut().poll(context).map(|_| true)
+                #[cfg(test)]
+                tests::before_receive_listen();
+                let was_cancelled = {
+                    event_listener::listener!(self.state.changed => listener);
+                    if let Some(result) = self.state.next() {
+                        return result;
                     }
-                })
-                .await
-            };
-            if was_cancelled {
-                self.retire().await?;
-                return Err(Cancelled.into());
+                    let mut listener = pin!(listener);
+                    poll_fn(|context: &mut Context<'_>| {
+                        if listener.as_mut().poll(context).is_ready() {
+                            Poll::Ready(false)
+                        } else {
+                            cancelled.as_mut().poll(context).map(|_| true)
+                        }
+                    })
+                    .await
+                };
+                if was_cancelled {
+                    self.retire().await?;
+                    return Err(Cancelled.into());
+                }
             }
         }
     }

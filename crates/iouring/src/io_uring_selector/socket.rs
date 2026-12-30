@@ -143,15 +143,16 @@ impl IoUringSelector {
         cancellation: &Cancellation,
     ) -> BufferResult<B> {
         // A ready socket completes the write at once, so it is charged first: before the checks, so that they follow
-        // any give-way, and before `check_idle`, since no suspension may separate it from `begin`.
-        base_scheduler::budget::proceed().await;
-        if let Err(error) = cancellation.check() {
-            return (Err(error.into()), buffer);
-        }
-        if let Err(error) = self.check_open() {
-            return (Err(error.into()), buffer);
-        }
-        if let Err(error) = operations.check_idle() {
+        // any give-way, and before `check_idle`, since no suspension may separate it from `begin`. A write that would
+        // block gives it back; a failed check completes the write, so it keeps it.
+        let progress = std::future::poll_fn(base_scheduler::budget::poll_proceed).await;
+        let checked = cancellation
+            .check()
+            .map_err(OperationError::from)
+            .and_then(|()| self.check_open().map_err(OperationError::from))
+            .and_then(|()| operations.check_idle());
+        if let Err(error) = checked {
+            progress.made_progress();
             return (Err(error), buffer);
         }
         // A ready socket can finish synchronously without publishing a request. No access to the owned buffer survives this nonblocking syscall.
@@ -162,9 +163,18 @@ impl IoUringSelector {
                 SocketSendFlags::default(),
             )
         }) {
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            result => return (operation_result(result, cancellation), buffer),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) =>
+            {
+                drop(progress);
+            }
+            result => {
+                progress.made_progress();
+                return (operation_result(result, cancellation), buffer);
+            }
         }
         // The idle check and synchronous probe retain exclusive lane access without suspension; concurrent retirement can only leave the lane idle.
         let buffer = match operations.begin(buffer) {

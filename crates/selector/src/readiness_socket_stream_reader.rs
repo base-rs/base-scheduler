@@ -135,19 +135,26 @@ impl<'a, const SUPPORT_OOB: bool> ReadinessSocketStreamReader<'a, SUPPORT_OOB> {
                 };
                 let mut probe = !self.established;
                 if self.registration.is_none() {
-                    // A reader whose socket has never blocked stays here, so this attempt is charged; one that
-                    // would block registers and is charged again by `Receive`, once in the reader's life.
-                    base_scheduler::budget::proceed().await;
+                    // A reader whose socket has never blocked stays here, so this attempt is charged, and given back
+                    // if it would block; `Receive` then charges its own attempts.
+                    let progress = poll_fn(base_scheduler::budget::poll_proceed).await;
                     // Preserve immediate errors and retry across registration.
                     let result = receive(self.socket.get_ref());
                     if !matches!(&result, Err(error) if error.kind() == io::ErrorKind::WouldBlock) {
+                        progress.made_progress();
                         return result;
                     }
-                    self.registration = Some(
-                        self.socket
-                            .registrations
-                            .get(group, self.socket.get_ref())?,
-                    );
+                    // A failed registration completes the read, so it keeps the unit, as it does in `socket_io_wait`.
+                    match self.socket.registrations.get(group, self.socket.get_ref()) {
+                        Ok(registration) => {
+                            drop(progress);
+                            self.registration = Some(registration);
+                        }
+                        Err(error) => {
+                            progress.made_progress();
+                            return Err(error);
+                        }
+                    }
                     probe = true;
                 }
                 Receive::<_, SUPPORT_OOB> {
@@ -193,20 +200,41 @@ impl<'a, const SUPPORT_OOB: bool> ReadinessSocketStreamReader<'a, SUPPORT_OOB> {
         cancellation: &Cancellation,
         receive: impl FnMut(&socket2::Socket) -> io::Result<T> + Send,
     ) -> OperationResult<T> {
-        // A peek of received bytes completes at once: charged once, before it.
-        base_scheduler::budget::proceed().await;
         #[cfg(unix)]
         if let (Some(group), Some(registration)) = (&self.scheduler.readiness, &self.registration) {
             let mut receive = receive;
             let direction = registration.direction(Interest::Readable);
             let socket = self.socket.get_ref();
+            // A peek of received bytes completes at once: its first attempt is charged before the checks, so that
+            // they follow any give-way, and given back if it would block. A failed check completes the peek, so it
+            // keeps the unit.
+            let progress = poll_fn(base_scheduler::budget::poll_proceed).await;
+            let checked = cancellation
+                .check()
+                .map_err(base_scheduler::OperationError::from)
+                .and_then(|()| self.scheduler.check_open().map_err(base_scheduler::OperationError::from));
+            if let Err(error) = checked {
+                progress.made_progress();
+                return Err(error);
+            }
+            let observed = direction.snapshot();
+            match receive(socket) {
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    drop(progress);
+                    direction.clear(observed);
+                }
+                result => {
+                    progress.made_progress();
+                    return result.map_err(Into::into);
+                }
+            }
             let peek = async {
                 loop {
+                    direction.wait(group).await?;
                     let observed = direction.snapshot();
                     match receive(socket) {
                         Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                             direction.clear(observed);
-                            direction.wait(group).await?;
                         }
                         result => return result,
                     }
@@ -214,10 +242,9 @@ impl<'a, const SUPPORT_OOB: bool> ReadinessSocketStreamReader<'a, SUPPORT_OOB> {
             };
             return self.scheduler.cancellable(cancellation, peek).await;
         }
-        let peek = self
-            .scheduler
-            .socket_io(&self.socket, Interest::Readable, receive);
-        self.scheduler.cancellable(cancellation, peek).await
+        self.scheduler
+            .socket_io_charged(&self.socket, Interest::Readable, cancellation, receive)
+            .await
     }
 
     // One immediate receive for the `try_` reads: no wait and no readiness.
@@ -305,6 +332,8 @@ where
             let observed = this.direction.snapshot();
             #[cfg(any(target_os = "linux", target_os = "android"))]
             if rejects_urgent::<SUPPORT_OOB>(observed) {
+                // The rejection completes the read at once, so it spends a unit, as an attempt would.
+                std::task::ready!(base_scheduler::budget::poll_proceed(cx)).made_progress();
                 return Poll::Ready(Err(io::Error::new(
                     io::ErrorKind::Unsupported,
                     "TCP urgent data is not supported by this reader",
@@ -320,10 +349,12 @@ where
                 }
                 continue;
             }
-            std::task::ready!(base_scheduler::budget::poll_proceed(cx));
+            // Each attempt can complete at once: charged, and given back if it would block.
+            let progress = std::task::ready!(base_scheduler::budget::poll_proceed(cx));
             this.probe = false;
             match (this.receive)(this.socket) {
                 Ok(count) => {
+                    progress.made_progress();
                     // The backend and OOB policy determine when a short
                     // receive is sufficient to clear this generation.
                     this.direction
@@ -331,9 +362,13 @@ where
                     return Poll::Ready(Ok(count));
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    drop(progress);
                     this.direction.clear(observed);
                 }
-                Err(error) => return Poll::Ready(Err(error)),
+                Err(error) => {
+                    progress.made_progress();
+                    return Poll::Ready(Err(error));
+                }
             }
         }
     }
@@ -365,7 +400,6 @@ impl<const SUPPORT_OOB: bool> SocketStreamReader for ReadinessSocketStreamReader
                     .buffer_pool(BufferPoolOptions::new(2, 64 * 1024))?,
             );
         }
-        base_scheduler::budget::proceed().await;
         loop {
             #[cfg(unix)]
             if self.wait_first() {
@@ -384,9 +418,15 @@ impl<const SUPPORT_OOB: bool> SocketStreamReader for ReadinessSocketStreamReader
                 let mut reading = pin!(self.read_with(capacity, cancellation, |socket| {
                     socket_io::recv_poll(socket, bytes, SocketReceiveFlags::default())
                 }));
-                // The budget is spent once, above: a `Pending` here must mean that the socket would block.
+                // Each attempt is charged here, and given back if it would block, and the receive is polled without a
+                // budget, since its `Pending` must mean that the socket would block.
                 poll_fn(|context| {
-                    Poll::Ready(base_scheduler::budget::unconstrained(|| reading.as_mut().poll(context)))
+                    let progress = std::task::ready!(base_scheduler::budget::poll_proceed(context));
+                    let poll = base_scheduler::budget::unconstrained(|| reading.as_mut().poll(context));
+                    if poll.is_ready() {
+                        progress.made_progress();
+                    }
+                    Poll::Ready(poll)
                 })
                 .await
             };

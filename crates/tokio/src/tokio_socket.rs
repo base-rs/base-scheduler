@@ -533,13 +533,15 @@ impl TokioSocket {
         // Only nonempty reads on a stream that already completed a read may skip the speculative syscall. Lifecycle operations, unknown socket states, and empty reads retain immediate OS results.
         #[cfg(unix)]
         if !ready_first {
-            // An attempt that can complete at once spends tokio's budget, as its readiness waits do.
-            tokio::task::coop::consume_budget().await;
+            // An attempt that can complete at once spends tokio's budget, as its readiness waits do, and gives it back
+            // if it would block.
+            let progress = std::future::poll_fn(tokio::task::coop::poll_proceed).await;
             let result = operation(self.get_ref());
             if mark_connected && result.is_ok() {
                 self.inner.connected_stream.store(true, Ordering::Relaxed);
             }
             if !matches!(&result, Err(error) if error.kind() == io::ErrorKind::WouldBlock) {
+                progress.made_progress();
                 return result;
             }
         }
@@ -610,19 +612,26 @@ impl TokioSocket {
         Operation: FnMut(&socket2::Socket) -> io::Result<Output> + Send,
     {
         let mut shutdown_seen = false;
-        let mut ready = if attempt {
+        let ready = if attempt {
             Ok(())
         } else {
             self.windows_wait(interest, &mut shutdown_seen).await
         };
-        // The first attempt can complete at once: charged once, before it.
-        tokio::task::coop::consume_budget().await;
+        // The first attempt can complete at once: charged before it, and given back if it would block; each wait spends
+        // tokio's budget itself.
+        let progress = std::future::poll_fn(tokio::task::coop::poll_proceed).await;
+        let result = ready.and_then(|()| operation(self.get_ref()));
+        if !matches!(&result, Err(error) if error.kind() == io::ErrorKind::WouldBlock) {
+            progress.made_progress();
+            return result;
+        }
+        drop(progress);
         loop {
+            let ready = self.windows_wait(interest, &mut shutdown_seen).await;
             let result = ready.and_then(|()| operation(self.get_ref()));
             if !matches!(&result, Err(error) if error.kind() == io::ErrorKind::WouldBlock) {
                 return result;
             }
-            ready = self.windows_wait(interest, &mut shutdown_seen).await;
         }
     }
 

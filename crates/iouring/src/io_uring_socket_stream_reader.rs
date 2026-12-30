@@ -115,9 +115,6 @@ impl<const SUPPORT_OOB: bool> SocketStreamReader for IoUringSocketStreamReader<'
             .pool
             .as_ref()
             .expect("owned reads initialize their pool");
-        // Charged once, here: the receive below is polled without a budget, since its `Pending` must mean that the
-        // stream would block.
-        base_scheduler::budget::proceed().await;
         loop {
             // A drained stream would wait before its receive anyway; wait
             // without holding a slot.
@@ -144,10 +141,16 @@ impl<const SUPPORT_OOB: bool> SocketStreamReader for IoUringSocketStreamReader<'
                         SocketReceiveFlags::default()
                     ),
                 ));
+                // Each attempt is charged here, and given back if it would block, and the receive is polled without a
+                // budget, since its `Pending` must mean that the stream would block.
                 poll_fn(|context| {
-                    Poll::Ready(base_scheduler::budget::unconstrained(|| {
-                        reading.as_mut().poll(context)
-                    }))
+                    let progress = std::task::ready!(base_scheduler::budget::poll_proceed(context));
+                    let poll =
+                        base_scheduler::budget::unconstrained(|| reading.as_mut().poll(context));
+                    if poll.is_ready() {
+                        progress.made_progress();
+                    }
+                    Poll::Ready(poll)
                 })
                 .await
             };

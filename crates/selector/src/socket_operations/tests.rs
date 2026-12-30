@@ -754,3 +754,16 @@ fn readiness_published_during_a_registered_syscall_is_not_cleared() {
     driving.join().unwrap();
     block_on(selector.shutdown());
 }
+
+// The test-only uncharged form returns an attempt that completes at once.
+#[cfg(unix)]
+#[test]
+fn the_uncharged_form_returns_an_immediate_result() {
+    let (selector, drivers) =
+        ReadinessSelector::with_workers(crate::SelectorOptions::default(), 1).unwrap();
+    let worker = crate::SelectorDriver::enter(drivers.into_iter().next().unwrap());
+    let socket = socket();
+    assert_eq!(block_on(selector.socket_io(&socket, Interest::Readable, |_| Ok(3))).unwrap(), 3);
+    drop(worker);
+    block_on(selector.shutdown());
+}

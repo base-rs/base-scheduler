@@ -45,21 +45,54 @@ impl ReadinessSelector {
         interest: Interest,
         mut operation: impl FnMut(&Socket, &mut Input) -> io::Result<Output> + Send,
     ) -> (OperationResult<Output>, Input) {
-        let result = async {
-            // Its first attempt can complete at once: charged once, before the checks, so that they follow any
-            // give-way.
-            base_scheduler::budget::proceed().await;
-            cancellation.check()?;
-            self.check_open()?;
-            self.cancellable(
-                cancellation,
-                self.socket_io(socket, interest, |socket| operation(socket, &mut input)),
-            )
-            .await
-        }
-        .await;
+        let result = self
+            .socket_io_charged(socket, interest, cancellation, |socket| {
+                operation(socket, &mut input)
+            })
+            .await;
         (result, input)
     }
+
+    /// One attempt with [`socket_io_now`](Self::socket_io_now), then [`socket_io_wait`](Self::socket_io_wait) under
+    /// [`cancellable`](Self::cancellable) if it would block. The attempt is charged and made after the checks, before
+    /// either future is built, so that the attempt itself settles the unit.
+    pub(crate) async fn socket_io_charged<T>(
+        &self,
+        socket: &NativeSocket,
+        interest: Interest,
+        cancellation: &Cancellation,
+        mut operation: impl FnMut(&Socket) -> io::Result<T> + Send,
+    ) -> OperationResult<T> {
+        // Its first attempt can complete at once: charged before the checks, so that they follow any give-way, and
+        // given back if it would block. A failed check completes the operation, so it keeps the unit.
+        let progress = std::future::poll_fn(base_scheduler::budget::poll_proceed).await;
+        let checked = cancellation
+            .check()
+            .map_err(OperationError::from)
+            .and_then(|()| self.check_open().map_err(OperationError::from));
+        if let Err(error) = checked {
+            progress.made_progress();
+            return Err(error);
+        }
+        match self.socket_io_now(socket, interest, &mut operation) {
+            Ok(result) => {
+                progress.made_progress();
+                result.map_err(Into::into)
+            }
+            Err(blocked) => {
+                drop(progress);
+                // Its retries, after registration or a read shutdown, can complete without waiting: one more attempt,
+                // given back if it waits. The unit was just given back, so this charge is never refused.
+                base_scheduler::budget::charge(self.cancellable(
+                    cancellation,
+                    self.socket_io_wait(socket, interest, blocked, &mut Retained::default(), operation),
+                ))
+                .await
+            }
+        }
+    }
+    // The uncharged form, for the readiness tests of the wait itself.
+    #[cfg(all(test, unix))]
     pub(crate) async fn socket_io<T>(
         &self,
         socket: &NativeSocket,
@@ -81,7 +114,7 @@ impl ReadinessSelector {
         }
     }
 
-    /// [`socket_io`](Self::socket_io) under [`cancellable`](Self::cancellable) for a handle that retains its registration: the first attempt is made before either future is built, so that an operation that completes at once builds no future to wait with and looks nothing up. The caller has checked the cancellation, as a handle does before its own checks.
+    /// As [`socket_io_charged`](Self::socket_io_charged), for a handle that retains its registration: the first attempt is made before either future is built, so that an operation that completes at once builds no future to wait with and looks nothing up. The caller has checked the cancellation, as a handle does before its own checks.
     pub(crate) async fn socket_io_eager<T>(
         &self,
         socket: &NativeSocket,
@@ -90,22 +123,32 @@ impl ReadinessSelector {
         cancellation: &Cancellation,
         mut operation: impl FnMut(&Socket) -> io::Result<T> + Send,
     ) -> OperationResult<T> {
-        // Its first attempt can complete at once: charged once, before the check, so that it follows any give-way.
-        base_scheduler::budget::proceed().await;
-        self.check_open()?;
+        // Its first attempt can complete at once: charged before the check, so that it follows any give-way, and given
+        // back if it would block. A failed check completes the operation, so it keeps the unit.
+        let progress = std::future::poll_fn(base_scheduler::budget::poll_proceed).await;
+        if let Err(error) = self.check_open() {
+            progress.made_progress();
+            return Err(error.into());
+        }
         match self.attempt(retained, socket, interest, &mut operation) {
-            Ok(result) => result.map_err(Into::into),
+            Ok(result) => {
+                progress.made_progress();
+                result.map_err(Into::into)
+            }
             Err(blocked) => {
-                self.cancellable(
+                drop(progress);
+                // Its retries, after registration or a read shutdown, can complete without waiting: one more attempt,
+                // given back if it waits. The unit was just given back, so this charge is never refused.
+                base_scheduler::budget::charge(self.cancellable(
                     cancellation,
                     self.socket_io_wait(socket, interest, blocked, retained, operation),
-                )
+                ))
                 .await
             }
         }
     }
 
-    /// The first attempt of [`socket_io`](Self::socket_io), made synchronously, so that a caller whose operation completes at once builds no future to wait with: the result, or how the operation would block, for [`socket_io_wait`](Self::socket_io_wait).
+    /// The first attempt of [`socket_io_charged`](Self::socket_io_charged), made synchronously, so that a caller whose operation completes at once builds no future to wait with: the result, or how the operation would block, for [`socket_io_wait`](Self::socket_io_wait).
     pub(crate) fn socket_io_now<T>(
         &self,
         socket: &NativeSocket,

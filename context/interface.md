@@ -259,11 +259,13 @@ Dropping an ordinary clock wait releases its registration. Reusable timer waits 
 | --- | --- | --- |
 | `BUDGET_COUNT` | `u32` | The units one task poll is given: 128. |
 | `budget` | `(poll: FnOnce() → R) → R` | An executor runs each task poll inside it: the thread gets `BUDGET_COUNT` units, and the enclosing budget is restored afterwards, also when the poll unwinds. Without it, as under another executor, the thread is unconstrained. |
-| `poll_proceed` | `(&mut Context) → Poll<()>` | An operation that can complete without waiting calls it once, before its first attempt: it spends one unit, or, when none remain, wakes the task and returns `Pending`. |
-| `proceed` | `() → impl Future<Output = ()>` | `poll_proceed` as a future. |
-| `unconstrained` | `(poll: FnOnce() → R) → R` | Run `poll` without a budget. A caller that treats `Pending` as "would block" polls its probe this way after charging once. |
+| `poll_proceed` | `(&mut Context) → Poll<Progress>` | An operation calls it before each attempt that can complete at once: it spends one unit, or, when none remain, wakes the task and returns `Pending`. |
+| `Progress` | `made_progress(self)` | The unit spent on one attempt. `made_progress` keeps it, once the attempt completes; dropping it gives it back, as an attempt that would block does before it waits. It is not `Send`, so it cannot be held across an await of a `Send` future. |
+| `refund` | `()` | Give back one unit kept with `made_progress` for an attempt that then waits, in the same task poll: for a call that learns it waits too deep to hold the guard. Nothing outside a budget. |
+| `charge` | `(operation: F) → Charge<F>`, a future of `F::Output` | Await `operation` as one attempt: spend a unit before its first poll, keep it if that poll completes the operation, and give it back if the operation waits. |
+| `unconstrained` | `(poll: FnOnce() → R) → R` | Run `poll` without a budget. A caller that treats `Pending` as "would block" charges each probe and polls it this way. |
 
-The Tokio adapter spends Tokio's own budget instead.
+The Tokio adapter spends Tokio's own budget instead, with `tokio::task::coop::poll_proceed` and `made_progress`, as Tokio's own I/O does.
 
 ## Backend composition and selector integration
 
