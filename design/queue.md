@@ -47,13 +47,14 @@ The ring is Dmitry Vyukov's bounded queue, as crossbeam's `ArrayQueue` implement
 | Queue | Instructions per message, `local` | `local`, ns per message | `stream` | `busy` | `producers`, two | Consumer wakes per message, `stream` |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | This queue | 144.7 | 18.7 | 121.0 | 90.0 | 71.4 | 0.23 |
-| Tokio's `mpsc` 1.54 | 316.1 | 60.5 | 228.0 | 96.3 | 134.8 | 0.73 |
+| Tokio's `mpsc` 1.54 | 316.2 | 60.5 | 228.0 | 96.3 | 134.8 | 0.73 |
 | kanal 0.1.1 | 143.5 | 16.4 | 31.7 | 81.3 | 31.8 | 0.004 |
-| crossbeam-channel 0.5 | 238.2 | 27.0 | 40.2 | 93.3 | 39.4 | blocks its thread |
+| crossbeam-channel 0.5 | 238.3 | 27.0 | 40.2 | 93.3 | 39.4 | blocks its thread |
 
 - Tokio's channel wakes its receiver's `AtomicWaker` on every send, an atomic read-modify-write even when nothing waits, and takes a batch through `recv_many`, which copies it into a `Vec`.
 - kanal takes a batch through `drain_into`, everything ready under its lock, so its consumer frees room in steps of up to the whole ring: with batches of 256, the queue's `busy` is 80.0 ns per message to kanal's 81.2.
-- kanal and crossbeam spin and yield before they park. In `stream` and `producers`, where the consumer keeps up, the queue's consumer parks its thread once every four messages in `stream`, and its producer pays a futex wake for each, which is most of its time; kanal's spins find the next value instead, at 48 ns of CPU time per message to the queue's 240. A task must not spin on a worker that has other tasks to run, so the queue parks, and on a runtime its park is a task's, not a thread's.
+- In `stream`, where the consumer keeps up, the queue's consumer parks once every four messages but seldom sleeps: the wake mostly comes before its thread blocks, so per message it makes 0.03 futex waits and 0.03 futex wakes and switches context 0.0003 times. Of its 230 ns of CPU time per message, 86% of the cycles are user time, the two threads passing the ring's lines and the receiver's between them at 0.3 instructions per cycle. kanal's ring stays full instead: its producer waits, and its consumer drains the whole ring at once, waking 0.004 times per message, at 54 ns of CPU time. In `producers` the consumer wakes 0.10 times per message; the rest of the queue's 224 ns of CPU is user time too, which the producers' compare-and-swaps on the tail likely account for.
+- Looking for values 16 times before parking takes the queue's `stream` on this executor to 43 ns per message, 87 of CPU and no wakes, and its `producers` to 69 ns, but costs 8 ns per message when each side is a task on its own Native worker, where a wake goes through the worker's sleep and values gather meanwhile: there the queue's `stream` is 35 ns per message to kanal's 47 and Tokio's 99 (measured on hana with a scratch harness at 761fce9). A task must not spin on a worker that has other tasks to run, so the queue parks, and on a runtime its park is a task's, not a thread's.
 
 ### Waking the receiver
 
@@ -67,7 +68,7 @@ A sender that finds the queue full lists itself on an intrusive list of nodes pi
 
 ### A batch, a budget unit
 
-Taking values one at a time is the expensive part: on `local`, the queue costs 229.9 instructions per message received one at a time from a ring of one slot, and 144.7 in batches of 32. The receiver moves each value into a closure rather than a collection, so a caller pushes it straight where it is going, and a batch, not a value, is the operation that spends the budget.
+Taking values one at a time is the expensive part: on `local`, the queue costs 230.0 instructions per message received one at a time from a ring of one slot, and 144.7 in batches of 32. The receiver moves each value into a closure rather than a collection, so a caller pushes it straight where it is going, and a batch, not a value, is the operation that spends the budget.
 
 ### Hand-off latency across workers
 
