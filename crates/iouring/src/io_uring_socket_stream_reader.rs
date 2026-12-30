@@ -141,7 +141,18 @@ impl<const SUPPORT_OOB: bool> SocketStreamReader for IoUringSocketStreamReader<'
                         SocketReceiveFlags::default()
                     ),
                 ));
-                poll_fn(|context| Poll::Ready(reading.as_mut().poll(context))).await
+                // Each attempt is charged here, and given back if it would block, and the receive is polled without a
+                // budget, since its `Pending` must mean that the stream would block.
+                poll_fn(|context| {
+                    let progress = std::task::ready!(base_scheduler::budget::poll_proceed(context));
+                    let poll =
+                        base_scheduler::budget::unconstrained(|| reading.as_mut().poll(context));
+                    if poll.is_ready() {
+                        progress.made_progress();
+                    }
+                    Poll::Ready(poll)
+                })
+                .await
             };
             match result {
                 Poll::Ready(result) => {

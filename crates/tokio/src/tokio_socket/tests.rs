@@ -679,6 +679,60 @@ fn wait_for_readable(socket: &TokioSocket) {
     assert_eq!(unsafe { libc::poll(&mut descriptor, 1, 5000) }, 1);
 }
 
+// A wait that finds readiness already cached completes at once, so it spends tokio's budget on the waiter list as on
+// the direction's own slot, whose `poll_ready` charges it.
+#[cfg(unix)]
+#[test]
+fn ready_waits_spend_tokios_budget_on_either_path() {
+    use std::{future::Future, pin::pin, task::Poll};
+    let runtime = runtime();
+    let native = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let address = native.local_addr().unwrap();
+    let peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let socket = TokioSocket::new(runtime.handle(), native.into()).unwrap();
+    peer.send_to(b"a", address).unwrap();
+    runtime.block_on(async {
+        socket.inner.registration().await.unwrap();
+        // Waits until tokio has observed the datagram and the room to send: the waits below find readiness cached.
+        socket.wait(Interest::Readable).await.unwrap();
+        socket.wait(Interest::Writable).await.unwrap();
+        // Writes on the free slot, then on the waiter list, the slot being held as by another operation; then reads on
+        // the list, which a datagram socket's reads may use whatever the slot holds.
+        for (interest, list) in [
+            (Interest::Writable, false),
+            (Interest::Writable, true),
+            (Interest::Readable, true),
+        ] {
+            let waiting = if interest == Interest::Readable {
+                &socket.inner.read_waiting
+            } else {
+                &socket.inner.write_waiting
+            };
+            waiting.store(list, Ordering::Release);
+            let count = std::future::poll_fn(|context| {
+                let mut count = 0;
+                while count < 4096 && pin!(socket.wait(interest)).poll(context).is_ready() {
+                    count += 1;
+                }
+                Poll::Ready(count)
+            })
+            .await;
+            let path = if list { "list" } else { "slot" };
+            // None completing would mean that readiness was not cached, and prove nothing.
+            assert!(
+                count > 0,
+                "{interest:?} waits on the {path} path: none completed"
+            );
+            assert!(
+                count <= 1024,
+                "{interest:?} waits on the {path} path: {count} completed in one poll"
+            );
+            waiting.store(false, Ordering::Release);
+            tokio::task::yield_now().await;
+        }
+    });
+}
+
 #[cfg(unix)]
 #[test]
 fn datagrams_preserve_direct_syscall_behavior() {

@@ -35,6 +35,9 @@ A runner receives one async closure and creates a **fresh isolated fixture for e
 | `socket_poll_tests!` | Scheduler and fresh connected stream pair | `SocketTestScheduler`, `SocketShutdown` |
 | `socket_message_poll_tests!` | Scheduler and fresh connected stream pair | `SocketTestScheduler` |
 | `socket_datagram_poll_tests!` | Scheduler and fresh bound, unconnected datagram pair | `SocketTestScheduler`, `SocketLocalAddress` |
+| `budget_stream_tests!` | Scheduler and fresh connected stream pair, polled inside the backend's cooperative budget | `SocketTestScheduler` |
+| `budget_timer_tests!` | As `budget_stream_tests!`, leaving the stream pair unused | `SocketTestScheduler`, `Timers` |
+| `budget_datagram_tests!` | Scheduler and fresh bound, unconnected datagram pair, polled inside the backend's cooperative budget | `SocketTestScheduler`, `SocketLocalAddress` |
 | `socket_io_tests!` | Fixture | `SocketIoFixture` |
 | `clock_tests!` | Fixture | `ClockFixture` |
 | `spawn_tests!` | Fixture | `SpawnFixture` |

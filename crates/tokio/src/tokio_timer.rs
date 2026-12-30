@@ -43,6 +43,7 @@ impl Timers for TokioScheduler {
         }
         if self.now() >= deadline {
             timer.sleep = None;
+            crate::clock::elapsed().await;
             return Ok(());
         }
         let deadline = tokio::time::Instant::from_std(deadline);
@@ -57,7 +58,9 @@ impl Timers for TokioScheduler {
             }
         }
         let mut cancelled = pin!(cancellation.cancelled());
-        let result = poll_fn(|context| {
+        // A wait that waits is not charged, as `sleep_until`'s is not: tokio's sleep would spend tokio's budget on
+        // every poll, and never fire beside an operation that spends it first.
+        let result = tokio::task::coop::unconstrained(poll_fn(|context| {
             let _scope = self.runtime.enter();
             if timer
                 .sleep
@@ -73,7 +76,7 @@ impl Timers for TokioScheduler {
                 return Poll::Ready(Err(base_scheduler::Cancelled.into()));
             }
             Poll::Pending
-        })
+        }))
         .await;
         if result.is_err() {
             timer.sleep = None;

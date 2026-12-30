@@ -389,3 +389,78 @@ fn owned_vectored_writes_use_the_bound_registration_and_return_their_buffers_whe
     }
     panic!("the send buffer never filled");
 }
+
+// A submission admitted at once keeps the unit it spent; one whose admission waits for
+// capacity gives it back, in the same poll.
+#[test]
+fn a_submission_keeps_its_unit_unless_admission_waits() {
+    use base_scheduler::budget::{BUDGET_COUNT, budget, poll_proceed};
+    use std::task::{Context, Poll, Waker};
+    let (selector, drivers) = ReadinessSelector::with_workers(
+        SelectorOptions {
+            blocking_operation_thread_count: 1,
+            blocking_operation_queue_length_limit: 0,
+        },
+        1,
+    )
+    .unwrap();
+    let mut worker = drivers.into_iter().next().unwrap().enter();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let peer = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (socket, _) = listener.accept().unwrap();
+    let socket = NativeSocket::new(socket.into()).unwrap();
+    let never = Cancellation::never();
+    for waits in [false, true] {
+        let mut writer = ReadinessSocketStreamWriter::<Vec<u8>>::new(&selector, &socket).unwrap();
+        // The only admission place taken, so that the submission waits for it.
+        let held = waits.then(|| {
+            let (started, start) = std::sync::mpsc::channel();
+            let (release, released) = std::sync::mpsc::channel::<()>();
+            let running = block_on(selector.work.spawn(
+                move || {
+                    started.send(()).unwrap();
+                    released.recv().unwrap();
+                },
+                &never,
+            ))
+            .unwrap();
+            start.recv().unwrap();
+            (release, running)
+        });
+        let mut context = Context::from_waker(Waker::noop());
+        let mut submitting = Box::pin(writer.submit(vec![1], &never));
+        let (accepted, left) = budget(|| {
+            // Every unit but one spent, so that the submission spends the last.
+            for _ in 1..BUDGET_COUNT {
+                match poll_proceed(&mut context) {
+                    Poll::Ready(progress) => progress.made_progress(),
+                    Poll::Pending => panic!("the budget ran out early"),
+                }
+            }
+            let accepted = match submitting.as_mut().poll(&mut context) {
+                Poll::Ready(result) => {
+                    result.map_err(|(error, _)| error).unwrap();
+                    true
+                }
+                Poll::Pending => false,
+            };
+            let left = poll_proceed(&mut context)
+                .map(|progress| progress.made_progress())
+                .is_ready();
+            (accepted, left)
+        });
+        assert_eq!(accepted, !waits, "accepted at once (admission waits: {waits})");
+        assert_eq!(left, waits, "a unit left after the submission (admission waits: {waits})");
+        if let Some((release, running)) = held {
+            release.send(()).unwrap();
+            block_on(running).unwrap();
+            block_on(submitting).map_err(|(error, _)| error).unwrap();
+        } else {
+            drop(submitting);
+        }
+        block_on(writer.flush(&never)).unwrap();
+        block_on(writer.close()).unwrap();
+    }
+    drop(peer);
+    let _ = &mut worker;
+}

@@ -22,6 +22,20 @@ These are per-worker boundaries, not global rounds. A completion collected on on
 
 The root of `block_on` is polled on the calling thread. A supervisor containing many connection futures is still one executor task: its inner polls are not individual ready-queue entries. No worker policy can preempt a single long poll. Consequently, a task-count budget alone would not bound the raw benchmark's `FuturesUnordered` supervisor. Timers and driver turns can both wait behind a long batch or a long individual poll.
 
+## The cooperative budget
+
+Each task poll, and each poll of `block_on`'s root, runs inside `base_scheduler::budget::budget`, which gives the thread `BUDGET_COUNT` units. An operation spends one unit before each attempt that can complete at once, and keeps it only if the attempt makes progress: an attempt that would block gives it back before the operation waits, as in Tokio's `coop`, so a task whose operations wait spends nothing and parks. An operation that completes without its attempt, with a failed check or a rejection, keeps its unit too. Once the units are spent, every such operation in the same poll wakes its task and returns `Pending`, so a task whose operations are always ready gives way to the worker's timers, its driver turn and the next task. A refused due sleep or timer wait is the exception: it completes when polled again.
+
+Charged, on every selector and in the Tokio adapter: syscall-first reads, peeks, writes, sends and receives, of streams, packets, pipes and batches, accept and connect, owned stream submissions, and the other socket operations made the same way, such as bind, listen and readiness waits that find readiness already reported. On io_uring: its monitored and direct transfers, its stream writer's submissions, and multishot receives, which return queued messages without waiting. On every backend: a sleep or reusable timer wait whose deadline has passed by its first poll.
+
+A timeout still fires around an operation that gives way: `Clock::timeout` polls its timer without a budget. A due sleep or timer wait refused by a spent budget gives way once and completes when polled again, so that a timer polled after such an operation, as in a hand-written race, still fires; a sleep or timer that waits is not charged when it fires.
+
+An operation whose own probe is polled once, with `Pending` taken to mean that the socket would block, as the pooled reads do, charges each probe itself, giving the unit back if the probe is `Pending`, and polls the probe without a budget; charging inside the probe would wait for readiness it already has, and retry, without end.
+
+Not charged: ring-submitted operations, which always wait once; `try_` operations, which never wait; `socket_open` and socket option reads and writes, which never wait either, and a `flush` or `shutdown_write` with no output pending, which then doesn't wait, none of them the repeating part of an I/O loop; `socket_shutdown`, `socket_close` and the handles' `close`, which end a socket or handle rather than repeat; process waits, task handles and other terminal futures, which complete once; a stream reader's reads into empty storage, or after it has reached the end of the stream, which return at once without a syscall; buffer pool acquisition and blocking admission, which an I/O operation follows in practice.
+
+The budget bounds charged operations, not time. It does not bound a long poll that makes no charged operation, and a supervisor polling many connections in one task, as the raw benchmark's `FuturesUnordered` does, shares one budget among them. Another executor, such as `futures_lite::future::block_on`, sets no budget, so its tasks are unconstrained. The Tokio adapter charges tokio's own budget, through `tokio::task::coop`, rather than this one.
+
 ## Operation stages and ownership
 
 These are observations at different boundaries, not interchangeable meanings of “submitted.” Not every I/O path visits every stage.

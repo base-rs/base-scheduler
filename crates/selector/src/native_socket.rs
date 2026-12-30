@@ -246,11 +246,15 @@ impl NativeSocket {
     where
         Operation: FnMut(&socket2::Socket) -> io::Result<Output> + Send,
     {
+        // The attempt can complete at once: charged, and given back if it would block.
+        let progress = std::future::poll_fn(base_scheduler::budget::poll_proceed).await;
         // Preserve immediate progress/errors.
         let result = operation(self.get_ref());
         if !matches!(&result, Err(error) if error.kind() == io::ErrorKind::WouldBlock) {
+            progress.made_progress();
             return result;
         }
+        drop(progress);
         self.io_blocked(interest, operation).await
     }
     /// Continue an operation whose attempt would block, as [`io`](Self::io) does after its first attempt.

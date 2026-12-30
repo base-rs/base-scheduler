@@ -160,7 +160,7 @@ impl BlockingPool {
         F: FnOnce() -> Output + Send + 'static,
         Output: Send + 'static,
     {
-        self.admit(cancellation, || {
+        self.admit(cancellation, false, || {
             let (sender, result) = oneshot::channel();
             let cancellation = cancellation.clone();
             let operation = Operation {
@@ -196,7 +196,7 @@ impl BlockingPool {
         F: FnOnce() -> Output + Send + 'static,
         Output: Send + 'static,
     {
-        self.admit(&Cancellation::never(), || {
+        self.admit(&Cancellation::never(), false, || {
             let (completion, result) = oneshot::channel();
             let operation = Operation {
                 operation,
@@ -248,7 +248,7 @@ impl BlockingPool {
         Input: Send + 'static,
         Output: Send + 'static,
     {
-        self.execute_submit_retiring(input, cancellation, operation, |_| {})
+        self.execute_submit_retiring(input, cancellation, operation, |_| {}, false)
             .await
     }
 
@@ -258,6 +258,7 @@ impl BlockingPool {
         cancellation: &Cancellation,
         operation: impl FnOnce(&mut Input) -> io::Result<Output> + Send + 'static,
         retire: impl FnOnce(&mut Input) + Send + 'static,
+        refund_when_waiting: bool,
     ) -> Result<
         impl Future<Output = (OperationResult<Output>, Input)> + Send + 'static,
         (OperationError, Input),
@@ -268,7 +269,7 @@ impl BlockingPool {
     {
         let mut input = Some(input);
         let admitted = self
-            .admit(cancellation, || {
+            .admit(cancellation, refund_when_waiting, || {
                 let mut input = input
                     .take()
                     .expect("admission constructs exactly one operation");
@@ -317,6 +318,7 @@ impl BlockingPool {
     async fn admit<Output>(
         &self,
         cancellation: &Cancellation,
+        refund_when_waiting: bool,
         make_job: impl FnOnce() -> (Job, Output),
     ) -> Result<Output, (BlockingError, Option<Output>)> {
         let mut make_job = Some(make_job);
@@ -349,6 +351,10 @@ impl BlockingPool {
                         drop(state);
                         self.shared.work.notify_one();
                         return Poll::Ready(Ok(result));
+                    }
+                    // A caller that kept a unit for an admission at once gets it back: this one waits.
+                    if refund_when_waiting {
+                        base_scheduler::budget::refund();
                     }
                     // Join the line holding the job and this waker, in one lock, so that the thread that finishes an operation can queue the job and wake this call.
                     let (job, result) = make_job.take().expect("admission makes one job")();

@@ -60,6 +60,7 @@ mod advice_mode;
 mod allocation_mode;
 mod blocking;
 mod blocking_error;
+pub mod budget;
 mod buffer_pool;
 mod buffer_pooling;
 mod buffer_result;

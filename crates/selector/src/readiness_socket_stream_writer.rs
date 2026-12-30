@@ -101,8 +101,17 @@ impl<'scheduler, B> ReadinessSocketStreamWriter<'scheduler, B> {
         let scheduler = self.scheduler;
         let mut wait_before_retry = false;
         if scheduler.readiness.is_some() {
-            cancellation.check()?;
-            scheduler.check_open()?;
+            // The send can complete at once: charged before the checks, so that they follow any give-way, and given
+            // back if it would block. A failed check completes the write, so it keeps the unit.
+            let progress = std::future::poll_fn(base_scheduler::budget::poll_proceed).await;
+            let checked = cancellation
+                .check()
+                .map_err(OperationError::from)
+                .and_then(|()| scheduler.check_open().map_err(OperationError::from));
+            if let Err(error) = checked {
+                progress.made_progress();
+                return Err(error);
+            }
             let direction = self
                 .registration
                 .as_ref()
@@ -110,12 +119,16 @@ impl<'scheduler, B> ReadinessSocketStreamWriter<'scheduler, B> {
             let observed = direction.map(|direction| direction.snapshot());
             match send(self.socket.get_ref()) {
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    drop(progress);
                     if let Some(direction) = direction {
                         direction.clear(observed.unwrap());
                         wait_before_retry = true;
                     }
                 }
-                result => return result.map_err(Into::into),
+                result => {
+                    progress.made_progress();
+                    return result.map_err(Into::into);
+                }
             }
         }
         let operation = pin!(async {
@@ -295,93 +308,102 @@ impl<B: IoBuf> SocketStreamWriter for ReadinessSocketStreamWriter<'_, B> {
         if let Err(error) = self.wait(cancellation).await {
             return Err((error, buffer));
         }
-        if let Err(error) = cancellation.check() {
-            return Err((error.into(), buffer));
-        }
-        if let Err(error) = self.scheduler.check_open() {
-            return Err((error.into(), buffer));
-        }
-        let length = buffer.as_ref().len();
-        if length == 0 {
-            return Ok(());
-        }
-        // Admission precedes the first byte: abandoning a capacity wait cannot leave a truncated logical write on the wire.
-        #[cfg(test)]
-        let send = self.send;
-        #[cfg(not(test))]
-        let send = socket_io::send_poll;
-        let socket = self.socket.retain();
-        let stopping = self.stopping.clone();
-        let closed = self.scheduler.closed.clone();
-        let token = cancellation.clone();
-        let completion_token = token.clone();
-        match self
-            .scheduler
-            .work
-            .execute_submit_retiring(
-                (Some(socket), Some(buffer)),
-                cancellation,
-                move |(socket, buffer)| {
-                    let socket = socket.as_ref().unwrap();
-                    let buffer = buffer.as_ref().unwrap();
-                    futures_lite::future::block_on(async {
-                        let sending = async {
-                            let mut written = 0;
-                            while written < length {
-                                token
-                                    .check()
-                                    .map_err(|_| io::Error::from(io::ErrorKind::Interrupted))?;
-                                let bytes = &buffer.as_ref()[written..];
-                                let count = socket
-                                    .io(crate::Interest::Writable, |socket| {
-                                        send(socket, bytes, SocketSendFlags::default())
-                                    })
-                                    .await?;
-                                if count == 0 {
-                                    return Err(io::ErrorKind::WriteZero.into());
-                                }
-                                written += count;
-                            }
-                            Ok(())
-                        };
-                        let stopped = async {
-                            futures_lite::future::or(
-                                token.cancelled(),
-                                futures_lite::future::or(stopping.cancelled(), closed.cancelled()),
-                            )
-                            .await;
-                            Err(io::Error::new(
-                                io::ErrorKind::Interrupted,
-                                "stream output cancelled",
-                            ))
-                        };
-                        futures_lite::future::or(sending, stopped).await
-                    })
-                },
-                |(socket, buffer)| {
-                    drop(socket.take());
-                    drop(buffer.take());
-                },
-            )
-            .await
+        // A submission whose predecessor's output is complete is accepted at once, and its output proceeds on a
+        // blocking thread, outside any budget: charged before the checks, so that they follow any give-way. A failed
+        // check or an empty buffer completes it, so it keeps the unit, and so does admission, which gives it back if
+        // it waits for capacity.
+        let progress = poll_fn(base_scheduler::budget::poll_proceed).await;
         {
-            Ok(completion) => {
-                self.pending = Some(Box::pin(async move {
-                    let (result, owners) = completion.await;
-                    drop(owners);
-                    match result {
-                        Err(error)
-                            if completion_token.is_cancelled()
-                                && error.kind() == io::ErrorKind::Interrupted =>
-                        {
-                            Err(base_scheduler::Cancelled.into())
-                        }
-                        result => result,
-                    }
-                }));
-                Ok(())
+            let checked = cancellation
+                .check()
+                .map_err(OperationError::from)
+                .and_then(|()| self.scheduler.check_open().map_err(OperationError::from));
+            if let Err(error) = checked {
+                progress.made_progress();
+                return Err((error, buffer));
             }
-            Err((error, (_socket, buffer))) => Err((error, buffer.unwrap())),
+            let length = buffer.as_ref().len();
+            if length == 0 {
+                progress.made_progress();
+                return Ok(());
+            }
+            // Admission precedes the first byte: abandoning a capacity wait cannot leave a truncated logical write on the wire.
+            #[cfg(test)]
+            let send = self.send;
+            #[cfg(not(test))]
+            let send = socket_io::send_poll;
+            let socket = self.socket.retain();
+            let stopping = self.stopping.clone();
+            let closed = self.scheduler.closed.clone();
+            let token = cancellation.clone();
+            let completion_token = token.clone();
+            progress.made_progress();
+            match self.scheduler.work.execute_submit_retiring(
+                    (Some(socket), Some(buffer)),
+                    cancellation,
+                    move |(socket, buffer)| {
+                        let socket = socket.as_ref().unwrap();
+                        let buffer = buffer.as_ref().unwrap();
+                        futures_lite::future::block_on(async {
+                            let sending = async {
+                                let mut written = 0;
+                                while written < length {
+                                    token
+                                        .check()
+                                        .map_err(|_| io::Error::from(io::ErrorKind::Interrupted))?;
+                                    let bytes = &buffer.as_ref()[written..];
+                                    let count = socket
+                                        .io(crate::Interest::Writable, |socket| {
+                                            send(socket, bytes, SocketSendFlags::default())
+                                        })
+                                        .await?;
+                                    if count == 0 {
+                                        return Err(io::ErrorKind::WriteZero.into());
+                                    }
+                                    written += count;
+                                }
+                                Ok(())
+                            };
+                            let stopped = async {
+                                futures_lite::future::or(
+                                    token.cancelled(),
+                                    futures_lite::future::or(stopping.cancelled(), closed.cancelled()),
+                                )
+                                .await;
+                                Err(io::Error::new(
+                                    io::ErrorKind::Interrupted,
+                                    "stream output cancelled",
+                                ))
+                            };
+                            futures_lite::future::or(sending, stopped).await
+                        })
+                    },
+                    |(socket, buffer)| {
+                        drop(socket.take());
+                        drop(buffer.take());
+                    },
+                    true,
+                )
+                .await
+            {
+                Ok(completion) => {
+                    self.pending = Some(Box::pin(async move {
+                        let (result, owners) = completion.await;
+                        drop(owners);
+                        match result {
+                            Err(error)
+                                if completion_token.is_cancelled()
+                                    && error.kind() == io::ErrorKind::Interrupted =>
+                            {
+                                Err(base_scheduler::Cancelled.into())
+                            }
+                            result => result,
+                        }
+                    }));
+                    Ok(())
+                }
+                Err((error, (_socket, buffer))) => Err((error, buffer.unwrap())),
+            }
         }
     }
     async fn flush(&mut self, cancellation: &Cancellation) -> OperationResult<()> {

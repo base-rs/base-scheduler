@@ -346,8 +346,10 @@ fn fallback_capabilities_compose_with_completion_io() {
     });
 }
 
+// With a trailing module name, the suite adds the cooperative budget tests in it: only for runners polled by Native's
+// `block_on`, whose root polls carry its budget, not the bare selector's foreign `block_on`.
 macro_rules! socket_suites {
-    ($name:ident, $run:ident, $scheduler:ty, $domain:expr) => {
+    ($name:ident, $run:ident, $scheduler:ty, $domain:expr $(, $budget:ident)?) => {
         mod $name {
             use super::*;
             use base_scheduler_selector::NativeSocket;
@@ -408,6 +410,14 @@ macro_rules! socket_suites {
             mod borrowed_message { use super::*; base_scheduler_conformance::socket_message_poll_tests!(run: borrowed_streams); }
             mod borrowed_datagram { use super::*; base_scheduler_conformance::socket_datagram_poll_tests!(run: datagrams); }
             mod packet_handles { use super::*; base_scheduler_conformance::socket_packet_io_tests!(run: datagrams); }
+            $(
+                mod $budget {
+                    use super::*;
+                    mod streams { use super::*; base_scheduler_conformance::budget_stream_tests!(run: streams); }
+                    mod timers { use super::*; base_scheduler_conformance::budget_timer_tests!(run: streams); }
+                    mod datagrams { use super::*; base_scheduler_conformance::budget_datagram_tests!(run: datagrams); }
+                }
+            )?
         }
     };
 }
@@ -427,7 +437,8 @@ socket_suites!(
     native_ipv4,
     run_native,
     NativeScheduler<IoUringSelector>,
-    SocketDomain::Ipv4
+    SocketDomain::Ipv4,
+    budget
 );
 socket_suites!(
     native_ipv6,
@@ -439,7 +450,8 @@ socket_suites!(
     workers_ipv4,
     run_native_workers,
     NativeScheduler<IoUringSelector>,
-    SocketDomain::Ipv4
+    SocketDomain::Ipv4,
+    budget
 );
 socket_suites!(
     workers_ipv6,

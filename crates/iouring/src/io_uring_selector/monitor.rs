@@ -258,13 +258,14 @@ impl IoUringSelector {
         cancellation: &Cancellation,
         mut operation: impl FnMut(&RegisteredSocket) -> io::Result<T> + Send,
     ) -> OperationResult<T> {
+        // Its first attempt is a syscall that can complete at once: charged before it, and given back if it waits.
         let state = monitor.as_ref();
         let registration = state.registration();
         let mut route = None;
         let mut wait = Wait::new(registration);
         let mut cancelled = pin!(cancellation.cancelled());
         let mut retries = 0;
-        poll_fn(|context| {
+        base_scheduler::budget::charge(poll_fn(|context| {
             loop {
                 cancellation.check()?;
                 self.check_monitor(state)?;
@@ -296,7 +297,7 @@ impl IoUringSelector {
                     result => return Poll::Ready(result.map_err(Into::into)),
                 }
             }
-        })
+        }))
         .await
     }
 }
@@ -423,12 +424,14 @@ impl IoUringSelector {
                 })
                 .await;
         }
+        // Charged before its first attempt, and given back if it waits; `monitor_io` charges the urgent-data path
+        // above.
         let state = monitor.as_ref();
         let registration = state.registration();
         let mut route = None;
         let mut wait = Wait::new(registration);
         let mut cancelled = pin!(cancellation.cancelled());
-        poll_fn(|context| {
+        base_scheduler::budget::charge(poll_fn(|context| {
             loop {
                 cancellation.check()?;
                 self.check_monitor(state)?;
@@ -463,7 +466,7 @@ impl IoUringSelector {
                 }
                 std::task::ready!(self.poll_monitor_wait(monitor, controller, &mut wait, context))?;
             }
-        })
+        }))
         .await
     }
     pub(crate) async fn socket_monitor_send_poll(

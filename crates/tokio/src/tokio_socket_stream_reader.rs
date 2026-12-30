@@ -194,7 +194,7 @@ impl<const SUPPORT_OOB: bool> SocketStreamReader for TokioSocketStreamReader<'_,
                 .await?;
             let result = {
                 let bytes = buffer.as_mut();
-                let mut reading = pin!(async {
+                let mut reading = pin!(tokio::task::coop::unconstrained(async {
                     receive!(
                         self,
                         bytes.len(),
@@ -207,8 +207,23 @@ impl<const SUPPORT_OOB: bool> SocketStreamReader for TokioSocketStreamReader<'_,
                             )
                         }
                     )
-                });
-                poll_fn(|context| Poll::Ready(reading.as_mut().poll(context))).await
+                }));
+                // A receive attempted first, with no wait before it, is charged here, and given back if it would block;
+                // a wait for readiness spends tokio's budget itself. The receive is polled without a budget, since its
+                // `Pending` must mean that the stream would block.
+                poll_fn(|context| {
+                    let progress = if wait {
+                        None
+                    } else {
+                        Some(std::task::ready!(tokio::task::coop::poll_proceed(context)))
+                    };
+                    let poll = reading.as_mut().poll(context);
+                    if let (Poll::Ready(_), Some(progress)) = (&poll, &progress) {
+                        progress.made_progress();
+                    }
+                    Poll::Ready(poll)
+                })
+                .await
             };
             match result {
                 Poll::Ready(result) => {

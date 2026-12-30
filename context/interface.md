@@ -28,7 +28,7 @@ Use one handle per sequential execution, with independent readers and writers fo
 | [`SocketPacketBatchReading`](https://github.com/base-rs/base-scheduler/blob/main/src/socket_packet_batch_reading.rs) | `socket_packet_batch_reader(K, capacity)` | `SocketPacketBatchReader` |
 | [`SocketPacketBatchWriting`](https://github.com/base-rs/base-scheduler/blob/main/src/socket_packet_batch_writing.rs) | `socket_packet_batch_writer(K, capacity)` | `SocketPacketBatchWriter` |
 
-The default stream writer accepts the `OwnedBuffer`s the default stream reader returns, with no type annotation needed for borrowed-only output. `socket_stream_writer_with_buffer::<B>(K)` selects another stable owner type. Reader factories allocate no payload pool; the first owned read initializes default storage lazily. `socket_stream_reader_with_pool(K, pool)` and `socket_packet_reader_with_pool(K, pool)` select an application-owned shared budget at construction. Factories return implementation-selected handles through the reader/writer contracts; backends choose their composition without changing application operations.
+The default stream writer accepts the `OwnedBuffer`s the default stream reader returns, with no type annotation needed for borrowed-only output. `socket_stream_writer_with_buffer::<B>(K)` selects another stable owner type. Reader factories allocate no payload pool; the first owned read initializes default storage lazily. `socket_stream_reader_with_pool(K, pool)` and `socket_packet_reader_with_pool(K, pool)` select an application-owned shared pool budget at construction. Factories return implementation-selected handles through the reader/writer contracts; backends choose their composition without changing application operations.
 
 The Tokio backend provides the four single-operation socket handles and the two batch handles. Native forwards its selector’s capabilities; both readiness and io_uring provide those four, and the readiness selector also provides the two batch handles.
 
@@ -45,7 +45,7 @@ The Tokio backend provides the four single-operation socket handles and the two 
 | `try_read_vectored` | `(&mut [IoSliceMut]) → io::Result<usize>`, synchronous | `try_read_into` across borrowed ranges, possibly short. Entirely empty storage returns zero once the handle is open. The provided default passes the first nonempty range to `try_read_into`, as `std::io::Read::read_vectored` does; this workspace's backends pass every range to one transfer, up to the system's vector limit as for `read_vectored`. |
 | `close` | `() → io::Result<()>` | Stop input and await registration retirement. Does not close or shut down the socket; returned chunks remain valid. |
 
-Every receive which consumes input, whatever its shape, follows one readiness policy: after the reader has received data it may wait on cached readiness before its syscall, so polling it once can miss input already queued. Use `try_read_into` or `try_read_vectored` to attempt a receive now. Peeks reach the socket on their first poll. Ordinary errors and cancellation end the current wait without closing the reader or rolling back consumed bytes. An owned read waiting for storage is cancellable. Idle demand-driven reception returns its payload storage before waiting for readiness, so unused connections need not reserve the entire shared budget.
+Every receive which consumes input, whatever its shape, follows one readiness policy: after the reader has received data it may wait on cached readiness before its syscall, so polling it once can miss input already queued. Use `try_read_into` or `try_read_vectored` to attempt a receive now. Peeks reach the socket on their first poll, unless the [cooperative budget](execution.md#the-cooperative-budget) is spent. Ordinary errors and cancellation end the current wait without closing the reader or rolling back consumed bytes. An owned read waiting for storage is cancellable. Idle demand-driven reception returns its payload storage before waiting for readiness, so unused connections need not reserve the entire shared pool budget.
 
 ### Stream output
 
@@ -219,12 +219,12 @@ Files are opened only through `FileOpen`. Importing native file descriptors or h
 | Capability/hook | Arguments → result | Semantics |
 | --- | --- | --- |
 | [`Clock::now`](https://github.com/base-rs/base-scheduler/blob/main/src/clock.rs) | `() → Instant` synchronously | Monotonic time within this scheduler's clock domain; use it in generic code instead of the system clock. |
-| `sleep_until` | `(deadline: Instant, C) → OperationResult<()>` | Wait for an absolute deadline. Pre-cancellation wins even if elapsed; once waiting, observed expiry wins a simultaneous cancellation. No yield is promised for an elapsed deadline. |
+| `sleep_until` | `(deadline: Instant, C) → OperationResult<()>` | Wait for an absolute deadline. Pre-cancellation wins even if elapsed; once waiting, observed expiry wins a simultaneous cancellation. A deadline that has passed by the first poll completes without waiting; the workspace's backends charge it their cooperative budget, so a loop of them still gives way, and, refused, it gives way once. |
 | `sleep` | `(duration: Duration, C) → OperationResult<()>` | Relative deadline starts at first poll. Unrepresentable deadlines return `InvalidInput`. |
-| `timeout` | `(duration: Duration, operation: F) → Result<F::Output, TimeoutError>` | Default helper for a `Send` future. Polls the operation first; only a pending operation starts the timer. Completion wins ties. Expiry or clock failure drops the operation, preserving its own errors separately from timeout errors. |
+| `timeout` | `(duration: Duration, operation: F) → Result<F::Output, TimeoutError>` | Default helper for a `Send` future. Polls the operation first; only a pending operation starts the timer. Completion wins ties. The timer is polled outside the cooperative budget, so it fires around an operation that gives way to it; on the Tokio adapter a timer already due still spends Tokio's budget, and fires at most one poll later. Expiry or clock failure drops the operation, preserving its own errors separately from timeout errors. |
 | `timeout_local` | `(duration: Duration, operation: F) → Result<F::Output, TimeoutError>` | As `timeout`, for an operation that is not `Send`; the returned future is not `Send`. |
 | [`Timers::timer`](https://github.com/base-rs/base-scheduler/blob/main/src/timers.rs) | `() → Timer` synchronously | Infallible construction of scheduler-compatible reusable state, without registering a deadline or selecting a worker. |
-| `timer_wait_until` | `(&mut Timer, deadline: Instant, C) → OperationResult<()>` | Reuse timer state with one waiter. Incompatible scheduler pairing is rejected. Cancellation after admission disarms; pre-cancellation leaves state unchanged. |
+| `timer_wait_until` | `(&mut Timer, deadline: Instant, C) → OperationResult<()>` | Reuse timer state with one waiter. Incompatible scheduler pairing is rejected. Cancellation after admission disarms; pre-cancellation leaves state unchanged. A deadline that has passed by the first poll spends the cooperative budget, as `sleep_until`'s does. |
 
 Dropping an ordinary clock wait releases its registration. Reusable timer waits deliberately retain state for later reuse, potentially retaining capacity and an old waker. Dropping the timer retires it; forgetting it can leak capacity. Reusable timers remain experimental. Deadlines from independently advancing clock domains are not interchangeable.
 
@@ -232,7 +232,7 @@ Dropping an ordinary clock wait releases its registration. Reusable timer waits 
 
 ## Buffer pools and received storage
 
-[`BufferPooling::buffer_pool`](https://github.com/base-rs/base-scheduler/blob/main/src/buffer_pooling.rs) takes `BufferPoolOptions { buffer_count, buffer_size, alignment }` and synchronously returns `io::Result<Pool>`. `buffer_count` is an exact shared budget independent of worker count. Alignment is a nonzero power of two; native metadata and padding can require additional memory. Configure readers with this pool to share a bounded retention budget across connections.
+[`BufferPooling::buffer_pool`](https://github.com/base-rs/base-scheduler/blob/main/src/buffer_pooling.rs) takes `BufferPoolOptions { buffer_count, buffer_size, alignment }` and synchronously returns `io::Result<Pool>`. `buffer_count` is an exact shared pool budget independent of worker count. Alignment is a nonzero power of two; native metadata and padding can require additional memory. Configure readers with this pool to share a bounded retention budget across connections.
 
 [`BufferPool`](https://github.com/base-rs/base-scheduler/blob/main/src/buffer_pool.rs) is `Clone + Send + Sync + 'static` and hands out `OwnedBuffer`s. Its synchronous `buffer_count`, `buffer_size`, and `alignment` describe the whole pool, not free capacity. `try_acquire() → Option<OwnedBuffer>` never waits. `acquire(C) → Result<OwnedBuffer, Cancelled>` waits at exhaustion without silently growing. Clones share capacity; live owned buffers, shared buffers of a slot, and published I/O all count against it.
 
@@ -250,6 +250,22 @@ Dropping an ordinary clock wait releases its registration. Reusable timer waits 
 | `OwnedBuffer::share` | `(buffer by value) → SharedBuffer` | End mutable access and create independently retained immutable storage. Final ownership release permits reuse. |
 
 `IoBuf` and `IoBufMut` are unsafe stable-storage contracts. Moving the owner must not move its initialized byte allocation or change the exposed range while an operation owns it. `Vec<u8>`, boxed storage, and pooled `OwnedBuffer`s can satisfy this contract; inline byte arrays cannot. `IoBuf::slice(self, range)` retains an owned subrange without copying. `HeapBufferPool` provides `OwnedBuffer`s, which `share` makes `SharedBuffer`s; shared buffers can retain subranges, potentially pinning an entire slot. `OwnedBuffer::split_to(n)` takes the buffer's first `n` bytes as an `OwnedBuffer` of their own and keeps the rest writable, the pieces holding the slot together; `SharedBuffer::try_unique` gives the last holder an `OwnedBuffer` back. Buffer representation and recycling policy remain implementation details.
+
+## Cooperative budget
+
+[`base_scheduler::budget`](https://github.com/base-rs/base-scheduler/blob/main/src/budget.rs) lets an executor bound how many charged operations one task poll completes, and lets a backend's operations take part.
+
+| Item | Arguments → result | Semantics |
+| --- | --- | --- |
+| `BUDGET_COUNT` | `u32` | The units one task poll is given: 128. |
+| `budget` | `(poll: FnOnce() → R) → R` | An executor runs each task poll inside it: the thread gets `BUDGET_COUNT` units, and the enclosing budget is restored afterwards, also when the poll unwinds. Without it, as under another executor, the thread is unconstrained. |
+| `poll_proceed` | `(&mut Context) → Poll<Progress>` | An operation calls it before each attempt that can complete at once: it spends one unit, or, when none remain, wakes the task and returns `Pending`. |
+| `Progress` | `made_progress(self)` | The unit spent on one attempt. `made_progress` keeps it, once the attempt completes; dropping it gives it back, as an attempt that would block does before it waits. It is not `Send`, so it cannot be held across an await of a `Send` future. |
+| `refund` | `()` | Give back one unit kept with `made_progress` for an attempt that then waits, in the same task poll: for a call that learns it waits too deep to hold the guard. Nothing outside a budget. |
+| `charge` | `(operation: F) → Charge<F>`, a future of `F::Output` | Await `operation` as one attempt: spend a unit before its first poll, keep it if that poll completes the operation, and give it back if the operation waits. |
+| `unconstrained` | `(poll: FnOnce() → R) → R` | Run `poll` without a budget. A caller that treats `Pending` as "would block" charges each probe and polls it this way. |
+
+The Tokio adapter spends Tokio's own budget instead, with `tokio::task::coop::poll_proceed` and `made_progress`, as Tokio's own I/O does.
 
 ## Backend composition and selector integration
 

@@ -150,6 +150,10 @@ macro_rules! suites {
                         mod scalar { base_scheduler_conformance::socket_tests!(run: super::stream); }
                         mod messages { base_scheduler_conformance::socket_message_tests!(run: super::stream); }
                         mod datagrams { base_scheduler_conformance::socket_datagram_tests!(run: super::datagram); }
+                        mod budget_streams { base_scheduler_conformance::budget_stream_tests!(run: super::stream); }
+                        mod budget_timers { base_scheduler_conformance::budget_timer_tests!(run: super::stream); }
+                        mod budget_datagrams { base_scheduler_conformance::budget_datagram_tests!(run: super::datagram); }
+                        mod budget_packet_batches { base_scheduler_conformance::budget_packet_batch_tests!(run: super::datagram); }
                     }
                 };
             }
