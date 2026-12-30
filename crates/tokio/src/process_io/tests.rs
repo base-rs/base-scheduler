@@ -143,22 +143,26 @@ fn notification_selection_and_setup_failures() {
                 .is_none()
         );
     }
-    let process =
-        Process::open(std::process::id() as ProcessId, ProcessWaitFlags::default()).unwrap();
-    assert!(process.notification().unwrap().is_some());
-    #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+    // Platforms without exit notification give this process none either.
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
     {
-        for name in ["kqueue", "cloexec", "kevent"] {
+        let process =
+            Process::open(std::process::id() as ProcessId, ProcessWaitFlags::default()).unwrap();
+        assert!(process.notification().unwrap().is_some());
+        #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+        {
+            for name in ["kqueue", "cloexec", "kevent"] {
+                let _injection =
+                    Injection::new([(name, Err(io::Error::from_raw_os_error(libc::EMFILE)))]);
+                assert_eq!(
+                    process.notification().unwrap_err().raw_os_error(),
+                    Some(libc::EMFILE)
+                );
+            }
             let _injection =
-                Injection::new([(name, Err(io::Error::from_raw_os_error(libc::EMFILE)))]);
-            assert_eq!(
-                process.notification().unwrap_err().raw_os_error(),
-                Some(libc::EMFILE)
-            );
+                Injection::new([("kevent", Err(io::Error::from_raw_os_error(libc::ESRCH)))]);
+            assert!(process.notification().unwrap().is_none());
         }
-        let _injection =
-            Injection::new([("kevent", Err(io::Error::from_raw_os_error(libc::ESRCH)))]);
-        assert!(process.notification().unwrap().is_none());
     }
 }
 

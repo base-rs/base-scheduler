@@ -146,6 +146,23 @@ jobs:
       - name: Check the workspace for FreeBSD
         run: cargo clippy --workspace --all-targets --all-features --locked --target x86_64-unknown-freebsd -- -D warnings
 
+  # No hosted runner runs Android either, which the code treats apart from Linux
+  # (it waits for processes there without exit notification, for one), so
+  # clippy checks the workspace for it here in the same way. Bake, the
+  # repository's task runner, is left out: its TLS dependency compiles C, which
+  # for Android needs the NDK.
+  android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
+        with:
+          target: aarch64-linux-android
+          components: clippy
+      - name: Check the workspace other than Bake for Android
+        run: cargo clippy --workspace --exclude base-scheduler-bake --all-targets --all-features --locked --target aarch64-linux-android -- -D warnings
+
   license:
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -193,7 +210,7 @@ jobs:
   # `macos-on-main` reports any that ran and failed.
   test-result:
     if: always()
-    needs: [test, msrv, portable, miri, freebsd, license, releases]
+    needs: [test, msrv, portable, miri, freebsd, android, license, releases]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
