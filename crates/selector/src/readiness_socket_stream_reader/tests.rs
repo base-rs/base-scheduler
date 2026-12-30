@@ -794,6 +794,19 @@ fn default_reader_rejects_urgent_data_and_opt_in_preserves_the_live_reader() {
             .kind(),
         io::ErrorKind::Unsupported
     );
+    // Each rejection completes its read at once, so it spends a unit: a task that keeps reading gives way.
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    let completed = base_scheduler::budget::budget(|| {
+        (0..4 * base_scheduler::budget::BUDGET_COUNT).position(|_| {
+            pin!(reader.read_into(&mut buffer, &never))
+                .poll(&mut context)
+                .is_pending()
+        })
+    });
+    assert_eq!(
+        completed,
+        Some(base_scheduler::budget::BUDGET_COUNT as usize)
+    );
     // Changing the specialization keeps registration and unread normal bytes.
     let mut reader = reader.with_oob_support::<true>();
     assert_eq!(
