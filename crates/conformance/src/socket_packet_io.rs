@@ -446,18 +446,33 @@ pub(crate) fn refusal_deadline() -> (Cancellation, std::sync::mpsc::Sender<()>) 
     (token, done)
 }
 
-/// Connect `receiver` to a port that was just closed, on its own address.
-pub(crate) async fn connect_to_a_closed_port<S: SocketLocalAddress + SocketConnect>(
-    scheduler: &S,
-    receiver: &S::Socket,
-) {
+/// Connect `receiver` to a port that was just closed, on its own address. The scheduler opens a datagram socket, binds it to take an ephemeral port on the receiver's address, and closes it to free the port, so that the cases need no networking from the platform's standard library.
+pub(crate) async fn connect_to_a_closed_port<S>(scheduler: &S, receiver: &S::Socket)
+where
+    S: SocketOpen + SocketBind + SocketLocalAddress + SocketClose + SocketConnect,
+{
+    let never = Cancellation::never();
     let local = scheduler.socket_local_address(receiver).unwrap();
     let closed = {
-        let free = std::net::UdpSocket::bind(SocketAddress::new(local.ip(), 0)).unwrap();
-        free.local_addr().unwrap()
+        let free = scheduler
+            .socket_open(
+                SocketDomain::from(local),
+                SocketType::Datagram,
+                Some(SocketProtocol::Udp),
+                &never,
+            )
+            .await
+            .unwrap();
+        // A copy of the receiver's address, so that an IPv6 receiver's scope ID is kept.
+        let mut any = local;
+        any.set_port(0);
+        scheduler.socket_bind(&free, any, &never).await.unwrap();
+        let address = scheduler.socket_local_address(&free).unwrap();
+        scheduler.socket_close(free).await.unwrap();
+        address
     };
     scheduler
-        .socket_connect(receiver, closed, &Cancellation::never())
+        .socket_connect(receiver, closed, &never)
         .await
         .unwrap();
 }
@@ -477,7 +492,13 @@ pub async fn a_pending_read_fails_with_a_closed_peer_port_s_refusal<S>(
     _sender: &S::Socket,
     receiver: &S::Socket,
 ) where
-    S: SocketPacketReading + SocketPacketWriting + SocketLocalAddress + SocketConnect,
+    S: SocketPacketReading
+        + SocketPacketWriting
+        + SocketOpen
+        + SocketBind
+        + SocketLocalAddress
+        + SocketClose
+        + SocketConnect,
     S::Socket: 'static,
 {
     let never = Cancellation::never();
@@ -502,7 +523,13 @@ pub async fn a_pending_pooled_read_fails_with_a_closed_peer_port_s_refusal<S>(
     _sender: &S::Socket,
     receiver: &S::Socket,
 ) where
-    S: SocketPacketReading + SocketPacketWriting + SocketLocalAddress + SocketConnect,
+    S: SocketPacketReading
+        + SocketPacketWriting
+        + SocketOpen
+        + SocketBind
+        + SocketLocalAddress
+        + SocketClose
+        + SocketConnect,
     S::Socket: 'static,
 {
     let never = Cancellation::never();

@@ -632,7 +632,7 @@ where
 pub async fn a_pending_read_fails_with_a_closed_peer_port_s_refusal<F: PacketBatchFixture>(
     fixture: &F,
 ) where
-    F::Scheduler: SocketConnect + SocketLocalAddress,
+    F::Scheduler: SocketOpen + SocketBind + SocketLocalAddress + SocketClose + SocketConnect,
     <F::Scheduler as SocketOperation>::Socket: 'static,
 {
     use crate::socket_packet_io::{assert_refused, connect_to_a_closed_port, refusal_deadline};
