@@ -187,7 +187,9 @@ jobs:
   # scarce to acquire. Such a job reports its matrix as `abandoned`, has no
   # runner and no steps, and carries GitHub's annotation saying so; a macOS job
   # that got a runner and then failed, was cancelled or timed out still fails
-  # here, in this attempt or an earlier one of the same run. `main` runs the macOS jobs after each merge and daily, and
+  # here, in this attempt or an earlier one of the same run. A new run of the
+  # same commit, or a new merge queue entry, starts again from its first
+  # attempt; `main` runs the macOS jobs after each merge and daily, and
   # `macos-on-main` reports any that ran and failed.
   test-result:
     if: always()
@@ -204,8 +206,10 @@ jobs:
         env:
           JOB_RESULTS: ${{ toJSON(needs) }}
           GH_TOKEN: ${{ github.token }}
+          CHECK_RUN_ID: ${{ job.check_run_id }}
         run: |
           set -euo pipefail
+          echo "This job's check run: $CHECK_RUN_ID"
           jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<< "$JOB_RESULTS"
           if jq -e 'all(.[]; .result == "success")' <<< "$JOB_RESULTS" > /dev/null; then
             exit 0
@@ -224,19 +228,18 @@ jobs:
             echo "::error::Could not read $1 from the GitHub API." >&2
             return 1
           }
-          # This job is still in progress, so it is not among the completed jobs.
+          # Every job of this attempt but this one that has not succeeded, finished or not. A job waiting on this one, such as `macos-on-main`, is not listed yet.
           failed=$(read_api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100" \
-            '.jobs[] | select(.status == "completed" and .conclusion != "success")' | jq -s .)
-          unstarted=$(jq -c '[.[] | select(
+            '.jobs[] | select(.conclusion != "success")' | jq -s --argjson self "${CHECK_RUN_ID:?has no value}" '[.[] | select(.id != $self)]')
+          jq -r '.[] | "\(.name): \(.status) \(.conclusion // ""), runner \(.runner_name // "" | if . == "" then "none" else . end), \(.steps // [] | length) steps"' <<< "$failed"
+          # Something did not succeed, and all of it is macOS jobs that GitHub cancelled without a runner.
+          jq -e 'length > 0 and all(.[];
             ((.labels // []) | any(ascii_downcase | startswith("macos")))
-            and .conclusion == "cancelled"
+            and .status == "completed" and .conclusion == "cancelled"
             and (.runner_id // 0) == 0 and (.runner_name // "") == ""
-            and (.steps // [] | length) == 0)]' <<< "$failed")
-          jq -r '.[] | "\(.name): \(.conclusion), runner \(.runner_name // "" | if . == "" then "none" else . end), \(.steps // [] | length) steps"' <<< "$failed"
-          if [ "$(jq length <<< "$failed")" -eq 0 ] || [ "$(jq length <<< "$failed")" -ne "$(jq length <<< "$unstarted")" ]; then
-            exit 1
-          fi
-          for id in $(jq -r '.[].id' <<< "$unstarted"); do
+            and (.steps // [] | length) == 0)' <<< "$failed" > /dev/null
+          ids=$(jq -r '.[].id' <<< "$failed")
+          for id in $ids; do
             messages=$(read_api "repos/$GITHUB_REPOSITORY/check-runs/$id/annotations?per_page=100" '.[].message')
             if ! grep -qx 'The job was not acquired by Runner of type hosted even after multiple attempts' <<< "$messages"; then
               echo "Job $id has no annotation saying that it was not acquired by a runner."
@@ -248,21 +251,26 @@ jobs:
             earlier=$(read_api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$n/jobs?per_page=100" \
               '.jobs[] | select(((.labels // []) | any(ascii_downcase | startswith("macos"))) and .conclusion != "success"
                 and ((.runner_id // 0) != 0 or (.runner_name // "") != "" or (.steps // [] | length) > 0))
-                | "\(.name) in attempt \(.run_attempt): \(.conclusion), runner \(.runner_name)"')
+                | "::error::\(.name) got a runner (\(.runner_name // "none")) in attempt \(.run_attempt) and did not succeed: \(.conclusion // "unfinished")."')
             if [ -n "$earlier" ]; then
               echo "$earlier"
               exit 1
             fi
           done
-          jq -r '.[] | "::warning::\(.name) never got a runner, so it does not block; main runs it again."' <<< "$unstarted"
+          jq -r '.[] | "::warning::\(.name) never got a runner, so it does not block; main runs it again."' <<< "$failed"
 
   # On `main`, an issue records a macOS job that ran and failed; one that never
-  # got a runner only warns, as in `test-result`.
+  # got a runner only warns, as in `test-result`. Waiting for `test-result`,
+  # whichever way it ends, keeps this job out of the jobs that `test-result`
+  # reads, where its skipping on other events would count as a failure.
   macos-on-main:
     if: always() && (github.event_name == 'push' || github.event_name == 'schedule') && needs.test.result != 'success'
-    needs: test
+    needs: [test, test-result]
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    # One report at a time, so that two failing runs do not both open the issue.
+    concurrency:
+      group: ${{ github.workflow }}-macos-on-main
     permissions:
       actions: read
       issues: write
@@ -304,3 +312,4 @@ jobs:
             gh issue create --repo "$GITHUB_REPOSITORY" --title "macOS fails on main" --body "$body"
           fi
           echo "::error::macOS jobs ran and failed on main; see the issue \"macOS fails on main\"."
+          exit 1
