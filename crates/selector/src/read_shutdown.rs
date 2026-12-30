@@ -28,6 +28,11 @@ impl ReadShutdown {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Whether the scheduler has shut the socket's reads down.
+    pub(crate) fn is_shut(&self) -> bool {
+        self.waiters().shut
+    }
+
     /// Record that the socket's reads are shut down, and wake every wait parked until they are.
     pub(crate) fn shut(&self) {
         let wakers = {
@@ -41,7 +46,11 @@ impl ReadShutdown {
     /// Wait for `ready`, or until the reads are shut down, which sets `seen`. An operation passes the same `seen` to each of its waits, so after a shutdown it attempts once more on the shutdown alone, then waits for readiness again, instead of attempting without end while its syscall still would block.
     ///
     /// The wait borrows `ready`, which its caller pins, so that it adds only a few words to the caller's future. A wait whose readiness completes at its first poll never parks here.
-    pub(crate) fn or_ready<'a, F>(&'a self, ready: Pin<&'a mut F>, seen: &'a mut bool) -> OrReady<'a, F>
+    pub(crate) fn or_ready<'a, F>(
+        &'a self,
+        ready: Pin<&'a mut F>,
+        seen: &'a mut bool,
+    ) -> OrReady<'a, F>
     where
         F: Future<Output = io::Result<()>>,
     {
@@ -84,13 +93,19 @@ impl<F> OrReady<'_, F> {
     // Kept out of line, with `release`, so that a wait whose readiness completes carries none of the locking.
     #[inline(never)]
     fn park(&mut self, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let mut replaced = None;
         let mut waiters = self.shutdown.waiters();
         if waiters.shut {
             *self.seen = true;
             return Poll::Ready(Ok(()));
         }
         match waiters.wakers.get_mut(self.slot).and_then(Option::as_mut) {
-            Some(waker) => waker.clone_from(context.waker()),
+            // A waker replaced is dropped after the lock is released.
+            Some(waker) => {
+                if !waker.will_wake(context.waker()) {
+                    replaced = Some(std::mem::replace(waker, context.waker().clone()));
+                }
+            }
             None => {
                 let waker = Some(context.waker().clone());
                 self.slot = match waiters.wakers.iter().position(Option::is_none) {
@@ -105,6 +120,8 @@ impl<F> OrReady<'_, F> {
                 };
             }
         }
+        drop(waiters);
+        drop(replaced);
         Poll::Pending
     }
 

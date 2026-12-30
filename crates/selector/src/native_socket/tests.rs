@@ -305,3 +305,54 @@ fn an_attempt_that_still_would_block_after_a_read_shutdown_waits_again() {
         assert_eq!(attempts.load(Ordering::Relaxed), 2);
     });
 }
+
+// `WSAPoll` reports nothing at a read shutdown, so a readable wait completes on the scheduler's own shutdown instead, as `poll` reports on Unix.
+#[cfg(windows)]
+#[test]
+fn a_pending_readable_wait_completes_at_a_read_shutdown() {
+    use futures_lite::future::{block_on, poll_once};
+    crate::test_support::run(|| {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let _peer = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let socket = NativeSocket::new(listener.accept().unwrap().0.into()).unwrap();
+        let mut waiting = Box::pin(socket.io(Interest::Readable, |_| {
+            socket.wait_attempt(Interest::Readable)
+        }));
+        assert!(block_on(poll_once(&mut waiting)).is_none());
+        socket.shutdown(std::net::Shutdown::Read).unwrap();
+        assert!(matches!(block_on(poll_once(&mut waiting)), Some(Ok(()))));
+    });
+}
+
+// A read that waits for readability between receives, as the pooled readers do, ends after the shutdown rather than waiting or retrying without end.
+#[cfg(windows)]
+#[test]
+fn a_wait_then_receive_loop_ends_at_a_read_shutdown() {
+    use futures_lite::future::{block_on, poll_once};
+    crate::test_support::run(|| {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let _peer = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let socket = NativeSocket::new(listener.accept().unwrap().0.into()).unwrap();
+        let mut iterations = 0;
+        let mut reading = Box::pin(async {
+            let mut buffer = [0; 16];
+            loop {
+                iterations += 1;
+                assert!(iterations <= 2, "the loop retries after the shutdown");
+                match socket.try_recv(&mut buffer, SocketReceiveFlags::default()) {
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => (),
+                    result => return result,
+                }
+                socket
+                    .io(Interest::Readable, |_| socket.wait_attempt(Interest::Readable))
+                    .await?;
+            }
+        });
+        assert!(block_on(poll_once(&mut reading)).is_none());
+        socket.shutdown(std::net::Shutdown::Read).unwrap();
+        assert!(matches!(block_on(poll_once(&mut reading)), Some(Ok(0))));
+        drop(reading);
+        // The receive before the wait, and the one after it that ends the stream.
+        assert_eq!(iterations, 2);
+    });
+}

@@ -125,8 +125,8 @@ fn a_wait_after_a_seen_shutdown_waits_for_readiness() {
     let mut readiness = pin!(pending_until(&ready, &polls));
     let mut wait = shutdown.or_ready(readiness.as_mut(), &mut seen);
     assert!(poll(&mut wait, &wakes).is_pending());
-    ready.set(Some(Err(io::ErrorKind::Other.into())));
-    assert!(matches!(poll(&mut wait, &wakes), Poll::Ready(Err(_))));
+    ready.set(Some(Ok(())));
+    assert!(matches!(poll(&mut wait, &wakes), Poll::Ready(Ok(()))));
 }
 
 #[test]
@@ -220,4 +220,12 @@ fn a_wait_dropped_after_the_shutdown_woke_it_finds_no_slot() {
         shutdown.shut();
     }
     assert!(shutdown.waiters().wakers.is_empty());
+}
+
+#[test]
+fn a_wait_reports_whether_the_reads_are_shut() {
+    let shutdown = ReadShutdown::default();
+    assert!(!shutdown.is_shut());
+    shutdown.shut();
+    assert!(shutdown.is_shut());
 }

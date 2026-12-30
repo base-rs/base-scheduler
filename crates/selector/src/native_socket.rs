@@ -226,6 +226,18 @@ impl NativeSocket {
         }
         result
     }
+    /// Test once, without waiting, whether the socket is ready for `interest`. After the scheduler has shut the socket's reads down, a test for readability succeeds, as `poll` reports on Unix, where `WSAPoll` reports nothing, so a wait for readability then completes and the receive that follows fails or ends the stream, rather than the wait parking again.
+    #[cfg(windows)]
+    pub(crate) fn wait_attempt(&self, interest: Interest) -> io::Result<()> {
+        let result = crate::socket_io::wait(self.get_ref(), interest);
+        if interest == Interest::Readable
+            && matches!(&result, Err(error) if error.kind() == io::ErrorKind::WouldBlock)
+            && self.inner.read_shutdown.is_shut()
+        {
+            return Ok(());
+        }
+        result
+    }
     pub(crate) async fn io<Output, Operation>(
         &self,
         interest: Interest,

@@ -484,6 +484,19 @@ impl TokioSocket {
         result
     }
 
+    /// Test once, without waiting, whether the socket is ready for `interest`. After the scheduler has shut the socket's reads down, a test for readability succeeds, as `poll` reports on Unix, where `WSAPoll` reports nothing, so a wait for readability then completes and the receive that follows fails or ends the stream, rather than the wait parking again.
+    #[cfg(windows)]
+    pub(super) fn wait_attempt(&self, interest: Interest) -> io::Result<()> {
+        let result = crate::socket_io::wait(self.get_ref(), interest);
+        if interest == Interest::Readable
+            && matches!(&result, Err(error) if error.kind() == io::ErrorKind::WouldBlock)
+            && self.inner.read_shutdown.is_shut()
+        {
+            return Ok(());
+        }
+        result
+    }
+
     #[cfg(test)]
     pub(super) async fn io<Output, Operation>(
         &self,
@@ -630,13 +643,11 @@ impl TokioSocket {
             return self.ready_io(interest, |_| Ok(()), false, |_| false).await;
         }
         // Preserve syscall-first handling of unregistered sockets, including unconnected streams whose hangup must not become permanently cached readiness.
-        self.io_with(
-            interest,
-            |socket| crate::socket_io::wait(socket, interest),
-            false,
-            |_| false,
-        )
-        .await
+        #[cfg(unix)]
+        let attempt = |socket: &socket2::Socket| crate::socket_io::wait(socket, interest);
+        #[cfg(windows)]
+        let attempt = |_: &socket2::Socket| self.wait_attempt(interest);
+        self.io_with(interest, attempt, false, |_| false).await
     }
 
     #[cfg(unix)]
