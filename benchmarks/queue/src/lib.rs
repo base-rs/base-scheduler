@@ -1,7 +1,7 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-//! Bounded queue workloads, comparing `base_scheduler::queue` with Tokio's, kanal's and crossbeam's bounded channels.
+//! Bounded queue workloads, comparing `base_scheduler::bounded_queue` with Tokio's, kanal's and crossbeam's bounded channels.
 //! Each process measures one workload on one queue and writes one [`base_benchmark`] record.
 
 mod channel;
@@ -29,8 +29,18 @@ pub fn command(
     out: &mut impl Write,
     errors: &mut impl Write,
 ) -> ExitCode {
+    command_with(arguments, CurrentProcess, out, errors)
+}
+
+/// [`command`], measuring resource usage with `source`.
+pub fn command_with<R: ResourceSource>(
+    arguments: impl IntoIterator<Item = String>,
+    source: R,
+    out: &mut impl Write,
+    errors: &mut impl Write,
+) -> ExitCode {
     match Options::parse(arguments)
-        .and_then(|options| measure(&options, CurrentProcess))
+        .and_then(|options| measure(&options, source))
         .and_then(|record| record.emit(out))
     {
         Ok(()) => ExitCode::SUCCESS,

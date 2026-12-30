@@ -4,7 +4,7 @@
 use crate::support::{Counted, WakeCounter, poll};
 use base_scheduler::{
     Cancellation, Cancelled, QueueReceiver, QueueSendError, QueueSender, QueueTrySendError,
-    SharedBuffer, budget, queue,
+    SharedBuffer, bounded_queue, budget,
 };
 use futures_lite::future::block_on;
 use std::cell::Cell;
@@ -21,7 +21,7 @@ fn received<T>(receiver: &mut QueueReceiver<T>) -> Vec<T> {
 
 #[test]
 fn values_arrive_in_order_and_batches_keep_to_their_limit() {
-    let (sender, mut receiver) = queue(8);
+    let (sender, mut receiver) = bounded_queue(8);
     for value in 0..6 {
         sender.try_send(value).unwrap();
     }
@@ -38,7 +38,7 @@ fn values_arrive_in_order_and_batches_keep_to_their_limit() {
 fn a_queue_holds_exactly_its_length_limit_lap_after_lap() {
     // Lengths that are not powers of two, around them, and one.
     for length in [1, 2, 3, 5, 7, 8, 9] {
-        let (sender, mut receiver) = queue(length);
+        let (sender, mut receiver) = bounded_queue(length);
         let mut next = 0;
         let mut expected = 0;
         for _ in 0..50 {
@@ -60,20 +60,31 @@ fn a_queue_holds_exactly_its_length_limit_lap_after_lap() {
 }
 
 #[test]
+#[should_panic(expected = "a send holds its value until it completes")]
+fn a_send_polled_after_it_completed_panics() {
+    let (sender, _receiver) = bounded_queue(1);
+    let (_, waker) = WakeCounter::waker();
+    let never = Cancellation::never();
+    let mut send = pin!(sender.send(1, &never));
+    assert!(poll(send.as_mut(), &waker).is_ready());
+    let _ = poll(send.as_mut(), &waker);
+}
+
+#[test]
 #[should_panic(expected = "a queue holds at least one value")]
 fn a_queue_of_no_values_panics() {
-    let _ = queue::<u8>(0);
+    let _ = bounded_queue::<u8>(0);
 }
 
 #[test]
 #[should_panic(expected = "the queue's length limit is too large")]
 fn a_queue_too_large_to_number_panics() {
-    let _ = queue::<u8>(usize::MAX);
+    let _ = bounded_queue::<u8>(usize::MAX);
 }
 
 #[test]
 fn try_send_returns_its_value_when_full_or_closed() {
-    let (sender, receiver) = queue(1);
+    let (sender, receiver) = bounded_queue(1);
     sender.try_send("first").unwrap();
     let full = sender.try_send("second").unwrap_err();
     assert!(matches!(full, QueueTrySendError::Full("second")));
@@ -93,7 +104,7 @@ fn try_send_returns_its_value_when_full_or_closed() {
 
 #[test]
 fn send_returns_its_value_when_closed_or_cancelled() {
-    let (sender, receiver) = queue(1);
+    let (sender, receiver) = bounded_queue(1);
     let cancellation = Cancellation::new();
     cancellation.cancel();
     // Pre-cancelled, it queues nothing, though there is room.
@@ -114,7 +125,7 @@ fn send_returns_its_value_when_closed_or_cancelled() {
 
 #[test]
 fn a_send_waiting_for_room_is_cancelled_with_its_value() {
-    let (sender, mut receiver) = queue(1);
+    let (sender, mut receiver) = bounded_queue(1);
     sender.try_send(0).unwrap();
     let cancellation = Cancellation::new();
     let (counter, waker) = WakeCounter::waker();
@@ -133,7 +144,7 @@ fn a_send_waiting_for_room_is_cancelled_with_its_value() {
 
 #[test]
 fn waiting_sends_are_woken_oldest_first_as_room_is_made() {
-    let (sender, mut receiver) = queue(2);
+    let (sender, mut receiver) = bounded_queue(2);
     sender.try_send(0).unwrap();
     sender.try_send(1).unwrap();
     let never = Cancellation::never();
@@ -165,7 +176,7 @@ fn waiting_sends_are_woken_oldest_first_as_room_is_made() {
 
 #[test]
 fn a_send_waiting_for_room_fails_once_the_receiver_goes() {
-    let (sender, receiver) = queue(1);
+    let (sender, receiver) = bounded_queue(1);
     sender.try_send(0).unwrap();
     let never = Cancellation::never();
     let (counter, waker) = WakeCounter::waker();
@@ -181,7 +192,7 @@ fn a_send_waiting_for_room_fails_once_the_receiver_goes() {
 
 #[test]
 fn the_receiver_takes_what_was_sent_then_finds_the_queue_ended() {
-    let (sender, mut receiver) = queue(4);
+    let (sender, mut receiver) = bounded_queue(4);
     let other = sender.clone();
     sender.try_send(1).unwrap();
     other.try_send(2).unwrap();
@@ -204,7 +215,7 @@ fn the_receiver_takes_what_was_sent_then_finds_the_queue_ended() {
 
 #[test]
 fn the_last_sender_going_wakes_a_parked_receiver() {
-    let (sender, mut receiver) = queue::<u8>(4);
+    let (sender, mut receiver) = bounded_queue::<u8>(4);
     let (counter, waker) = WakeCounter::waker();
     let mut context = Context::from_waker(&waker);
     assert!(receiver.poll_receive(&mut context, 4, drop).is_pending());
@@ -218,7 +229,7 @@ fn the_last_sender_going_wakes_a_parked_receiver() {
 
 #[test]
 fn a_receiver_parked_before_the_last_sender_goes_finds_the_end_as_it_parks() {
-    let (sender, mut receiver) = queue::<u8>(4);
+    let (sender, mut receiver) = bounded_queue::<u8>(4);
     drop(sender);
     let (counter, waker) = WakeCounter::waker();
     let mut context = Context::from_waker(&waker);
@@ -228,7 +239,7 @@ fn a_receiver_parked_before_the_last_sender_goes_finds_the_end_as_it_parks() {
 
 #[test]
 fn a_parked_receiver_is_woken_once_however_many_values_arrive() {
-    let (sender, mut receiver) = queue(16);
+    let (sender, mut receiver) = bounded_queue(16);
     let (counter, waker) = WakeCounter::waker();
     let mut context = Context::from_waker(&waker);
     assert!(receiver.poll_receive(&mut context, 16, drop).is_pending());
@@ -259,7 +270,7 @@ fn a_parked_receiver_is_woken_once_however_many_values_arrive() {
 
 #[test]
 fn a_zero_limit_receives_nothing_at_once() {
-    let (sender, mut receiver) = queue(2);
+    let (sender, mut receiver) = bounded_queue(2);
     sender.try_send(1).unwrap();
     let (counter, waker) = WakeCounter::waker();
     let mut context = Context::from_waker(&waker);
@@ -274,7 +285,7 @@ fn a_zero_limit_receives_nothing_at_once() {
 
 #[test]
 fn a_receive_is_cancelled_before_it_starts_and_while_it_waits() {
-    let (sender, mut receiver) = queue(2);
+    let (sender, mut receiver) = bounded_queue(2);
     sender.try_send(1).unwrap();
     let cancellation = Cancellation::new();
     cancellation.cancel();
@@ -308,7 +319,7 @@ fn a_receive_is_cancelled_before_it_starts_and_while_it_waits() {
 
 #[test]
 fn a_batch_spends_one_unit_of_the_budget_and_gives_way_when_none_remain() {
-    let (sender, mut receiver) = queue(4);
+    let (sender, mut receiver) = bounded_queue(4);
     let (counter, waker) = WakeCounter::waker();
     let mut context = Context::from_waker(&waker);
     budget::budget(|| {
@@ -334,7 +345,7 @@ fn a_batch_spends_one_unit_of_the_budget_and_gives_way_when_none_remain() {
 
 #[test]
 fn a_send_that_finds_room_spends_a_unit_of_the_budget() {
-    let (sender, mut receiver) = queue(usize::from(u8::MAX));
+    let (sender, mut receiver) = bounded_queue(usize::from(u8::MAX));
     let (counter, waker) = WakeCounter::waker();
     let never = Cancellation::never();
     budget::budget(|| {
@@ -347,7 +358,7 @@ fn a_send_that_finds_room_spends_a_unit_of_the_budget() {
     });
     assert_eq!(received(&mut receiver).len(), budget::BUDGET_COUNT as usize);
     // A send that waits for room gives its unit back.
-    let (sender, mut receiver) = queue(1);
+    let (sender, mut receiver) = bounded_queue(1);
     sender.try_send(0).unwrap();
     budget::budget(|| {
         let mut sends: Vec<_> = (0..budget::BUDGET_COUNT)
@@ -363,8 +374,32 @@ fn a_send_that_finds_room_spends_a_unit_of_the_budget() {
 }
 
 #[test]
+fn a_send_woken_by_room_spends_none_of_the_budget() {
+    // Room for the woken send and a budget's worth more, so that only the
+    // budget can make a send wait.
+    let length = 2 * budget::BUDGET_COUNT as usize + 1;
+    let (sender, mut receiver) = bounded_queue(length);
+    let (_, waker) = WakeCounter::waker();
+    let never = Cancellation::never();
+    for value in 0..length as u32 {
+        sender.try_send(value).unwrap();
+    }
+    budget::budget(|| {
+        let mut waiting = pin!(sender.send(0, &never));
+        assert!(poll(waiting.as_mut(), &waker).is_pending());
+        assert_eq!(received(&mut receiver).len(), length);
+        assert!(poll(waiting.as_mut(), &waker).is_ready());
+        // The whole budget remains for sends that find room at once.
+        for value in 0..budget::BUDGET_COUNT {
+            assert!(poll(pin!(sender.send(value, &never)), &waker).is_ready());
+        }
+        assert!(poll(pin!(sender.send(0, &never)), &waker).is_pending());
+    });
+}
+
+#[test]
 fn ready_values_lends_what_a_batch_would_take() {
-    let (sender, mut receiver) = queue(4);
+    let (sender, mut receiver) = bounded_queue(4);
     assert_eq!(receiver.ready_values().count(), 0);
     for value in [3, 4, 5] {
         sender.try_send(value).unwrap();
@@ -379,7 +414,7 @@ fn ready_values_lends_what_a_batch_would_take() {
 
 #[test]
 fn closed_waits_until_the_receiver_goes() {
-    let (sender, receiver) = queue::<u8>(1);
+    let (sender, receiver) = bounded_queue::<u8>(1);
     let (counter, waker) = WakeCounter::waker();
     let mut closed = pin!(sender.closed());
     assert!(poll(closed.as_mut(), &waker).is_pending());
@@ -390,7 +425,7 @@ fn closed_waits_until_the_receiver_goes() {
     // Once it is gone, at once.
     assert!(poll(pin!(sender.closed()), &waker).is_ready());
     // A wait dropped while listed takes itself off.
-    let (sender, receiver) = queue::<u8>(1);
+    let (sender, receiver) = bounded_queue::<u8>(1);
     assert!(poll(pin!(sender.closed()), &waker).is_pending());
     drop(receiver);
     assert_eq!(counter.count(), 1);
@@ -399,13 +434,13 @@ fn closed_waits_until_the_receiver_goes() {
 #[test]
 fn dropping_the_receiver_drops_what_is_queued() {
     let drops = Arc::new(AtomicUsize::new(0));
-    let (sender, receiver) = queue(4);
+    let (sender, receiver) = bounded_queue(4);
     for _ in 0..3 {
         sender.try_send(Counted(Arc::clone(&drops))).unwrap();
     }
     drop(receiver);
     assert_eq!(drops.load(Ordering::SeqCst), 3);
-    // A dropping receiver makes no room for a send racing it.
+    // A send after the receiver's drop fails with its value.
     assert!(matches!(
         sender.try_send(Counted(Arc::clone(&drops))),
         Err(QueueTrySendError::Closed(_))
@@ -417,7 +452,7 @@ fn dropping_the_receiver_drops_what_is_queued() {
 
 #[test]
 fn shared_buffers_cross_without_copying_their_payload() {
-    let (sender, mut receiver) = queue(2);
+    let (sender, mut receiver) = bounded_queue(2);
     let buffer = SharedBuffer::from(vec![7u8; 64 * 1024]);
     let address = buffer.as_ptr();
     std::thread::scope(|scope| {
@@ -435,7 +470,7 @@ fn shared_buffers_cross_without_copying_their_payload() {
 fn producers_on_many_threads_feed_one_receiver() {
     const PRODUCERS: u64 = 4;
     const VALUES: u64 = if cfg!(miri) { 100 } else { 20_000 };
-    let (sender, mut receiver) = queue(7);
+    let (sender, mut receiver) = bounded_queue(7);
     let never = Cancellation::never();
     std::thread::scope(|scope| {
         for producer in 0..PRODUCERS {
@@ -476,7 +511,7 @@ fn producers_on_many_threads_feed_one_receiver() {
 
 #[test]
 fn handles_are_debug_and_move_between_threads() {
-    let (sender, receiver) = queue::<Cell<u8>>(3);
+    let (sender, receiver) = bounded_queue::<Cell<u8>>(3);
     assert_eq!(
         format!("{sender:?}"),
         "QueueSender { length_limit: 3, is_closed: false }"
@@ -492,7 +527,7 @@ fn handles_are_debug_and_move_between_threads() {
     send(&sender);
     sync(&sender);
     send(&receiver);
-    let (sender, mut receiver) = queue::<SharedBuffer>(1);
+    let (sender, mut receiver) = bounded_queue::<SharedBuffer>(1);
     let never = Cancellation::never();
     send(&sender.send(SharedBuffer::from(vec![1]), &never));
     send(&receiver.receive(1, drop, &never));

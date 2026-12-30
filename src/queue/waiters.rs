@@ -14,8 +14,8 @@
 // fences and looks for room again, so either it finds the room or the drain
 // that made it finds the sender listed.
 
-use super::sync::{AtomicUsize, Mutex, MutexGuard, Ordering, UnsafeCell};
 use crate::cancellation::event::Batch;
+use crate::sync::{AtomicUsize, Mutex, MutexGuard, Ordering, UnsafeCell};
 use std::marker::PhantomPinned;
 use std::pin::Pin;
 use std::ptr::NonNull;

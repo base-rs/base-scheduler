@@ -2,15 +2,15 @@
 // Copyright, 2026, by Samuel Williams.
 
 use super::shared::{PARKED, RECEIVER_GONE, SENDERS_GONE, Shared, WAKING};
-use super::sync::{Arc, Ordering, fence};
+use crate::sync::{Arc, Ordering, fence};
 use crate::{Cancellation, Cancelled, budget};
 use std::fmt;
-use std::future::{Future, poll_fn};
+use std::future::Future;
 use std::marker::PhantomData;
-use std::pin::pin;
+use std::pin::Pin;
 use std::task::{Context, Poll, ready};
 
-/// The receiving side of a [`queue`](crate::queue()): one consumer, which takes values in batches.
+/// The receiving side of a [`bounded_queue`](crate::bounded_queue()): one consumer, which takes values in batches.
 ///
 /// It may move to another thread or task, but only its owner receives, which is what lets it keep its place in the
 /// ring to itself and read every value it takes without contention.
@@ -35,9 +35,9 @@ impl<T> QueueReceiver<T> {
     /// return how many. It spends nothing of the [cooperative budget](crate::budget).
     ///
     /// ```
-    /// use base_scheduler::queue;
+    /// use base_scheduler::bounded_queue;
     ///
-    /// let (sender, mut receiver) = queue(4);
+    /// let (sender, mut receiver) = bounded_queue(4);
     /// for value in 0..3 {
     ///     sender.try_send(value).unwrap();
     /// }
@@ -57,13 +57,13 @@ impl<T> QueueReceiver<T> {
     /// A batch spends one unit of the [cooperative budget](crate::budget), however many values it moves. Waiting
     /// stores the task's waker, cloning it only when it changed, and is woken at most once, by the sender that next
     /// publishes a value. Pre-cancellation returns [`Cancelled`] without receiving; values ready when it is polled
-    /// win over a cancellation requested while it waited.
+    /// win over a cancellation requested while it waited, unless that poll gives way to the budget.
     ///
     /// ```
-    /// use base_scheduler::{Cancellation, queue};
+    /// use base_scheduler::{Cancellation, bounded_queue};
     /// # futures_lite::future::block_on(async {
     ///
-    /// let (sender, mut receiver) = queue(4);
+    /// let (sender, mut receiver) = bounded_queue(4);
     /// sender.try_send(1).unwrap();
     /// drop(sender);
     /// let mut sum = 0;
@@ -72,21 +72,21 @@ impl<T> QueueReceiver<T> {
     /// assert_eq!(sum, 1);
     /// # });
     /// ```
-    pub async fn receive(
-        &mut self,
+    pub fn receive<'a, F: FnMut(T) + 'a>(
+        &'a mut self,
         count_limit: usize,
-        mut into: impl FnMut(T),
-        cancellation: &Cancellation,
-    ) -> Result<usize, Cancelled> {
-        cancellation.check()?;
-        let mut cancelled = pin!(cancellation.cancelled());
-        poll_fn(
-            |context| match self.poll_receive(context, count_limit, &mut into) {
-                Poll::Ready(count) => Poll::Ready(Ok(count)),
-                Poll::Pending => cancelled.as_mut().poll(context).map(|()| Err(Cancelled)),
-            },
-        )
-        .await
+        into: F,
+        cancellation: &'a Cancellation,
+    ) -> impl Future<Output = Result<usize, Cancelled>> + 'a {
+        Receiving {
+            receiver: self,
+            count_limit,
+            into,
+            cancellation,
+            started: false,
+            cancelled: None,
+            wait: Cancellation::cancelled,
+        }
     }
 
     /// Poll for a batch, as [`receive`](Self::receive) waits for one, for a library's own future that waits on the
@@ -184,9 +184,9 @@ impl<T> QueueReceiver<T> {
     /// take before taking it. What is ready stays ready until this receiver takes it.
     ///
     /// ```
-    /// use base_scheduler::queue;
+    /// use base_scheduler::bounded_queue;
     ///
-    /// let (sender, receiver) = queue(4);
+    /// let (sender, receiver) = bounded_queue(4);
     /// sender.try_send(3).unwrap();
     /// sender.try_send(4).unwrap();
     /// assert_eq!(receiver.ready_values().sum::<i32>(), 7);
@@ -224,6 +224,60 @@ impl<T> Drop for QueueReceiver<T> {
         }
         control.registry.close();
         shared.discard(&mut self.head);
+    }
+}
+
+// The future of `receive`, written out so that a batch that is ready costs the
+// batch and its checks: it waits on the cancellation only once it waits for
+// values, through the signal's watch or `never` without a future, and makes
+// the future of `wait`, which is `Cancellation::cancelled`, in place only for
+// a plain signal.
+struct Receiving<'a, T, F, M, W> {
+    receiver: &'a mut QueueReceiver<T>,
+    count_limit: usize,
+    into: F,
+    cancellation: &'a Cancellation,
+    // Whether the first poll has checked the cancellation.
+    started: bool,
+    // The plain signal's wait, pinned once made.
+    cancelled: Option<W>,
+    wait: M,
+}
+
+impl<'a, T, F, M, W> Future for Receiving<'a, T, F, M, W>
+where
+    F: FnMut(T),
+    M: Fn(&'a Cancellation) -> W,
+    W: Future<Output = ()>,
+{
+    type Output = Result<usize, Cancelled>;
+
+    #[inline]
+    fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
+        // SAFETY: Only the cancellation's wait is pinned: it is made in place
+        // and never moved.
+        let this = unsafe { self.get_unchecked_mut() };
+        if !this.started {
+            this.started = true;
+            this.cancellation.check()?;
+        }
+        if let Poll::Ready(count) =
+            this.receiver
+                .poll_receive(context, this.count_limit, &mut this.into)
+        {
+            return Poll::Ready(Ok(count));
+        }
+        let cancelled = match this.cancellation.poll_watched(context) {
+            Some(poll) => poll,
+            None => {
+                let wait = this
+                    .cancelled
+                    .get_or_insert_with(|| (this.wait)(this.cancellation));
+                // SAFETY: As above.
+                unsafe { Pin::new_unchecked(wait) }.poll(context)
+            }
+        };
+        cancelled.map(|()| Err(Cancelled))
     }
 }
 

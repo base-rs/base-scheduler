@@ -2,15 +2,16 @@
 // Copyright, 2026, by Samuel Williams.
 
 use super::shared::{PARKED, RECEIVER_GONE, SENDERS_GONE, Shared};
-use super::sync::{Arc, Ordering, fence};
 use super::waiters::{Kind, Listed, Wait};
+use crate::sync::{Arc, Ordering, fence};
 use crate::{Cancellation, QueueSendError, QueueTrySendError, budget};
 use std::fmt;
 use std::future::{Future, poll_fn};
-use std::pin::pin;
-use std::task::Poll;
+use std::mem::ManuallyDrop;
+use std::pin::{Pin, pin};
+use std::task::{Context, Poll};
 
-/// The sending side of a [`queue`](crate::queue()): cloned for each producer, and usable from any thread or task.
+/// The sending side of a [`bounded_queue`](crate::bounded_queue()): cloned for each producer, and usable from any thread or task.
 ///
 /// A send moves its value into a slot of the queue's ring, allocating nothing, and wakes the receiver only if it waits.
 pub struct QueueSender<T> {
@@ -22,9 +23,9 @@ impl<T> QueueSender<T> {
     /// limit, and [`Closed`](QueueTrySendError::Closed) once the receiver is gone.
     ///
     /// ```
-    /// use base_scheduler::{QueueTrySendError, queue};
+    /// use base_scheduler::{QueueTrySendError, bounded_queue};
     ///
-    /// let (sender, receiver) = queue(1);
+    /// let (sender, receiver) = bounded_queue(1);
     /// assert!(sender.try_send(1).is_ok());
     /// assert!(matches!(sender.try_send(2), Err(QueueTrySendError::Full(2))));
     /// drop(receiver);
@@ -48,47 +49,34 @@ impl<T> QueueSender<T> {
     /// Queue `value`, waiting while the queue is full, or return it: [`Closed`](QueueSendError::Closed) once the
     /// receiver is gone, and [`Cancelled`](QueueSendError::Cancelled) if `cancellation` is requested first.
     ///
-    /// A send that finds room spends a unit of the [cooperative budget](crate::budget), so a producer whose queue never
-    /// fills still gives way. Senders waiting for room are woken oldest first, as the receiver frees slots, and wait
+    /// A send that finds room at once spends a unit of the [cooperative budget](crate::budget), so a producer whose queue
+    /// never fills still gives way; a send that waits gives the unit back, and spends none once woken and queued. Senders waiting for room are woken oldest first, as the receiver frees slots, and wait
     /// without allocating. Pre-cancellation returns the value without queuing it; dropping the future before it
     /// completes drops the value unqueued.
     ///
     /// ```
-    /// use base_scheduler::{Cancellation, queue};
+    /// use base_scheduler::{Cancellation, bounded_queue};
     /// # futures_lite::future::block_on(async {
     ///
-    /// let (sender, mut receiver) = queue(8);
+    /// let (sender, mut receiver) = bounded_queue(8);
     /// sender.send("hello", &Cancellation::never()).await.unwrap();
     /// let mut received = Vec::new();
     /// receiver.receive(8, |value| received.push(value), &Cancellation::never()).await.unwrap();
     /// assert_eq!(received, ["hello"]);
     /// # });
     /// ```
-    pub async fn send(
-        &self,
+    pub fn send<'a>(
+        &'a self,
         value: T,
-        cancellation: &Cancellation,
-    ) -> Result<(), QueueSendError<T>> {
-        if cancellation.is_cancelled() {
-            return Err(QueueSendError::Cancelled(value));
+        cancellation: &'a Cancellation,
+    ) -> impl Future<Output = Result<(), QueueSendError<T>>> + 'a {
+        Sending {
+            sender: self,
+            cancellation,
+            value: Some(value),
+            waiting: ManuallyDrop::new(None),
+            wait_for_room: Self::wait_for_room,
         }
-        let progress = poll_fn(budget::poll_proceed).await;
-        let value = match self.try_send(value) {
-            Ok(()) => {
-                progress.made_progress();
-                return Ok(());
-            }
-            Err(QueueTrySendError::Closed(value)) => {
-                progress.made_progress();
-                return Err(QueueSendError::Closed(value));
-            }
-            Err(QueueTrySendError::Full(value)) => {
-                // It waits: the unit goes back.
-                drop(progress);
-                value
-            }
-        };
-        self.wait_for_room(value, cancellation).await
     }
 
     // Wait for room, then queue the value.
@@ -124,9 +112,14 @@ impl<T> QueueSender<T> {
             fence(Ordering::SeqCst);
             match self.try_send(take(&mut value)) {
                 Ok(()) => {
-                    // A notification that took the wait off meanwhile is
-                    // spent on this value.
-                    wait.as_mut().unlist();
+                    // A notification that took the wait off meanwhile may
+                    // have announced another slot than the one this value
+                    // took, as a drain before the listing freed this one:
+                    // pass it on, so that the wait behind is not left waiting
+                    // beside free room.
+                    if wait.as_mut().unlist() {
+                        self.shared.control().registry.notify_room(1);
+                    }
                     Poll::Ready(Ok(()))
                 }
                 Err(back) => {
@@ -138,7 +131,7 @@ impl<T> QueueSender<T> {
         .await
     }
 
-    /// Whether the receiver is gone, so that every send fails.
+    /// Whether the receiver is gone, so that every later send fails.
     pub fn is_closed(&self) -> bool {
         self.shared.control().state.load(Ordering::Acquire) & RECEIVER_GONE != 0
     }
@@ -146,10 +139,10 @@ impl<T> QueueSender<T> {
     /// Wait until the receiver is gone, as a producer does to stop when nobody listens. The wait allocates nothing.
     ///
     /// ```
-    /// use base_scheduler::queue;
+    /// use base_scheduler::bounded_queue;
     /// # futures_lite::future::block_on(async {
     ///
-    /// let (sender, receiver) = queue::<u32>(1);
+    /// let (sender, receiver) = bounded_queue::<u32>(1);
     /// drop(receiver);
     /// sender.closed().await;
     /// assert!(sender.is_closed());
@@ -170,6 +163,83 @@ impl<T> QueueSender<T> {
             Poll::Pending
         })
         .await;
+    }
+}
+
+// The future of `send`, written out so that a send that finds room costs its
+// checks and the ring's work and little else: its first poll checks the
+// cancellation, spends a unit of the budget and tries the ring, and only a
+// send that finds the queue full makes the future that waits for room, in
+// place, from `wait_for_room`, which `M` is.
+struct Sending<'a, T, M, W> {
+    sender: &'a QueueSender<T>,
+    cancellation: &'a Cancellation,
+    // Until the first try, or until the send waits.
+    value: Option<T>,
+    // The wait for room, pinned once made. Kept apart from the value, so that
+    // a send that finds room never moves this much larger future, and
+    // dropped by `Drop` below only once made, so that dropping a send that
+    // never waited is a test rather than a call.
+    waiting: ManuallyDrop<Option<W>>,
+    wait_for_room: M,
+}
+
+impl<'a, T, M, W> Future for Sending<'a, T, M, W>
+where
+    M: Fn(&'a QueueSender<T>, T, &'a Cancellation) -> W,
+    W: Future<Output = Result<(), QueueSendError<T>>>,
+{
+    type Output = Result<(), QueueSendError<T>>;
+
+    #[inline]
+    fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
+        // SAFETY: Only the wait for room is pinned: it is made in place and
+        // never moved.
+        let this = unsafe { self.get_unchecked_mut() };
+        if let Some(waiting) = &mut *this.waiting {
+            // SAFETY: As above.
+            return unsafe { Pin::new_unchecked(waiting) }.poll(context);
+        }
+        let value = take(&mut this.value);
+        if this.cancellation.is_cancelled() {
+            return Poll::Ready(Err(QueueSendError::Cancelled(value)));
+        }
+        let Poll::Ready(progress) = budget::poll_proceed(context) else {
+            this.value = Some(value);
+            return Poll::Pending;
+        };
+        match this.sender.try_send(value) {
+            Ok(()) => {
+                progress.made_progress();
+                Poll::Ready(Ok(()))
+            }
+            Err(QueueTrySendError::Closed(value)) => {
+                progress.made_progress();
+                Poll::Ready(Err(QueueSendError::Closed(value)))
+            }
+            // It waits: the unit goes back.
+            Err(QueueTrySendError::Full(value)) => {
+                drop(progress);
+                let waiting = this.waiting.insert((this.wait_for_room)(
+                    this.sender,
+                    value,
+                    this.cancellation,
+                ));
+                // SAFETY: As above.
+                unsafe { Pin::new_unchecked(waiting) }.poll(context)
+            }
+        }
+    }
+}
+
+impl<T, M, W> Drop for Sending<'_, T, M, W> {
+    #[inline]
+    fn drop(&mut self) {
+        if self.waiting.is_some() {
+            // SAFETY: Dropped in place, once, as pinning requires; nothing
+            // reads it after.
+            unsafe { ManuallyDrop::drop(&mut self.waiting) };
+        }
     }
 }
 

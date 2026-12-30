@@ -25,7 +25,7 @@ pub enum Workload {
 /// Which queue carries the messages.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Queue {
-    /// `base_scheduler::queue`.
+    /// `base_scheduler::bounded_queue`.
     Base,
     /// `tokio::sync::mpsc::channel`.
     Tokio,

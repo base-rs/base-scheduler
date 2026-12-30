@@ -18,7 +18,7 @@ Nothing in the interface passed values between tasks before: `Notify` delivers t
 ### Interface
 
 ```rust
-let (sender, mut receiver) = base_scheduler::queue::<SharedBuffer>(32);
+let (sender, mut receiver) = base_scheduler::bounded_queue::<SharedBuffer>(32);
 
 // Any task, any thread; `sender` is `Clone + Send + Sync`.
 sender.send(chunk, &cancellation).await?;          // waits for room; Err gives the chunk back
@@ -28,19 +28,19 @@ sender.try_send(chunk)?;                           // Full(chunk) or Closed(chun
 let count = receiver.receive(16, |chunk| list.push(chunk), &cancellation).await?; // 0: ended
 ```
 
-- `queue(length_limit)` allocates the ring and returns the two halves. It panics on a length of zero, or one too large to number the ring's positions.
+- `bounded_queue(length_limit)` allocates the ring and returns the two halves. It panics on a length of zero, or one too large to number the ring's positions.
 - `QueueSender`: `try_send`, `send(value, &Cancellation)`, `is_closed`, and `closed()`, which waits for the receiver to go.
 - `QueueReceiver`: `try_receive(count_limit, into)`, `poll_receive(context, count_limit, into)` for hand-written futures, `receive(count_limit, into, &Cancellation)`, `ready_values()`, which lends the values a batch would take, so that a caller can promise exactly what its next read returns, and `is_closed`.
 - `QueueTrySendError<T>` is `Full(T)` or `Closed(T)`, and `QueueSendError<T>` is `Closed(T)` or `Cancelled(T)`. Each has `into_inner`, and formats without `T: Debug`.
-- Once the receiver is gone, every send fails with its value, and what was queued is dropped on the receiver's thread. Once every sender is gone, the receiver takes what is left, and then a receive returns 0, as `read(2)` does at the end of a file.
-- A pre-cancelled `send` queues nothing and a pre-cancelled `receive` takes nothing, although there is room or a value; once waiting, values ready when a receive is polled win over its cancellation.
-- `receive` spends one unit of the budget per batch, and `send` one when it finds room; either gives its unit back when it waits. The `try_` forms spend nothing.
+- Once the receiver is gone, every send fails with its value, and what was queued is dropped on the receiver's thread. A send racing the receiver's drop, past its check and into a slot freed before, returns `Ok` instead, and its value is dropped with the ring, by the last sender to go. Once every sender is gone, the receiver takes what is left, and then a receive returns 0, as `read(2)` does at the end of a file.
+- A pre-cancelled `send` queues nothing and a pre-cancelled `receive` takes nothing, although there is room or a value; once waiting, values ready when a receive is polled win over its cancellation, unless that poll gives way to the budget.
+- The budget is spent asymmetrically: `receive` spends one unit per batch, however many values it takes, and `send` one per value, only when it finds room at once. A send that waits gives its unit back, and once woken and queued spends none; the `try_` forms spend nothing.
 
 ## Rationale
 
 ### The ring
 
-The ring is Dmitry Vyukov's bounded queue, as crossbeam's `ArrayQueue` implements it, with its consuming side made single-threaded: each slot has a stamp saying whose turn it is, a sender claims a position by moving the tail on with a compare-and-swap, and the receiver keeps its head to itself, so no counter is shared between the two sides. Positions are a lap and an index, with the lap a power of two above the length, so the ring holds exactly `length_limit` values, not a power of two of them.
+The ring is Dmitry Vyukov's bounded queue, as crossbeam's `ArrayQueue` implements it, with its consuming side made single-threaded: each slot has a stamp saying whose turn it is, a sender claims a position by moving the tail on with a compare-and-swap, and the receiver keeps its head to itself, so no counter is shared between the two sides. Positions are a lap and an index, with the lap a power of two above the length, so the ring holds exactly `length_limit` values, not a power of two of them. The shared part is three blocks of 128 bytes, the size in which x86-64 fetches adjacent lines and Apple's arm64 caches them: the slots and the lap, which only making the queue writes; the receiver's state and waker, the sender count and the list of waiting senders, which parks, wakes and waits write; and the tail, which every send writes. Before the slots and the lap had a block of their own, every park and wake took the line that every send and drain reads from both sides' caches; giving them one took `busy` on hana from 96 to 91 ns per message.
 
 A study on aiko, a shared host whose times are indicative only, measured the libraries an implementation could adopt, with 256 slots, one producer thread and one consumer thread, each on a minimal executor that parks its thread:
 
@@ -59,7 +59,7 @@ A study on aiko, a shared host whose times are indicative only, measured the lib
 
 ### Waking the receiver
 
-The receiver's state word holds `PARKED` and `WAKING`, with the waker stored beside it. A receiver that finds nothing stores its waker, unless the one stored already `will_wake` it, sets `PARKED`, fences, and looks again before it waits. A sender that has published a value fences, then loads the state: either the receiver's second look finds the value, or the sender finds `PARKED`. While the receiver is busy senders only read the state, so its cache line stays shared. The one sender that exchanges `PARKED` for `WAKING` wakes the stored waker by reference, so nothing is cloned or dropped, and then clears `WAKING`, waking again if the receiver parked once more meanwhile. A receiver polled while a sender holds `WAKING` waits on without touching the waker if the stored one wakes it, and otherwise wakes its own task to look again.
+The receiver's state word holds `PARKED`, `WAKING` and `WAKE_AGAIN`, with the waker stored beside it. A receiver that finds nothing stores its waker, unless the one stored already `will_wake` it, sets `PARKED`, fences, and looks again before it waits. A sender that has published a value fences, then loads the state: either the receiver's second look finds the value, or the sender finds `PARKED`. While the receiver is busy senders only read the state, so its cache line stays shared. The one sender that exchanges `PARKED` for `WAKING` wakes the stored waker by reference, so nothing is cloned or dropped, and then clears `WAKING`. A receiver woken at once, as by an executor on another thread, may take what is ready and park again, with the same waker, while that sender is still waking it; the sender's own values were there for that park's second look, so it wakes the receiver again only if another sender, finding it parked meanwhile, left the wake to it and said so with `WAKE_AGAIN`, which both clear in one step. Without that bit, a sender streaming to a receiver that keeps up woke it a second time, for nothing, whenever the receiver caught up during the wake. A receiver polled while a sender holds `WAKING` waits on without touching the waker if the stored one wakes it, and otherwise wakes its own task to look again.
 
 The fence is the price per message: folding it into the stamp's store as an exchange measured no different.
 
@@ -71,6 +71,10 @@ A sender that finds the queue full lists itself on an intrusive list of nodes pi
 
 Taking values one at a time was the expensive part in the study: with a busy consumer, the prototype's batches of 64 cost 19 ns per message where Tokio's channel, taking 1.2 at a time, cost 119. The receiver moves each value into a closure rather than a collection, so a caller pushes it straight where it is going, and a batch, not a value, is the operation that spends the budget.
 
+### Hand-off latency across workers
+
+The queue wakes a waiting receiver at once, but the receiving task runs only when its worker admits the wake. On Native, a send from another worker wakes the receiving task into the inbox of the worker it last ran on (`crates/native/src/worker.rs`, `schedule`), which that worker admits only at a batch boundary; the timer checks every 16 polls within a batch, since 0.10.1, admit it only while the monitor has marked the worker stuck. So a hand-off can wait up to a whole batch of the receiving worker's other tasks, however short the queue. The latency is not the queue's: it is shared with the timer and batch work being studied for 0.10.2, and a change there shortens it for every cross-worker wake, the queue's included.
+
 ### Not in this version
 
 - Closing the receiver while keeping it, to drain what is left: dropping it serves the uses so far.
@@ -79,7 +83,7 @@ Taking values one at a time was the expensive part in the study: with a busy con
 
 ## Scope
 
-- `base-scheduler`: `queue`, `QueueSender`, `QueueReceiver`, `QueueTrySendError` and `QueueSendError`, in `src/queue/`.
+- `base-scheduler`: `bounded_queue`, `QueueSender`, `QueueReceiver`, `QueueTrySendError` and `QueueSendError`, in `src/queue/`.
 - `benchmarks/queue`, comparing the queue with Tokio's, kanal's and crossbeam's bounded channels.
 - base-http's bodies and WebSocket senders across workers are to use the queue after a release, and are out of this change.
 

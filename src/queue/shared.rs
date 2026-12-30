@@ -33,9 +33,17 @@
 // senders only read the state, whose line then stays shared in their caches.
 // The waker cell belongs to the receiver while neither bit is set, and to the
 // waking sender while `WAKING` is.
+//
+// A receiver woken at once, as by an executor on another thread, may take
+// what is ready and park again, with the same waker, while its sender is
+// still waking it. That sender's values were ready for the receiver's second
+// look, so it wakes the receiver again only if another sender, finding it
+// parked meanwhile, left the wake to it, which that sender records with
+// `WAKE_AGAIN`. A sender streaming to a receiver that keeps up so wakes it
+// once per park, rather than once more each time it catches up.
 
-use super::sync::{Arc, AtomicUsize, Ordering, UnsafeCell, fence};
 use super::waiters::Registry;
+use crate::sync::{Arc, AtomicUsize, Ordering, UnsafeCell, fence};
 use std::mem::MaybeUninit;
 use std::task::{Context, Waker};
 
@@ -47,6 +55,9 @@ pub(super) const WAKING: usize = 2;
 pub(super) const RECEIVER_GONE: usize = 4;
 // Every sender is gone: once empty, the queue stays empty.
 pub(super) const SENDERS_GONE: usize = 8;
+// A sender found the receiver parked while another was waking it, and left
+// the wake to that one, which then wakes it again.
+pub(super) const WAKE_AGAIN: usize = 16;
 
 // Keeps what senders write on every send off the line they only read, and both
 // off the allocator's neighbours. 128 bytes, as adjacent lines are fetched in
@@ -61,21 +72,28 @@ struct Slot<T> {
 
 #[repr(C)]
 pub(super) struct Shared<T> {
+    // Read by every send and receive, and written only as the queue is made,
+    // so that it stays in every side's cache however often the line below is
+    // written.
+    ring: Padded<Ring<T>>,
     // Read by every send and receive; written when the receiver parks or is
     // woken, when senders wait, and as senders are cloned and dropped.
-    pub(super) control: Padded<Control<T>>,
+    pub(super) control: Padded<Control>,
     // The next position a sender claims, written by every send.
     tail: Padded<AtomicUsize>,
 }
 
-pub(super) struct Control<T> {
+struct Ring<T> {
+    slots: Box<[Slot<T>]>,
+    one_lap: usize,
+}
+
+pub(super) struct Control {
     pub(super) state: AtomicUsize,
     // The receiver's waker, while it is parked or being woken.
     waker: UnsafeCell<Option<Waker>>,
     pub(super) senders: AtomicUsize,
     pub(super) registry: Registry,
-    slots: Box<[Slot<T>]>,
-    one_lap: usize,
 }
 
 // SAFETY: Values move from senders to the receiver, so they must be `Send`; a
@@ -99,40 +117,39 @@ impl<T> Shared<T> {
             })
             .collect();
         Arc::new(Self {
+            ring: Padded(Ring { slots, one_lap }),
             control: Padded(Control {
                 state: AtomicUsize::new(0),
                 waker: UnsafeCell::new(None),
                 senders: AtomicUsize::new(1),
                 registry: Registry::new(),
-                slots,
-                one_lap,
             }),
             tail: Padded(AtomicUsize::new(0)),
         })
     }
 
     #[inline(always)]
-    pub(super) fn control(&self) -> &Control<T> {
+    pub(super) fn control(&self) -> &Control {
         &self.control.0
     }
 
     #[inline(always)]
     pub(super) fn length(&self) -> usize {
-        self.control().slots.len()
+        self.ring.0.slots.len()
     }
 
     // The slot and the position after `position`.
     #[inline(always)]
     fn at(&self, position: usize) -> (&Slot<T>, usize) {
-        let control = self.control();
-        let index = position & (control.one_lap - 1);
+        let ring = &self.ring.0;
+        let index = position & (ring.one_lap - 1);
         // SAFETY: A position's index is below the length: positions start at
         // zero, and `next` moves to the next lap after the last index.
-        let slot = unsafe { control.slots.get_unchecked(index) };
-        let next = if index + 1 < control.slots.len() {
+        let slot = unsafe { ring.slots.get_unchecked(index) };
+        let next = if index + 1 < ring.slots.len() {
             position.wrapping_add(1)
         } else {
-            (position & !(control.one_lap - 1)).wrapping_add(control.one_lap)
+            (position & !(ring.one_lap - 1)).wrapping_add(ring.one_lap)
         };
         (slot, next)
     }
@@ -192,7 +209,7 @@ impl<T> Shared<T> {
 
     // Wake the parked receiver, unless another sender does, or it has taken
     // its waker back. A sender that finds another waking it leaves the wake to
-    // that sender, which looks for a new park once it has woken the waker.
+    // that sender, which wakes it again if it has parked again by then.
     #[cold]
     #[inline(never)]
     pub(super) fn wake_parked(&self, mut state: usize) {
@@ -206,7 +223,7 @@ impl<T> Shared<T> {
                 struct Clear<'a>(&'a AtomicUsize);
                 impl Drop for Clear<'_> {
                     fn drop(&mut self) {
-                        self.0.fetch_and(!WAKING, Ordering::Release);
+                        self.0.fetch_and(!(WAKING | WAKE_AGAIN), Ordering::Release);
                     }
                 }
                 let clear = Clear(&control.state);
@@ -217,13 +234,22 @@ impl<T> Shared<T> {
                 std::mem::forget(clear);
             });
             // The receiver may have parked again while its waker was woken,
-            // with the same waker, which this wake may have preceded.
-            state = control.state.fetch_and(!WAKING, Ordering::AcqRel) & !WAKING;
+            // with the same waker, which this wake may have preceded: what
+            // this sender published was ready for the receiver's second look,
+            // but what a sender that left the wake to this one published may
+            // not have been.
+            let previous = control
+                .state
+                .fetch_and(!(WAKING | WAKE_AGAIN), Ordering::AcqRel);
+            if previous & WAKE_AGAIN == 0 {
+                return;
+            }
+            state = previous & !(WAKING | WAKE_AGAIN);
         }
     }
 
-    // Exchange `PARKED` for `WAKING`, unless the receiver is not parked or
-    // another sender holds `WAKING`.
+    // Exchange `PARKED` for `WAKING`, unless the receiver is not parked, or
+    // another sender holds `WAKING`, which this one then asks to wake it again.
     #[inline(always)]
     fn claim_wake(&self, state: &mut usize) -> bool {
         // Acquire: the receiver's store of its waker happened before.
@@ -234,12 +260,18 @@ impl<T> Shared<T> {
             self.control()
                 .state
                 .fetch_update(Ordering::Acquire, Ordering::Relaxed, |state| {
-                    (state & (PARKED | WAKING) == PARKED).then_some((state & !PARKED) | WAKING)
+                    match state & (PARKED | WAKING | WAKE_AGAIN) {
+                        PARKED => Some((state & !PARKED) | WAKING),
+                        // After the fence that followed this sender's value:
+                        // the waking sender that reads this, and the receiver
+                        // it wakes, see the value.
+                        both if both == PARKED | WAKING => Some(state | WAKE_AGAIN),
+                        _ => None,
+                    }
                 });
-        *state = match claimed {
-            Ok(state) | Err(state) => state,
-        };
-        claimed.is_ok()
+        let (Ok(previous) | Err(previous)) = claimed;
+        *state = previous;
+        claimed.is_ok_and(|previous| previous & WAKING == 0)
     }
 
     // Move what is ready from `head` on, up to `limit` values, into `into`, and
@@ -259,7 +291,7 @@ impl<T> Shared<T> {
                 }
             }
         }
-        let one_lap = self.control().one_lap;
+        let one_lap = self.ring.0.one_lap;
         let mut freed = Freed {
             shared: self,
             count: 0,
@@ -380,9 +412,9 @@ impl<T> Drop for Shared<T> {
     // as it went away: a slot holds a value when its stamp's index is one past
     // its own.
     fn drop(&mut self) {
-        let control = &self.control.0;
-        let mask = control.one_lap - 1;
-        for (index, slot) in control.slots.iter().enumerate() {
+        let ring = &self.ring.0;
+        let mask = ring.one_lap - 1;
+        for (index, slot) in ring.slots.iter().enumerate() {
             if slot.stamp.load(Ordering::Relaxed) & mask == index + 1 {
                 // SAFETY: The slot holds a published value, and nothing else
                 // reaches the ring any more.

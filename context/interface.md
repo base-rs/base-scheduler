@@ -253,21 +253,25 @@ Dropping an ordinary clock wait releases its registration. Reusable timer waits 
 
 ## Bounded queues
 
-[`queue(length_limit)`](https://github.com/base-rs/base-scheduler/blob/main/src/queue.rs) returns a `QueueSender<T>` and a `QueueReceiver<T>`, which carry values from any number of tasks to one, on any threads, holding at most `length_limit` of them. It allocates the ring once; sending, receiving, waiting and waking allocate nothing, and a value moves through without its payload being copied. It panics on a length of zero, or one too large to number the ring's positions. The [design](../design/queue.md) records the protocol and its measurements.
+[`bounded_queue(length_limit)`](https://github.com/base-rs/base-scheduler/blob/main/src/queue.rs) returns a `QueueSender<T>` and a `QueueReceiver<T>`, which carry values from any number of tasks to one, on any threads, holding at most `length_limit` of them. It allocates the ring once; sending, receiving, waiting and waking allocate nothing, and a value moves through without its payload being copied. It panics on a length of zero, or one too large to number the ring's positions. The [design](../design/queue.md) records the protocol and its measurements.
 
 | Method | Arguments → result | Semantics |
 | --- | --- | --- |
-| `QueueSender::try_send` | `(value) → Result<(), QueueTrySendError<T>>` synchronously | Queue the value at once, or return it as `Full` or, once the receiver is gone, `Closed`. Spends no budget. |
-| `send` | `(value, C) → Result<(), QueueSendError<T>>` | Wait for room, oldest waiting send first, and queue the value. Returns it as `Closed` once the receiver is gone, or `Cancelled`; a pre-cancelled send queues nothing even with room. Spends one budget unit when it finds room, and gives it back when it waits. Dropping a waiting send drops its value, and passes on room it was woken for. |
+| `QueueSender::try_send` | `(value) → Result<(), QueueTrySendError<T>>` synchronously | Queue the value at once, or return it as `Full` or, once the receiver is gone, `Closed`. |
+| `send` | `(value, C) → Result<(), QueueSendError<T>>` | Wait for room, oldest waiting send first, and queue the value. Returns it as `Closed` once the receiver is gone, or `Cancelled`; a pre-cancelled send queues nothing even with room. Dropping a waiting send drops its value, and passes on room it was woken for. |
 | `is_closed`, `closed` | `() → bool` / `() → ()` asynchronously | Whether, or once, the receiver is gone. |
 | `clone` | `() → QueueSender<T>` | Another sender. The queue ends once every sender is dropped. `QueueSender` is `Send + Sync` for `T: Send`. |
-| `QueueReceiver::try_receive` | `(count_limit, into: FnMut(T)) → usize` synchronously | Move up to `count_limit` ready values into `into`, in order, returning how many. Spends no budget. |
-| `poll_receive` | `(&mut Context, count_limit, into) → Poll<usize>` | As `try_receive`, waiting when nothing is ready; `Ready(0)` once every sender is gone and nothing remains, or at once for a limit of 0. A batch spends one budget unit. A waiting receiver is woken once, by the first value or the last sender's drop. |
-| `receive` | `(count_limit, into, C) → Result<usize, Cancelled>` | `poll_receive` as a future. Pre-cancelled, it takes nothing; once waiting, values ready when it is polled win over cancellation. |
+| `QueueReceiver::try_receive` | `(count_limit, into: FnMut(T)) → usize` synchronously | Move up to `count_limit` ready values into `into`, in order, returning how many. |
+| `poll_receive` | `(&mut Context, count_limit, into) → Poll<usize>` | As `try_receive`, waiting when nothing is ready; `Ready(0)` once every sender is gone and nothing remains, or at once for a limit of 0. A waiting receiver is woken once, by the first value or the last sender's drop. |
+| `receive` | `(count_limit, into, C) → Result<usize, Cancelled>` | `poll_receive` as a future. Pre-cancelled, it takes nothing; once waiting, values ready when it is polled win over cancellation, unless that poll gives way to the budget. |
 | `ready_values` | `() → impl Iterator<Item = &T>` | Lend the values ready now, which stay ready until this receiver takes them. |
 | `is_closed` | `() → bool` | Whether every sender is gone; values may remain. |
 
-`QueueTrySendError` and `QueueSendError` return the value through `into_inner`, and format without `T: Debug`. Dropping the receiver drops the values queued, on its thread, and fails waiting and later sends. `QueueReceiver` is `Send` for `T: Send`, and `Sync` only for `T: Sync`, since it lends values.
+`QueueTrySendError` and `QueueSendError` return the value through `into_inner`, and format without `T: Debug`. Dropping the receiver drops the values queued, on its thread, and fails waiting and later sends; a send racing the drop may return `Ok`, its value dropped with the queue when the last sender goes. `QueueReceiver` is `Send` for `T: Send`, and `Sync` only for `T: Sync`, since it lends values.
+
+The [cooperative budget](#cooperative-budget) is spent asymmetrically: a receive spends one unit per batch, however many values it takes, and a send one per value, only when it finds room at once. A send that waits gives its unit back, and once woken and queued spends none; the `try_` forms spend nothing.
+
+A hand-off across workers waits for the receiver's worker to admit its wake. On Native, a send from another worker wakes the receiving task into the inbox of the worker it last ran on, which that worker admits only at a batch boundary; the timer checks within a batch admit it only while the monitor has marked the worker stuck. So a hand-off can wait up to a whole batch of the receiving worker's other tasks. This latency is shared with the timer and batch work being studied for 0.10.2.
 
 ## Cooperative budget
 

@@ -7,10 +7,12 @@
 // queue from within a wake.
 
 use super::shared::race::{self, Point};
-use super::shared::{PARKED, WAKING};
-use crate::{Cancellation, QueueReceiver, QueueSendError, QueueSender, queue};
+use super::shared::{PARKED, WAKE_AGAIN, WAKING};
+use crate::{
+    Cancellation, QueueReceiver, QueueSendError, QueueSender, QueueTrySendError, bounded_queue,
+};
 use std::future::Future;
-use std::pin::pin;
+use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
@@ -129,7 +131,7 @@ fn shared<T>(receiver: QueueReceiver<T>) -> Shared<T> {
 
 #[test]
 fn a_send_that_finds_its_position_taken_looks_again() {
-    let (sender, mut receiver) = queue(4);
+    let (sender, mut receiver) = bounded_queue(4);
     let other = sender.clone();
     // Another sender publishes at the tail this send read, before it reads the
     // slot's stamp.
@@ -140,7 +142,7 @@ fn a_send_that_finds_its_position_taken_looks_again() {
 
 #[test]
 fn a_send_that_loses_its_claim_takes_the_next_position() {
-    let (sender, mut receiver) = queue(4);
+    let (sender, mut receiver) = bounded_queue(4);
     let other = sender.clone();
     race::on(Point::Claim, move || other.try_send(1).unwrap());
     sender.try_send(2).unwrap();
@@ -149,7 +151,7 @@ fn a_send_that_loses_its_claim_takes_the_next_position() {
 
 #[test]
 fn a_value_published_as_the_receiver_parks_is_found_on_its_second_look() {
-    let (sender, mut receiver) = queue(4);
+    let (sender, mut receiver) = bounded_queue(4);
     let hooks = Hooks::new();
     race::on(Point::Parked, move || sender.try_send(5).unwrap());
     let mut values = Vec::new();
@@ -164,8 +166,8 @@ fn a_value_published_as_the_receiver_parks_is_found_on_its_second_look() {
 }
 
 #[test]
-fn a_receiver_that_parks_again_while_it_is_woken_is_woken_again() {
-    let (sender, receiver) = queue(4);
+fn a_receiver_that_parks_again_while_it_is_woken_stays_parked() {
+    let (sender, receiver) = bounded_queue(4);
     let hooks = Hooks::new();
     let waker = hooks.waker();
     let receiver = shared(receiver);
@@ -196,8 +198,15 @@ fn a_receiver_that_parks_again_while_it_is_woken_is_woken_again() {
         assert_eq!(state(receiver) & (PARKED | WAKING), PARKED | WAKING);
     });
     sender.try_send(1).unwrap();
-    // The sender woke it again, as its first wake may have come before the
-    // second park.
+    // The value it published was there for the second park's look, so it
+    // left the receiver parked.
+    assert_eq!(hooks.wakes(), 1);
+    assert_eq!(
+        state(receiver.lock().unwrap().as_ref().unwrap()) & (PARKED | WAKING),
+        PARKED
+    );
+    // The next value wakes it.
+    sender.try_send(2).unwrap();
     assert_eq!(hooks.wakes(), 2);
     assert_eq!(
         state(receiver.lock().unwrap().as_ref().unwrap()) & (PARKED | WAKING),
@@ -207,8 +216,55 @@ fn a_receiver_that_parks_again_while_it_is_woken_is_woken_again() {
 }
 
 #[test]
+fn a_send_left_to_the_waking_sender_wakes_the_receiver_again() {
+    let (sender, receiver) = bounded_queue(4);
+    let other = sender.clone();
+    let hooks = Hooks::new();
+    let waker = hooks.waker();
+    let receiver = shared(receiver);
+    let mut values = Vec::new();
+    assert!(
+        poll_receive(
+            receiver.lock().unwrap().as_mut().unwrap(),
+            &waker,
+            &mut values
+        )
+        .is_pending()
+    );
+    // Its wake polls it at once, and it parks again; then another sender
+    // publishes, finds it parked and the first sender waking it, and leaves
+    // the wake to that sender.
+    let polled = Arc::clone(&receiver);
+    let again = waker.clone();
+    let hooked = Arc::clone(&hooks);
+    hooks.on_wake(move || {
+        if hooked.wakes() != 1 {
+            return;
+        }
+        let mut values = Vec::new();
+        let mut receiver = polled.lock().unwrap();
+        let receiver = receiver.as_mut().unwrap();
+        assert_eq!(poll_receive(receiver, &again, &mut values), Poll::Ready(1));
+        assert!(poll_receive(receiver, &again, &mut values).is_pending());
+        other.try_send(2).unwrap();
+        assert_eq!(
+            state(receiver) & (PARKED | WAKING | WAKE_AGAIN),
+            PARKED | WAKING | WAKE_AGAIN
+        );
+    });
+    sender.try_send(1).unwrap();
+    assert_eq!(hooks.wakes(), 2);
+    let mut receiver = receiver.lock().unwrap();
+    let receiver = receiver.as_mut().unwrap();
+    assert_eq!(state(receiver) & (PARKED | WAKING | WAKE_AGAIN), 0);
+    assert_eq!(poll_receive(receiver, &waker, &mut values), Poll::Ready(1));
+    assert_eq!(values, [2]);
+    hooks.clear();
+}
+
+#[test]
 fn a_receiver_polled_by_another_task_while_it_is_woken_wakes_that_task() {
-    let (sender, receiver) = queue(4);
+    let (sender, receiver) = bounded_queue(4);
     let first = Hooks::new();
     let second = Hooks::new();
     let receiver = shared(receiver);
@@ -247,7 +303,7 @@ fn a_receiver_polled_by_another_task_while_it_is_woken_wakes_that_task() {
 
 #[test]
 fn a_receiver_dropped_while_it_is_woken_leaves_the_waker_to_the_ring() {
-    let (sender, receiver) = queue(4);
+    let (sender, receiver) = bounded_queue(4);
     let hooks = Hooks::new();
     let receiver = shared(receiver);
     let mut values = Vec::new();
@@ -283,7 +339,7 @@ impl Drop for Counted {
 #[test]
 fn a_value_sent_as_the_receiver_goes_is_dropped_with_the_ring() {
     let drops = Arc::new(AtomicUsize::new(0));
-    let (sender, receiver) = queue(2);
+    let (sender, receiver) = bounded_queue(2);
     // The receiver goes after the send checked for it, and before it claims.
     let mut receiver = Some(receiver);
     let dropped = Mutex::new(receiver.take());
@@ -295,6 +351,27 @@ fn a_value_sent_as_the_receiver_goes_is_dropped_with_the_ring() {
     assert_eq!(drops.load(Ordering::SeqCst), 1);
 }
 
+#[test]
+fn a_dropping_receiver_makes_no_room_for_a_send_racing_it() {
+    let drops = Arc::new(AtomicUsize::new(0));
+    let (sender, receiver) = bounded_queue(2);
+    for _ in 0..2 {
+        sender.try_send(Counted(Arc::clone(&drops))).unwrap();
+    }
+    // The receiver goes, dropping what is queued, after the send checked for
+    // it and before it reads the tail's stamp: the slots it emptied are a lap
+    // behind, still full to senders.
+    let dropped = Mutex::new(Some(receiver));
+    race::on(Point::Stamp, move || drop(dropped.lock().unwrap().take()));
+    assert!(matches!(
+        sender.try_send(Counted(Arc::clone(&drops))),
+        Err(QueueTrySendError::Full(_))
+    ));
+    // Nothing stays in the ring.
+    assert_eq!(drops.load(Ordering::SeqCst), 3);
+    assert!(sender.is_closed());
+}
+
 // Poll a send once through `waker`.
 fn poll_send<F: Future>(send: std::pin::Pin<&mut F>, waker: &Waker) -> Poll<F::Output> {
     send.poll(&mut Context::from_waker(waker))
@@ -302,7 +379,7 @@ fn poll_send<F: Future>(send: std::pin::Pin<&mut F>, waker: &Waker) -> Poll<F::O
 
 #[test]
 fn a_send_notified_while_it_clones_a_new_waker_takes_the_room() {
-    let (sender, receiver) = queue(1);
+    let (sender, receiver) = bounded_queue(1);
     sender.try_send(0).unwrap();
     let receiver = shared(receiver);
     let first = Hooks::new();
@@ -328,7 +405,7 @@ fn a_send_notified_while_it_clones_a_new_waker_takes_the_room() {
 
 #[test]
 fn a_send_whose_receiver_goes_as_it_lists_itself_returns_its_value() {
-    let (sender, receiver) = queue(1);
+    let (sender, receiver) = bounded_queue(1);
     sender.try_send(0).unwrap();
     let hooks = Hooks::new();
     let mut receiver = Some(receiver);
@@ -345,7 +422,7 @@ fn a_send_whose_receiver_goes_as_it_lists_itself_returns_its_value() {
 
 #[test]
 fn a_send_that_finds_room_once_listed_takes_itself_off() {
-    let (sender, receiver) = queue(1);
+    let (sender, receiver) = bounded_queue(1);
     sender.try_send(0).unwrap();
     let hooks = Hooks::new();
     let receiver = shared(receiver);
@@ -366,8 +443,8 @@ fn a_send_that_finds_room_once_listed_takes_itself_off() {
 }
 
 #[test]
-fn a_send_notified_after_listing_itself_spends_the_notification_on_its_value() {
-    let (sender, receiver) = queue(1);
+fn a_send_notified_after_listing_itself_passes_the_notification_on() {
+    let (sender, receiver) = bounded_queue(1);
     sender.try_send(0).unwrap();
     let hooks = Hooks::new();
     let receiver = shared(receiver);
@@ -385,7 +462,8 @@ fn a_send_notified_after_listing_itself_spends_the_notification_on_its_value() {
         poll_send(send.as_mut(), &hooks.waker()),
         Poll::Ready(Ok(()))
     );
-    // Woken by the drain, needlessly.
+    // Woken by the drain, needlessly, and passing the notification on to
+    // nobody.
     assert_eq!(hooks.wakes(), 1);
     let mut receiver = receiver.lock().unwrap();
     let receiver = receiver.as_mut().unwrap();
@@ -394,8 +472,83 @@ fn a_send_notified_after_listing_itself_spends_the_notification_on_its_value() {
 }
 
 #[test]
+fn a_notification_spent_on_another_slot_wakes_the_send_behind() {
+    type Send = Pin<Box<dyn Future<Output = Result<(), QueueSendError<u32>>> + std::marker::Send>>;
+    let (sender, receiver) = bounded_queue::<u32>(2);
+    let sender: &'static QueueSender<u32> = Box::leak(Box::new(sender));
+    let never: &'static Cancellation = Box::leak(Box::new(Cancellation::never()));
+    let receiver_hooks = Hooks::new();
+    let mut receiver = receiver;
+    let mut values = Vec::new();
+    // Store the receiver's waker, so that a hook can run on a send's wake.
+    assert!(poll_receive(&mut receiver, &receiver_hooks.waker(), &mut values).is_pending());
+    sender.try_send(0).unwrap();
+    sender.try_send(1).unwrap();
+    let receiver = shared(receiver);
+    let first = Hooks::new();
+    let second = Hooks::new();
+    let behind: Arc<Mutex<Send>> = Arc::new(Mutex::new(Box::pin(sender.send(20, never))));
+    // The first send has found the queue full; before it lists itself, a
+    // drain frees slot 0 with nobody listed, and the receiver parks again.
+    let drained = Arc::clone(&receiver);
+    first.on_clone(move || {
+        let mut receiver = drained.lock().unwrap();
+        let receiver = receiver.as_mut().unwrap();
+        assert_eq!(receiver.try_receive(1, drop), 1);
+        receiver
+            .shared
+            .control()
+            .state
+            .fetch_or(PARKED, Ordering::SeqCst);
+    });
+    // Listed, it takes slot 0; before it takes itself off the list, the
+    // second send lists itself, and a drain frees slot 1, notifying the
+    // oldest wait, the first.
+    let polled = Arc::clone(&behind);
+    let waker = second.waker();
+    let drained = Arc::clone(&receiver);
+    let once = Arc::new(AtomicUsize::new(0));
+    receiver_hooks.on_wake(move || {
+        if once.fetch_add(1, Ordering::SeqCst) != 0 {
+            return;
+        }
+        let mut context = Context::from_waker(&waker);
+        assert!(
+            polled
+                .lock()
+                .unwrap()
+                .as_mut()
+                .poll(&mut context)
+                .is_pending()
+        );
+        let mut receiver = drained.lock().unwrap();
+        assert_eq!(receiver.as_mut().unwrap().try_receive(1, drop), 1);
+    });
+    let mut send: Send = Box::pin(sender.send(10, never));
+    assert!(matches!(
+        send.as_mut().poll(&mut Context::from_waker(&first.waker())),
+        Poll::Ready(Ok(()))
+    ));
+    assert_eq!(first.wakes(), 1);
+    // The first passed the notification for slot 1 on to the second, which
+    // takes it.
+    assert_eq!(second.wakes(), 1);
+    let waker = second.waker();
+    let mut context = Context::from_waker(&waker);
+    assert!(matches!(
+        behind.lock().unwrap().as_mut().poll(&mut context),
+        Poll::Ready(Ok(()))
+    ));
+    receiver_hooks.clear();
+    let mut receiver = receiver.lock().unwrap();
+    let receiver = receiver.as_mut().unwrap();
+    assert!(!receiver.shared.control().registry.is_room_awaited());
+    assert_eq!(received(receiver), [10, 20]);
+}
+
+#[test]
 fn a_notified_send_dropped_unsent_passes_the_room_on() {
-    let (sender, mut receiver) = queue(1);
+    let (sender, mut receiver) = bounded_queue(1);
     sender.try_send(0).unwrap();
     let first = Hooks::new();
     let second = Hooks::new();
@@ -419,7 +572,7 @@ fn a_notified_send_dropped_unsent_passes_the_room_on() {
 #[test]
 fn drains_and_closes_wake_more_waits_than_a_batch_holds() {
     const SENDS: usize = 40;
-    let (sender, mut receiver) = queue(SENDS);
+    let (sender, mut receiver) = bounded_queue(SENDS);
     for value in 0..SENDS {
         sender.try_send(value).unwrap();
     }
@@ -448,7 +601,7 @@ fn drains_and_closes_wake_more_waits_than_a_batch_holds() {
 
 #[test]
 fn a_waiting_send_polled_again_with_its_waker_stays_listed() {
-    let (sender, mut receiver) = queue(1);
+    let (sender, mut receiver) = bounded_queue(1);
     sender.try_send(0).unwrap();
     let hooks = Hooks::new();
     let waker = hooks.waker();
@@ -472,7 +625,7 @@ fn a_waiting_send_polled_again_with_its_waker_stays_listed() {
 
 #[test]
 fn a_parked_receiver_keeps_its_waker_across_parks() {
-    let (sender, mut receiver) = queue::<u32>(4);
+    let (sender, mut receiver) = bounded_queue::<u32>(4);
     let hooks = Hooks::new();
     let waker = hooks.waker();
     let mut values = Vec::new();
@@ -492,7 +645,7 @@ fn a_parked_receiver_keeps_its_waker_across_parks() {
 
 #[test]
 fn a_waker_that_panics_leaves_the_receiver_able_to_park() {
-    let (sender, mut receiver) = queue(4);
+    let (sender, mut receiver) = bounded_queue(4);
     let hooks = Hooks::new();
     let waker = hooks.waker();
     let mut values = Vec::new();
@@ -513,7 +666,7 @@ fn a_waker_that_panics_leaves_the_receiver_able_to_park() {
 
 #[test]
 fn hooks_run_only_at_their_point() {
-    let (sender, mut receiver) = queue(4);
+    let (sender, mut receiver) = bounded_queue(4);
     let other: QueueSender<u32> = sender.clone();
     race::on(Point::Parked, move || other.try_send(9).unwrap());
     // A send passes other points without running it.

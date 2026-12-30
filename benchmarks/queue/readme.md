@@ -1,6 +1,6 @@
 # Queue Benchmark
 
-Measures carrying `u64` messages through a bounded queue: `base_scheduler::queue` against Tokio's `mpsc::channel`, kanal's `bounded_async` and crossbeam's `bounded`, each through its own interface. Every thread runs one future on a minimal executor that parks the thread while the future waits, and counts the wakes that unpark it, so the figures are the queue's own and a thread wake's, without a scheduler's.
+Measures carrying `u64` messages through a bounded queue: `base_scheduler::bounded_queue` against Tokio's `mpsc::channel`, kanal's `bounded_async` and crossbeam's `bounded`, each through its own interface. Every thread runs one future on a minimal executor that parks the thread while the future waits, and counts the wakes that unpark it, so the figures are the queue's own and a thread wake's, without a scheduler's.
 
 ```bash
 cargo build --release -p base-scheduler-benchmark-queue

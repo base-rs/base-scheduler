@@ -5,66 +5,12 @@
 // the C++ memory model that Rust's atomics follow, for a few threads at a time.
 // Run with `RUSTFLAGS="--cfg loom" cargo test --release --lib queue::loom`.
 
-use super::sync::{Arc, AtomicUsize, Ordering};
-use crate::{Cancellation, QueueSendError, QueueTrySendError, queue};
-use loom::sync::Notify;
+use crate::sync::model::{block_on, model};
+use crate::sync::{Arc, AtomicUsize, Ordering};
+use crate::{Cancellation, QueueSendError, QueueTrySendError, bounded_queue};
 use loom::thread;
 use std::future::Future;
-use std::pin::pin;
-use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
-
-// Drive `future` on this loom thread. Unlike loom's own `block_on`, whose
-// waker's clones may carry another copy of its vtable, every waker it makes
-// shares one, so that `will_wake` holds for them as it does for a real
-// executor's.
-fn block_on<F: Future>(future: F) -> F::Output {
-    let mut future = pin!(future);
-    let notify = Arc::new(Notify::new());
-    // SAFETY: The raw waker owns a count of the `Arc`, as the vtable expects.
-    let waker = unsafe { Waker::from_raw(raw_waker(Arc::into_raw(notify.clone()))) };
-    let mut context = Context::from_waker(&waker);
-    loop {
-        if let Poll::Ready(output) = future.as_mut().poll(&mut context) {
-            return output;
-        }
-        notify.wait();
-    }
-}
-
-static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, wake, wake_by_ref, drop_waker);
-
-fn raw_waker(notify: *const Notify) -> RawWaker {
-    RawWaker::new(notify.cast(), &VTABLE)
-}
-
-unsafe fn clone(data: *const ()) -> RawWaker {
-    // SAFETY: `data` is a counted `Arc<Notify>`.
-    unsafe { Arc::increment_strong_count(data.cast::<Notify>()) };
-    raw_waker(data.cast())
-}
-
-unsafe fn wake(data: *const ()) {
-    // SAFETY: As for `clone`; this consumes the count.
-    unsafe { Arc::from_raw(data.cast::<Notify>()) }.notify();
-}
-
-unsafe fn wake_by_ref(data: *const ()) {
-    // SAFETY: As for `clone`.
-    unsafe { &*data.cast::<Notify>() }.notify();
-}
-
-unsafe fn drop_waker(data: *const ()) {
-    // SAFETY: As for `wake`.
-    drop(unsafe { Arc::from_raw(data.cast::<Notify>()) });
-}
-
-// Explore `body` with at most `preemptions` forced switches between threads
-// in each interleaving, bounding models of three threads to minutes.
-fn model(preemptions: usize, body: impl Fn() + Sync + Send + 'static) {
-    let mut builder = loom::model::Builder::new();
-    builder.preemption_bound = Some(preemptions);
-    builder.check(body);
-}
+use std::task::{Context, Waker};
 
 // Receive until the queue ends, returning the values in order.
 fn receive_all<T>(receiver: &mut crate::QueueReceiver<T>) -> Vec<T> {
@@ -83,7 +29,7 @@ fn receive_all<T>(receiver: &mut crate::QueueReceiver<T>) -> Vec<T> {
 #[test]
 fn a_parked_receiver_is_woken_by_a_send() {
     model(3, || {
-        let (sender, mut receiver) = queue(2);
+        let (sender, mut receiver) = bounded_queue(2);
         let producer = thread::spawn(move || {
             sender.try_send(1).unwrap();
             sender.try_send(2).unwrap();
@@ -96,7 +42,7 @@ fn a_parked_receiver_is_woken_by_a_send() {
 #[test]
 fn two_senders_race_for_slots() {
     model(2, || {
-        let (sender, mut receiver) = queue(2);
+        let (sender, mut receiver) = bounded_queue(2);
         let other = sender.clone();
         let first = thread::spawn(move || sender.try_send(1).unwrap());
         let second = thread::spawn(move || other.try_send(2).unwrap());
@@ -120,7 +66,7 @@ fn two_senders_race_for_slots() {
 #[test]
 fn a_sender_waits_for_room_and_is_woken_by_a_drain() {
     model(3, || {
-        let (sender, mut receiver) = queue(1);
+        let (sender, mut receiver) = bounded_queue(1);
         let producer = thread::spawn(move || {
             block_on(async {
                 for value in 0..3 {
@@ -136,7 +82,7 @@ fn a_sender_waits_for_room_and_is_woken_by_a_drain() {
 #[test]
 fn two_senders_wait_for_room() {
     model(2, || {
-        let (sender, mut receiver) = queue(1);
+        let (sender, mut receiver) = bounded_queue(1);
         let other = sender.clone();
         let first = thread::spawn(move || {
             block_on(sender.send(1, &Cancellation::never())).unwrap();
@@ -164,7 +110,7 @@ fn two_senders_wait_for_room() {
 #[test]
 fn the_last_sender_going_ends_a_parked_receive() {
     model(3, || {
-        let (sender, mut receiver) = queue::<i32>(1);
+        let (sender, mut receiver) = bounded_queue::<i32>(1);
         let producer = thread::spawn(move || drop(sender));
         assert_eq!(receive_all(&mut receiver), []);
         producer.join().unwrap();
@@ -174,7 +120,7 @@ fn the_last_sender_going_ends_a_parked_receive() {
 #[test]
 fn the_receiver_going_fails_a_waiting_send() {
     model(3, || {
-        let (sender, receiver) = queue(1);
+        let (sender, receiver) = bounded_queue(1);
         sender.try_send(0).unwrap();
         let consumer = thread::spawn(move || drop(receiver));
         let result = block_on(sender.send(1, &Cancellation::never()));
@@ -186,7 +132,7 @@ fn the_receiver_going_fails_a_waiting_send() {
 #[test]
 fn closed_wakes_once_the_receiver_goes() {
     model(3, || {
-        let (sender, receiver) = queue::<i32>(1);
+        let (sender, receiver) = bounded_queue::<i32>(1);
         let consumer = thread::spawn(move || drop(receiver));
         block_on(sender.closed());
         assert!(sender.is_closed());
@@ -207,7 +153,7 @@ impl Drop for Counted {
 fn values_racing_the_receivers_drop_are_dropped_once() {
     model(3, || {
         let drops = Arc::new(AtomicUsize::new(0));
-        let (sender, mut receiver) = queue(2);
+        let (sender, mut receiver) = bounded_queue(2);
         sender.try_send(Counted(drops.clone())).unwrap();
         let other = sender.clone();
         let racing = drops.clone();
@@ -228,7 +174,7 @@ fn a_send_racing_a_park_is_never_missed() {
     // The receiver parks through `poll_receive`, while a sender publishes; the
     // receiver is then woken, or finds the value on its second look.
     model(3, || {
-        let (sender, mut receiver) = queue(1);
+        let (sender, mut receiver) = bounded_queue(1);
         let woken = Arc::new(AtomicUsize::new(0));
         let waker = Waker::from(std::sync::Arc::new(Flag(woken.clone())));
         let producer = thread::spawn(move || sender.try_send(7).unwrap());
@@ -268,7 +214,7 @@ impl std::task::Wake for Flag {
 #[test]
 fn a_notified_send_dropped_unsent_passes_the_room_on() {
     model(2, || {
-        let (sender, mut receiver) = queue(1);
+        let (sender, mut receiver) = bounded_queue(1);
         sender.try_send(0).unwrap();
         let other = sender.clone();
         let woken = Arc::new(AtomicUsize::new(0));

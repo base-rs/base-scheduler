@@ -52,7 +52,7 @@ impl Channel for Base {
     type Receiver = WithCancellation<base_scheduler::QueueReceiver<u64>>;
 
     fn new(length: usize) -> (Self::Sender, Self::Receiver) {
-        let (sender, receiver) = base_scheduler::queue(length);
+        let (sender, receiver) = base_scheduler::bounded_queue(length);
         (
             WithCancellation::new(sender),
             WithCancellation::new(receiver),

@@ -2,13 +2,13 @@
 // Copyright, 2026, by Samuel Williams.
 
 use crate::support::{WakeCounter, poll};
-use base_scheduler::{Cancellation, SharedBuffer, queue};
+use base_scheduler::{Cancellation, SharedBuffer, bounded_queue};
 use std::pin::pin;
 use std::task::Context;
 
 #[test]
 fn sending_receiving_parking_waking_and_waiting_do_not_allocate() {
-    let (sender, mut receiver) = queue(4);
+    let (sender, mut receiver) = bounded_queue(4);
     let other = sender.clone();
     let payload = SharedBuffer::from(vec![1u8; 4096]);
     let (_, waker) = WakeCounter::waker();
