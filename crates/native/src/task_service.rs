@@ -140,7 +140,7 @@ impl Drop for TaskRegistration {
 
 impl Shared {
     pub(crate) fn new(
-        queues: &[[Worker<Runnable>; 2]],
+        queues: &[crate::worker::Queues],
         timer_capacity: usize,
         rescue: bool,
     ) -> Self {

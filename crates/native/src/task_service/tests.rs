@@ -124,7 +124,7 @@ fn scope_panics_on_a_worker() {
 }
 
 // Keep workers at their admission boundary so stealing cannot obscure initial placement.
-fn queued_service(workers: usize) -> (TaskService, Vec<[Worker<Runnable>; 2]>) {
+fn queued_service(workers: usize) -> (TaskService, Vec<crate::worker::Queues>) {
     let queues = (0..workers)
         .map(|_| std::array::from_fn(|_| Worker::new_fifo()))
         .collect::<Vec<_>>();
