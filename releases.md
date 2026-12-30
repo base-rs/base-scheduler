@@ -1,6 +1,6 @@
 # Releases
 
-## Unreleased
+## v0.10.0
 
 **Breaking changes**
 
@@ -12,6 +12,30 @@
 - on Windows, after a read shutdown, a vectored or flagged stream read (`read_vectored`, `try_read_vectored`, `read_vectored_with_flags`, `read_into_with_flags` or `read_owned_vectored`) returns `Ok(0)`, the end of the stream, and `NativeSocket::try_recvmsg` returns zero bytes with `closed` set, on stream sockets too, where both failed with an `ErrorKind::BrokenPipe` error carrying `WSAESHUTDOWN`; a caller that matched that error sees the end of the stream or a closed result instead. ([#220](https://github.com/base-rs/base-scheduler/pull/220), [#222](https://github.com/base-rs/base-scheduler/pull/222))
 - `base-scheduler-conformance`'s `socket_packet_io_tests!` runs nine more cases, so the scheduler its runner passes now also needs `SocketOpen`, `SocketBind`, `SocketClose`, `SocketConnect` and `SocketShutdown`, where 0.9.2's needed only `SocketPacketReading`, `SocketPacketWriting` and `SocketLocalAddress`; implement them, or call the cases needed individually rather than through the macro. Those cases and two new ones in `socket_tests!` also check behavior that a scheduler passing 0.9.2's cases may fail. ([#220](https://github.com/base-rs/base-scheduler/pull/220), [#222](https://github.com/base-rs/base-scheduler/pull/222), [#223](https://github.com/base-rs/base-scheduler/pull/223), [#226](https://github.com/base-rs/base-scheduler/pull/226))
 - an operation that can complete at once may now return `Pending`, having woken its task, once 128 operations have completed at once in the same poll of a Native task or of `NativeScheduler::block_on`'s root, or, on the Tokio adapter, once the task's Tokio budget is spent, which its operations now spend even when they complete without waiting; so code that polls such an operation once and expects it to complete, as with `now_or_never` or `poll_once`, can see it pending and must poll it again. ([#228](https://github.com/base-rs/base-scheduler/pull/228))
+
+**Changes**
+
+- Reserve 16,384 timers per Native worker by default (1.75 MiB) rather than 1,024, and report the reservation with `NativeScheduler::timer_capacity`, so that a server whose connections share one worker no longer runs out of timers at 1,024. ([#231](https://github.com/base-rs/base-scheduler/pull/231))
+- List 0.10.0's breaking changes against 0.9.2, correcting the conformance runner's requirements and adding the cooperative budget's. ([#230](https://github.com/base-rs/base-scheduler/pull/230))
+- Make a task give way after 128 operations that complete without waiting, so its worker's timers, driver and other tasks still run. ([#228](https://github.com/base-rs/base-scheduler/pull/228))
+- Wake the reads waiting on a socket on Windows when the scheduler shuts its reads down. ([#229](https://github.com/base-rs/base-scheduler/pull/229))
+- Make the conformance refusal cases' closed port with the scheduler's own sockets rather than the standard library's. ([#226](https://github.com/base-rs/base-scheduler/pull/226))
+- Expect exit notification in the process tests only where the code uses it, as the selector's process-wait tests already do, so that the Tokio adapter's tests build for Android without an unused import and no test expects a notification or registration that cannot happen there. ([#221](https://github.com/base-rs/base-scheduler/pull/221))
+- Park a Tokio write that would block after a socket error on Linux and Android instead of retrying it at a full core. ([#225](https://github.com/base-rs/base-scheduler/pull/225))
+- Keep io_uring's owned socket operations from retrying at every poll while the socket's error queue holds a message. ([#224](https://github.com/base-rs/base-scheduler/pull/224))
+- Add exclusive task placement to Native, which keeps each task on its worker while still rescuing a stuck worker's timers. ([#218](https://github.com/base-rs/base-scheduler/pull/218))
+- Fail a pending datagram read on Tokio with the socket's error when the peer's port is closed. ([#223](https://github.com/base-rs/base-scheduler/pull/223))
+- End the stream for stream reads after a read shutdown on Windows. ([#222](https://github.com/base-rs/base-scheduler/pull/222))
+- Complete packet reads as closed after a read shutdown on every backend. ([#220](https://github.com/base-rs/base-scheduler/pull/220))
+- Zero the kqueue process-exit event before setting its fields, so that both process waits build for FreeBSD, whose `kevent` has an `ext` field that macOS's lacks. ([#219](https://github.com/base-rs/base-scheduler/pull/219))
+- Test that a timer pass which publishes a deadline the stall monitor's plan does not cover wakes the monitor, so that covering it no longer depends on timing. ([#213](https://github.com/base-rs/base-scheduler/pull/213))
+- Add packet batch handles and receive coalescing to the Tokio adapter. ([#217](https://github.com/base-rs/base-scheduler/pull/217))
+- Correct io_uring's comment on `fetch_update` to name Rust 1.88, the supported toolchain, rather than 1.85. ([#214](https://github.com/base-rs/base-scheduler/pull/214))
+- Check that the closed-queue timer test wakes the stall monitor, make the raised-deadline monitor test take the branch its comment describes, and test that readable publications keep end of stream and urgent data sticky. ([#216](https://github.com/base-rs/base-scheduler/pull/216))
+- Test that an edge arriving during another operation's would-block on the same writable direction still reaches both, through the publication the driver makes, so that skipping repeated writable edges cannot leave a writer asleep. ([#215](https://github.com/base-rs/base-scheduler/pull/215))
+- Send and receive many datagrams per system call through packet batch readers and writers, with UDP segmentation and opt-in receive coalescing on Linux. ([#212](https://github.com/base-rs/base-scheduler/pull/212))
+- Wait for a process on the blocking pool when a seccomp filter refuses `pidfd_open`, whatever error it refuses with. ([#211](https://github.com/base-rs/base-scheduler/pull/211))
+- Say in base-scheduler-native's documentation which system calls a seccomp filter must allow on Linux, and what refusing each costs. ([#210](https://github.com/base-rs/base-scheduler/pull/210))
 
 ## v0.9.2
 
