@@ -74,7 +74,7 @@ enum Step {
     Suspect,
     /// A one-shot poll for `POLLOUT`.
     Poll,
-    /// A multishot poll for `POLLOUT` that has made no report yet. A first report without `POLLOUT` or `POLLHUP` is the readiness that the send just found, which it skips.
+    /// A multishot poll for `POLLOUT` that has made no report yet. A first report without `POLLOUT` or `POLLHUP` is the socket's readiness at the arm, ordinarily what the send just found, which it skips; see the design notes for an error that arrives in between.
     Armed,
     /// A multishot poll after its first report. Its next report is a wakeup of the socket, which stops it so that the write sends again.
     Watching,
