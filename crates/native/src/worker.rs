@@ -11,6 +11,9 @@ use std::sync::{Arc, OnceLock, Weak};
 use std::thread::{self, Thread};
 use std::{task::Waker, time::Duration};
 
+/// A worker's local queues: the two generations of its ready queue, then its urgent queue (`LocalWorker::urgent`).
+pub(crate) type Queues = [Worker<Runnable>; 3];
+
 /// How a stuck worker was observed. Release builds record every mark as `Poll`; test and diagnostic builds classify it: a worker in idle code that is no longer sleeping is `LeavingIdle`, and any other starts `Unclassified` until the monitor's next pass tells a `Batch` that completed a task poll from a `Poll` that did not.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Stuck {
@@ -61,7 +64,7 @@ pub(crate) struct WorkerState {
     // Rescues of this worker while its mark is unclassified, counted under the class the monitor later assigns.
     #[cfg(any(test, feature = "diagnostics"))]
     pub(crate) unclassified_rescues: AtomicUsize,
-    stealers: [Stealer<Runnable>; 2],
+    stealers: [Stealer<Runnable>; 3],
     sleeping: CachePadded<AtomicBool>,
     // Whether this worker's selector worker is affine (`design/selector-affinity.md`): other workers take from its local queues only once it stops reaching turn boundaries. Set when it enters its driver.
     pub(crate) affine: AtomicBool,
@@ -71,7 +74,7 @@ pub(crate) struct WorkerState {
 
 impl WorkerState {
     pub(crate) fn new(
-        stealers: [Stealer<Runnable>; 2],
+        stealers: [Stealer<Runnable>; 3],
         timer_capacity: usize,
         epoch: std::time::Instant,
     ) -> Self {
@@ -168,38 +171,70 @@ impl WorkerState {
 struct LocalWorker {
     identifier: usize,
     scheduler: Weak<Shared>,
-    // The ready queue, which wakes, steals and incoming batches fill, and the batch being run. Freezing a batch flips which queue is which rather than swapping them, so the worker loop holds its context borrowed, shared with wakes, for its whole life, rather than reaching it through the thread-local at every task.
-    queues: [Worker<Runnable>; 2],
-    // Whether the ready queue is `queues[1]`.
-    flipped: Cell<bool>,
+    // The ready queue, which wakes, steals and incoming batches fill (`urgent` takes the incoming ones while the monitor has marked this worker stuck), and the batch being run; then the urgent queue (`urgent`). Freezing a batch flips which of the first two is which rather than swapping them, so the worker loop holds its context borrowed, shared with wakes, for its whole life, rather than reaching it through the thread-local at every task.
+    queues: Queues,
+    // The queue that this worker's wakes fill: the ready queue, or `urgent` while its own timer pass fires its wakers (`expire`), so that `schedule` needs no check of its own for them.
+    ready: Cell<Queue>,
+    // The published deadline that the last check within a batch compared, and its instant (`worker_timers::may_be_due`).
+    deadline: Cell<(u64, Option<std::time::Instant>)>,
 }
 
 impl LocalWorker {
-    fn new(identifier: usize, scheduler: Weak<Shared>, queues: [Worker<Runnable>; 2]) -> Self {
+    fn new(identifier: usize, scheduler: Weak<Shared>, queues: Queues) -> Self {
         Self {
             identifier,
             scheduler,
             queues,
-            flipped: Cell::new(false),
+            ready: Cell::new(Queue::First),
+            deadline: Cell::new((crate::worker_timers::NO_DEADLINE, None)),
         }
     }
 
-    // The queue that wakes, steals and incoming batches fill, which the next batch runs.
+    // The queue that wakes, steals and incoming batches fill, which the next batch runs; `urgent` during this worker's own timer pass.
     fn ready(&self) -> &Worker<Runnable> {
-        &self.queues[usize::from(self.flipped.get())]
+        &self.queues[self.ready.get() as usize]
     }
 
-    // The batch being run.
+    // The batch being run, outside a timer pass.
     fn current(&self) -> &Worker<Runnable> {
-        &self.queues[usize::from(!self.flipped.get())]
+        debug_assert!(
+            self.ready.get() != Queue::Urgent,
+            "the batch is read outside the worker's own timer pass"
+        );
+        &self.queues[usize::from(self.ready.get() == Queue::First)]
+    }
+
+    // The tasks this worker's own timer passes wake, which it polls before the rest of its ready tasks: at a batch's start for the pass at its boundary, and at once for a pass within it. Other workers take from it as from the others, so that a task it holds still moves when the one before it blocks.
+    fn urgent(&self) -> &Worker<Runnable> {
+        &self.queues[2]
     }
 
     // Freezes the ready queue as the batch to run, leaving the emptied batch to fill, and says whether the batch holds any task. The batch queue is empty: fresh, or run until empty.
     fn freeze(&self) -> bool {
         debug_assert!(self.current().is_empty(), "a batch runs until it is empty");
-        self.flipped.set(!self.flipped.get());
+        self.ready.set(if self.ready.get() == Queue::First {
+            Queue::Second
+        } else {
+            Queue::First
+        });
         !self.current().is_empty()
     }
+
+    // This worker's own timer pass: fire its due timers, keeping the tasks they wake on this worker in `urgent`.
+    #[inline(always)]
+    fn expire(&self, shared: &Arc<Shared>, expired: &mut Vec<Waker>) {
+        let ready = self.ready.replace(Queue::Urgent);
+        crate::worker_timers::expire(shared, self.identifier, expired, false);
+        self.ready.set(ready);
+    }
+}
+
+// An index into a worker's `Queues`, whose range the compiler knows, so that indexing by it needs no bounds check.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Queue {
+    First = 0,
+    Second = 1,
+    Urgent = 2,
 }
 
 /// On worker `worker`'s own thread, as it enters its idle path: store it asleep, so that the first task it keeps after has the monitor watch it again (`wake_for_local`).
@@ -255,6 +290,7 @@ pub(crate) fn schedule(shared: &Arc<Shared>, runnable: Runnable) {
                     || (!exclusive && shared.workers[preferred].stuck().is_some()))
             {
                 preferred = worker.identifier;
+                // During its own timer pass, `urgent`: this worker polls the task before any other, unless an idle worker takes it first.
                 worker.ready().push(runnable);
                 return None;
             }
@@ -325,9 +361,18 @@ fn unstuck(shared: &Shared, preferred: usize) -> usize {
 fn search(shared: &Shared, local: &LocalWorker, iteration: usize) -> Steal<Runnable> {
     let incoming = &shared.workers[local.identifier].incoming;
     let mut retry = false;
-    // Admit external wakes at each batch boundary, even while local tasks keep waking themselves.
+    // Admit external wakes at each batch boundary, even while local tasks keep waking themselves. While the monitor has marked this worker stuck, they include the timers it rescued for this worker when no other could take them, which run first, as a pass within a batch would run them.
     if !incoming.is_empty() {
-        let _ = take_stolen(incoming.steal_batch(local.ready()), &mut retry);
+        let into = if shared.workers[local.identifier].stuck().is_some() {
+            local.urgent()
+        } else {
+            local.ready()
+        };
+        let _ = take_stolen(incoming.steal_batch(into), &mut retry);
+    }
+    // The tasks the boundary's timer pass woke start the batch.
+    if let Some(runnable) = local.urgent().pop() {
+        return Steal::Success(runnable);
     }
     if let Some(runnable) = local.ready().pop() {
         return Steal::Success(runnable);
@@ -349,10 +394,14 @@ fn search(shared: &Shared, local: &LocalWorker, iteration: usize) -> Steal<Runna
             continue;
         }
         let worker = &shared.workers[victim];
-        // Both generations remain stealable while their owner flips their roles, unless the owner is affine and not marked stuck.
+        // Both generations remain stealable while their owner flips their roles, and so does its urgent queue, which is taken first, unless the owner is affine and not marked stuck.
         let affine =
             any_affine && worker.affine.load(Ordering::Relaxed) && worker.stuck().is_none();
-        for stealer in worker.stealers.iter().filter(|_| !affine) {
+        for (queue, stealer) in worker.stealers.iter().enumerate().rev().filter(|_| !affine) {
+            // A steal pins crossbeam's epoch before it finds a queue empty, and the urgent queue almost always is: looking first costs two loads and a fence, as the steal's own check does, but no pin.
+            if queue == Queue::Urgent as usize && stealer.is_empty() {
+                continue;
+            }
             if let Some(runnable) =
                 take_stolen(stealer.steal_batch_and_pop(local.ready()), &mut retry)
             {
@@ -442,14 +491,14 @@ fn drive(
     }
 }
 
-pub(crate) fn run(shared: Arc<Shared>, identifier: usize, queues: [Worker<Runnable>; 2]) {
+pub(crate) fn run(shared: Arc<Shared>, identifier: usize, queues: Queues) {
     run_loop(shared, identifier, queues, None);
 }
 
 pub(crate) fn run_driven<D: base_scheduler_selector::SelectorDriver>(
     shared: Arc<Shared>,
     identifier: usize,
-    queues: [Worker<Runnable>; 2],
+    queues: Queues,
     driver: D,
 ) {
     use base_scheduler_selector::SelectorWorker;
@@ -470,7 +519,7 @@ pub(crate) fn run_driven<D: base_scheduler_selector::SelectorDriver>(
 fn run_loop(
     shared: Arc<Shared>,
     identifier: usize,
-    queues: [Worker<Runnable>; 2],
+    queues: Queues,
     driver: Option<&mut dyn base_scheduler_selector::SelectorWorker>,
 ) {
     // The kernel ends a timed wait up to the thread's timer slack late, 50 µs by default, to coalesce wakes; a timerfd had none. With one nanosecond a wait still ends up to about 0.1% of its length late (0.5% for a thread with a positive nice value), which exceeds the old 50 µs only beyond about 50 ms. Threads and processes the worker starts inherit it. A refusal, as from a seccomp filter, leaves the default slack, so its result is ignored. Android keeps its own, which its platform rewrites per thread on every app state change, for power (AOSP `libprocessgroup/profiles/task_profiles.json`).
@@ -512,9 +561,9 @@ fn work(
     loop {
         iteration = iteration.wrapping_add(1);
         worker.beat();
-        crate::worker_timers::expire(shared, identifier, &mut expired, false);
+        local.expire(shared, &mut expired);
         if shared.finished() {
-            // Closure may have followed the open timer pass above. Notify local waiters before retiring this worker, even when no task futures remain.
+            // Closure may have followed the open timer pass above. Notify local waiters before retiring this worker, even when no task futures remain. The tasks this wakes may go to the ready queue: the shutdown drain runs every queue.
             crate::worker_timers::expire(shared, identifier, &mut expired, false);
             if let Some(active) = driver.as_mut() {
                 active.close();
@@ -559,39 +608,103 @@ fn work(
         if needs_turn {
             drive(&mut driver, Some(Duration::ZERO));
         }
-        run_ready_batch(shared, local, runnable);
+        run_ready_batch(shared, local, runnable, &mut expired);
         needs_turn = true;
     }
 }
 
+/// Task polls between a worker's timer checks within a batch. A batch runs every task that was ready at its start, so on a worker with many ready tasks its boundary, and the timer pass there, come once per round of them; a check every this many polls bounds how late a due timer's task that this worker last polled runs to this many polls of other tasks, however long those take (`design/stall-rescue.md`).
+pub(crate) const TIMER_INTERVAL: usize = 16;
+// `run_ready_batch` counts down from one less.
+const _: () = assert!(TIMER_INTERVAL >= 2);
+
 #[inline(always)]
-fn run_ready_batch(shared: &Shared, local: &LocalWorker, first: Runnable) {
+fn run_ready_batch(
+    shared: &Arc<Shared>,
+    local: &LocalWorker,
+    first: Runnable,
+    expired: &mut Vec<Waker>,
+) {
     // Freeze the batch. Wakes during task polling go into the now-empty next queue.
     let identifier = local.identifier;
     if local.freeze() {
         wake_for_local(shared, identifier, usize::MAX);
     }
-    // The batch stays this queue until it is empty, so the flag is read once, not after every opaque task poll.
+    run_task(shared, identifier, first);
+    // The rest of the tasks the boundary's timer pass woke, if any, run before the batch.
+    if !local.urgent().is_empty() {
+        run_urgent(shared, local);
+    }
+    // The batch stays this queue until it is empty, so the index is read once, not after every opaque task poll.
     let batch = local.current();
-    let mut runnable = Some(first);
-    while let Some(task) = runnable {
-        task.metadata().worker.store(identifier, Ordering::Relaxed);
-        let scoped = task.metadata().scoped.clone();
-        // Contain task-machinery panics as well as the guarded future's panics.
-        crate::panic::contain(|| {
-            base_scheduler::budget::budget(|| task.run());
-        });
-        // The runnable has ended, so it can no longer reach a scoped future.
-        if let Some(scoped) = scoped {
-            scoped.release();
+    // The polls left before the next check; the first task counts towards the first interval.
+    let mut polls = TIMER_INTERVAL - 1;
+    while let Some(task) = batch.pop() {
+        run_task(shared, identifier, task);
+        polls -= 1;
+        if polls == 0 {
+            polls = TIMER_INTERVAL;
+            timer_pass_within_batch(shared, local, expired);
         }
-        #[cfg(any(test, feature = "diagnostics"))]
-        shared.workers[identifier]
-            .heartbeat
-            .polls
-            .fetch_add(1, Ordering::Relaxed);
-        shared.retire_runnable();
-        runnable = batch.pop();
+    }
+}
+
+#[inline(always)]
+fn run_task(shared: &Shared, identifier: usize, task: Runnable) {
+    task.metadata().worker.store(identifier, Ordering::Relaxed);
+    let scoped = task.metadata().scoped.clone();
+    // Contain task-machinery panics as well as the guarded future's panics.
+    crate::panic::contain(|| {
+        base_scheduler::budget::budget(|| task.run());
+    });
+    // The runnable has ended, so it can no longer reach a scoped future.
+    if let Some(scoped) = scoped {
+        scoped.release();
+    }
+    #[cfg(any(test, feature = "diagnostics"))]
+    shared.workers[identifier]
+        .heartbeat
+        .polls
+        .fetch_add(1, Ordering::Relaxed);
+    shared.retire_runnable();
+}
+
+// Poll the tasks this worker's own timer pass woke. A task they wake goes to the ready queue, as any other wake does.
+fn run_urgent(shared: &Shared, local: &LocalWorker) {
+    while let Some(task) = local.urgent().pop() {
+        run_task(shared, local.identifier, task);
+    }
+}
+
+/// Within a batch, fire this worker's due timers and poll the tasks they wake before the rest of the batch. While the monitor has marked the worker stuck, it may have fired them from another thread, into this worker's inbox when no other worker can take them (`schedule`); those, and any other remote wake waiting there, also run now.
+///
+/// The check inline costs the mark's load and two more while no deadline is published, and a clock read and a comparison of instants while one is (`worker_timers::may_be_due`).
+#[inline(always)]
+fn timer_pass_within_batch(shared: &Arc<Shared>, local: &LocalWorker, expired: &mut Vec<Waker>) {
+    let worker = &shared.workers[local.identifier];
+    if worker.stuck().is_none()
+        && !crate::worker_timers::may_be_due(shared, worker, &local.deadline)
+    {
+        return;
+    }
+    run_timer_pass_within_batch(shared, local, expired);
+}
+
+#[inline(never)]
+fn run_timer_pass_within_batch(
+    shared: &Arc<Shared>,
+    local: &LocalWorker,
+    expired: &mut Vec<Waker>,
+) {
+    let identifier = local.identifier;
+    local.expire(shared, expired);
+    let worker = &shared.workers[identifier];
+    if worker.stuck().is_some() && !worker.incoming.is_empty() {
+        // A steal that races another, and what it leaves, wait for the next pass or the boundary, which admits them into `urgent` too while the mark lasts.
+        let _ = worker.incoming.steal_batch(local.urgent());
+    }
+    if !local.urgent().is_empty() {
+        run_urgent(shared, local);
     }
 }
 

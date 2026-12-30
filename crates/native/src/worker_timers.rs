@@ -222,7 +222,7 @@ async fn wait(shared: &Arc<Shared>, deadline: Instant) -> io::Result<()> {
 ///
 /// The owner waits for its queue lock. A rescuer (`rescue`) skips a queue that is locked, because its holder is already making progress. Wakers run after the lock is released.
 ///
-/// The owner calls this at the top of every turn, and almost always finds no deadline published and its queue open, so that check is inlined into the caller and the pass itself is not. The check makes the same Relaxed loads as the pass's own first check: a timer registered from another thread lowers the deadline under the queue lock, so a busy owner sees it on a following turn, and an idle one computes its wait under that lock.
+/// The owner calls this at the top of every turn, and within a batch when `may_be_due` says a deadline may have passed. At the top of a turn it almost always finds no deadline published and its queue open, so that check is inlined into the caller and the pass itself is not. The check makes the same Relaxed loads as the pass's own first check: a timer registered from another thread lowers the deadline under the queue lock, so a busy owner sees it on a following turn, and an idle one computes its wait under that lock.
 #[inline]
 pub(crate) fn expire(
     shared: &Arc<Shared>,
@@ -230,13 +230,40 @@ pub(crate) fn expire(
     expired: &mut Vec<Waker>,
     rescue: bool,
 ) -> usize {
-    let worker = &shared.workers[owner];
-    if worker.timers.deadline.load(Ordering::Relaxed) == NO_DEADLINE
-        && !worker.timers.closed.load(Ordering::Relaxed)
-    {
+    if idle(&shared.workers[owner]) {
         return 0;
     }
     expire_queue(shared, owner, expired, rescue)
+}
+
+/// Whether worker `worker`'s published deadline may have passed, or its queue has closed, for its owner's checks within a batch. It compares instants: `cache` holds the instant of the deadline last compared, so a check while the deadline is unchanged costs a clock read and a comparison, without `nanos`'s arithmetic. `expire` decides precisely.
+#[inline]
+pub(crate) fn may_be_due(
+    shared: &Shared,
+    worker: &WorkerState,
+    cache: &std::cell::Cell<(u64, Option<Instant>)>,
+) -> bool {
+    let deadline = worker.timers.deadline.load(Ordering::Relaxed);
+    if deadline == NO_DEADLINE {
+        return worker.timers.closed.load(Ordering::Relaxed);
+    }
+    let (cached, mut at) = cache.get();
+    if cached != deadline {
+        // A deadline beyond `Instant`'s range, `None`, never falls due; on the platforms std supports, 2^64 nanoseconds after the epoch are within it.
+        at = worker
+            .timers
+            .epoch
+            .checked_add(std::time::Duration::from_nanos(deadline));
+        cache.set((deadline, at));
+    }
+    at.is_some_and(|at| now(shared) >= at)
+}
+
+/// Whether a pass of `expire` would find no deadline published and the queue open, and so return at once.
+#[inline]
+fn idle(worker: &WorkerState) -> bool {
+    worker.timers.deadline.load(Ordering::Relaxed) == NO_DEADLINE
+        && !worker.timers.closed.load(Ordering::Relaxed)
 }
 
 // The pass of `expire`, once a deadline is published or the queue is closed.

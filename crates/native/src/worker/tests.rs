@@ -80,7 +80,7 @@ fn remote_wake_retains_the_unpark_token_and_interrupts_the_driver_once() {
 }
 
 fn worker_state() -> WorkerState {
-    let queues: [Worker<Runnable>; 2] = std::array::from_fn(|_| Worker::new_fifo());
+    let queues: crate::worker::Queues = std::array::from_fn(|_| Worker::new_fifo());
     WorkerState::new(
         queues.each_ref().map(Worker::stealer),
         8,
@@ -275,7 +275,7 @@ fn idle_worker_steals_remote_wakes_when_preferred_worker_is_busy() {
     use crate::task_service::{Shared, TaskService};
     use futures_lite::future::block_on;
     use std::sync::Arc;
-    let mut queues: Vec<[Worker<Runnable>; 2]> = (0..2)
+    let mut queues: Vec<crate::worker::Queues> = (0..2)
         .map(|_| std::array::from_fn(|_| Worker::new_fifo()))
         .collect();
     let shared = Arc::new(Shared::new(&queues, 8, false));
@@ -301,7 +301,7 @@ fn idle_worker_can_steal_both_ready_generations() {
     use crate::task_service::{Shared, TaskService};
     use futures_lite::future::block_on;
     use std::sync::Arc;
-    let mut queues: Vec<[Worker<Runnable>; 2]> = (0..2)
+    let mut queues: Vec<crate::worker::Queues> = (0..2)
         .map(|_| std::array::from_fn(|_| Worker::new_fifo()))
         .collect();
     let shared = Arc::new(Shared::new(&queues, 8, false));
@@ -600,7 +600,7 @@ fn workers(
     std::sync::Arc<crate::task_service::Shared>,
     crate::task_service::TaskService,
     super::LocalWorker,
-    Vec<[Worker<Runnable>; 2]>,
+    Vec<crate::worker::Queues>,
 ) {
     workers_rescuing(count, true)
 }
@@ -613,11 +613,11 @@ fn workers_rescuing(
     std::sync::Arc<crate::task_service::Shared>,
     crate::task_service::TaskService,
     super::LocalWorker,
-    Vec<[Worker<Runnable>; 2]>,
+    Vec<crate::worker::Queues>,
 ) {
     use crate::task_service::{Shared, TaskService};
     use std::sync::Arc;
-    let mut queues: Vec<[Worker<Runnable>; 2]> = (0..count)
+    let mut queues: Vec<crate::worker::Queues> = (0..count)
         .map(|_| std::array::from_fn(|_| Worker::new_fifo()))
         .collect();
     let shared = Arc::new(Shared::new(&queues, 8, rescue));
@@ -632,7 +632,7 @@ fn two_workers() -> (
     std::sync::Arc<crate::task_service::Shared>,
     crate::task_service::TaskService,
     super::LocalWorker,
-    [Worker<Runnable>; 2],
+    crate::worker::Queues,
 ) {
     let (shared, service, local, mut victims) = workers(2);
     (shared, service, local, victims.remove(0))
@@ -1057,11 +1057,11 @@ fn exclusive_workers(
     std::sync::Arc<crate::task_service::Shared>,
     crate::task_service::TaskService,
     super::LocalWorker,
-    Vec<[Worker<Runnable>; 2]>,
+    Vec<crate::worker::Queues>,
 ) {
     use crate::task_service::{Shared, TaskService};
     use std::sync::Arc;
-    let mut queues: Vec<[Worker<Runnable>; 2]> = (0..count)
+    let mut queues: Vec<crate::worker::Queues> = (0..count)
         .map(|_| std::array::from_fn(|_| Worker::new_fifo()))
         .collect();
     let shared = Arc::new(Shared::new(&queues, 8, true).placed(crate::TaskPlacement::Exclusive));
@@ -1225,4 +1225,272 @@ fn an_exclusive_monitor_does_not_watch_affine_queues_but_still_rescues_timers() 
     assert_eq!(shared.workers[1].stuck(), None);
     drop(registration);
     ran(&shared, &victim[0], task);
+}
+
+// Tasks that are always ready on the sole worker: each poll counts itself, and, once `due` (clock nanoseconds since
+// `origin`, 0 for none) has passed, in `late` too; spins for `spin`; and wakes itself, until `stop`.
+struct Ready {
+    origin: std::time::Instant,
+    spin: std::time::Duration,
+    due: std::sync::atomic::AtomicU64,
+    late: AtomicUsize,
+    stop: AtomicBool,
+}
+
+impl Ready {
+    fn new(spin: std::time::Duration) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            origin: std::time::Instant::now(),
+            spin,
+            due: std::sync::atomic::AtomicU64::new(0),
+            late: AtomicUsize::new(0),
+            stop: AtomicBool::new(false),
+        })
+    }
+
+    fn nanos(&self, at: std::time::Instant) -> u64 {
+        at.saturating_duration_since(self.origin).as_nanos() as u64
+    }
+
+    // Start counting the polls that run once `at` has passed.
+    fn from(&self, at: std::time::Instant) {
+        self.late.store(0, Ordering::Relaxed);
+        self.due.store(self.nanos(at).max(1), Ordering::Relaxed);
+    }
+
+    // Stop counting, and return the polls that ran since `from`'s instant.
+    fn taken(&self) -> usize {
+        self.due.store(0, Ordering::Relaxed);
+        self.late.swap(0, Ordering::Relaxed)
+    }
+
+    fn spawn(
+        self: &std::sync::Arc<Self>,
+        scheduler: &crate::NativeScheduler,
+        count: usize,
+    ) -> Vec<crate::NativeTask<()>> {
+        use base_scheduler::Spawn;
+        (0..count)
+            .map(|_| {
+                let ready = std::sync::Arc::clone(self);
+                scheduler
+                    .spawn(std::future::poll_fn(move |context| {
+                        if ready.stop.load(Ordering::Relaxed) {
+                            return std::task::Poll::Ready(());
+                        }
+                        let now = std::time::Instant::now();
+                        let due = ready.due.load(Ordering::Relaxed);
+                        if due != 0 && ready.nanos(now) >= due {
+                            ready.late.fetch_add(1, Ordering::Relaxed);
+                        }
+                        while now.elapsed() < ready.spin {
+                            std::hint::spin_loop();
+                        }
+                        context.waker().wake_by_ref();
+                        std::task::Poll::Pending
+                    }))
+                    .unwrap()
+            })
+            .collect()
+    }
+}
+
+// Beside `count` ready tasks that each spin for `spin`, a task sleeps 1 ms 20 times; returns the polls of other tasks
+// that ran after each deadline before the sleeper did.
+fn polls_after_deadlines(
+    scheduler: crate::NativeScheduler,
+    count: usize,
+    spin: std::time::Duration,
+) -> Vec<usize> {
+    use base_scheduler::{Cancellation, Clock, Spawn};
+    let scheduler = std::sync::Arc::new(scheduler);
+    let ready = Ready::new(spin);
+    let tasks = ready.spawn(&scheduler, count);
+    let sleeper = {
+        let (scheduler, ready) = (
+            std::sync::Arc::clone(&scheduler),
+            std::sync::Arc::clone(&ready),
+        );
+        scheduler
+            .clone()
+            .spawn(async move {
+                let mut late = Vec::new();
+                for _ in 0..20 {
+                    let deadline = scheduler.now() + std::time::Duration::from_millis(1);
+                    ready.from(deadline);
+                    scheduler
+                        .sleep_until(deadline, &Cancellation::never())
+                        .await
+                        .unwrap();
+                    late.push(ready.taken());
+                }
+                ready.stop.store(true, Ordering::Relaxed);
+                late
+            })
+            .unwrap()
+    };
+    let late = scheduler.block_on(sleeper).unwrap();
+    for task in tasks {
+        scheduler.block_on(task).unwrap();
+    }
+    scheduler.block_on(scheduler.shutdown());
+    late
+}
+
+#[test]
+fn a_timer_beside_many_ready_tasks_fires_within_the_interval() {
+    crate::test_support::run(|| {
+        // Far more ready tasks than the interval, so that a timer collected only at batch boundaries runs hundreds of polls late.
+        // Without rescue, which a worker preempted for its 1 ms threshold would let move the timer into the inbox, admitted behind the next batch: this tests the checks within a batch.
+        let late = polls_after_deadlines(
+            crate::test_support::scheduler_with_rescue(false),
+            256,
+            std::time::Duration::from_micros(1),
+        );
+        // A check every `TIMER_INTERVAL` polls fires the timer, and its task runs next.
+        assert!(
+            late.iter().all(|&polls| polls <= super::TIMER_INTERVAL),
+            "polls of other tasks after each deadline: {late:?}"
+        );
+    });
+}
+
+#[test]
+fn a_pass_within_a_batch_runs_the_inbox_of_a_worker_marked_stuck() {
+    use base_scheduler::Spawn;
+    crate::test_support::run(|| {
+        // Without rescue, so that the test's mark stays: it stands for a monitor that has fired this worker's timers from its own thread.
+        let scheduler = std::sync::Arc::new(crate::test_support::scheduler_with_rescue(false));
+        let ready = Ready::new(std::time::Duration::from_micros(1));
+        let tasks = ready.spawn(&scheduler, 256);
+        let (sender, receiver) = std::sync::mpsc::channel::<std::task::Waker>();
+        let woken = {
+            let ready = std::sync::Arc::clone(&ready);
+            let mut parked = false;
+            scheduler
+                .spawn(std::future::poll_fn(move |context| {
+                    if !std::mem::replace(&mut parked, true) {
+                        sender.send(context.waker().clone()).unwrap();
+                        return std::task::Poll::Pending;
+                    }
+                    std::task::Poll::Ready(ready.taken())
+                }))
+                .unwrap()
+        };
+        let waker = receiver.recv().unwrap();
+        // Let the ready tasks run a while, then mark the worker stuck and wake the task from outside the scheduler, into the worker's inbox.
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        scheduler.tasks.shared.workers[0].set_stuck(Some(Stuck::Poll));
+        // Passes within a batch run while the mark lasts and the inbox is still empty, as they do until a rescue arrives.
+        let polls = &scheduler.tasks.shared.workers[0].heartbeat.polls;
+        let marked = polls.load(Ordering::Relaxed);
+        while polls.load(Ordering::Relaxed) < marked + 4 * super::TIMER_INTERVAL {
+            std::thread::sleep(std::time::Duration::from_micros(100));
+        }
+        waker.wake();
+        // Counting from after the wake, so that a test thread preempted between the two can only undercount.
+        ready.from(std::time::Instant::now());
+        let late = scheduler.block_on(woken).unwrap();
+        scheduler.tasks.shared.workers[0].set_stuck(None);
+        ready.stop.store(true, Ordering::Relaxed);
+        for task in tasks {
+            scheduler.block_on(task).unwrap();
+        }
+        assert!(
+            late <= super::TIMER_INTERVAL,
+            "polls of other tasks after the wake: {late}"
+        );
+        scheduler.block_on(scheduler.shutdown());
+    });
+}
+
+#[test]
+fn tasks_a_timer_pass_woke_move_to_another_worker_while_one_of_them_blocks() {
+    use base_scheduler::{Cancellation, Clock, Spawn};
+    crate::test_support::run(|| {
+        let scheduler = std::sync::Arc::new(
+            crate::NativeScheduler::with_options(crate::NativeOptions {
+                worker_count: 2,
+                blocking_operation_thread_count: 1,
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        const COUNT: usize = 64;
+        // Tasks on both workers sleep until one deadline, so that each worker's pass wakes its share at once. The first to run blocks its worker until every task has run, which only the other worker, taking the rest of that share, lets happen. The deadline leaves time for every task to register its sleep before it, or the test would pass without testing anything.
+        let deadline = scheduler.now() + std::time::Duration::from_millis(200);
+        let ran = std::sync::Arc::new(AtomicUsize::new(0));
+        let early = std::sync::Arc::new(AtomicUsize::new(0));
+        let tasks: Vec<_> = (0..COUNT)
+            .map(|_| {
+                let (scheduler, ran, early) = (
+                    std::sync::Arc::clone(&scheduler),
+                    std::sync::Arc::clone(&ran),
+                    std::sync::Arc::clone(&early),
+                );
+                std::sync::Arc::clone(&scheduler)
+                    .spawn(async move {
+                        if scheduler.now() < deadline {
+                            early.fetch_add(1, Ordering::SeqCst);
+                        }
+                        scheduler
+                            .sleep_until(deadline, &Cancellation::never())
+                            .await
+                            .unwrap();
+                        // The tasks that had run when the first gave up waiting, if it did.
+                        if ran.fetch_add(1, Ordering::SeqCst) != 0 {
+                            return None;
+                        }
+                        let started = std::time::Instant::now();
+                        loop {
+                            let count = ran.load(Ordering::SeqCst);
+                            if count == COUNT {
+                                return None;
+                            }
+                            if started.elapsed() > std::time::Duration::from_secs(5) {
+                                return Some(count);
+                            }
+                            std::thread::sleep(std::time::Duration::from_micros(100));
+                        }
+                    })
+                    .unwrap()
+            })
+            .collect();
+        crate::test_support::step("waiting for the tasks");
+        let gave_up: Vec<usize> = tasks
+            .into_iter()
+            .filter_map(|task| scheduler.block_on(task).unwrap())
+            .collect();
+        assert_eq!(
+            early.load(Ordering::SeqCst),
+            COUNT,
+            "tasks that registered their sleeps before the deadline"
+        );
+        assert!(
+            gave_up.is_empty(),
+            "of {COUNT} tasks woken together, {gave_up:?} had run when the blocking one gave up after 5 s"
+        );
+        scheduler.block_on(scheduler.shutdown());
+    });
+}
+
+#[test]
+fn a_boundary_of_a_worker_marked_stuck_admits_its_inbox_ahead_of_its_ready_queue() {
+    use super::search;
+    use futures_lite::future::{block_on, poll_once};
+    let (shared, service, local, _victims) = workers(2);
+    let ready = queued_on(&shared, &service, 0, local.ready());
+    // A task in the worker's inbox, as a rescue that no other worker could take leaves it.
+    let scratch = Worker::new_fifo();
+    let mut inbox = queued_on(&shared, &service, 0, &scratch);
+    shared.workers[0].incoming.push(scratch.pop().unwrap());
+    shared.workers[0].set_stuck(Some(Stuck::Poll));
+    search(&shared, &local, 1).success().unwrap().run();
+    shared.retire_runnable();
+    assert!(
+        block_on(poll_once(&mut inbox)).is_some(),
+        "the inbox's task ran first"
+    );
+    shared.workers[0].set_stuck(None);
+    ran(&shared, local.ready(), ready);
 }
