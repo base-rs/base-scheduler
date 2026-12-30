@@ -29,7 +29,7 @@ Operation futures receive the scheduler and cancellation explicitly. Task handle
 
 Sockets have no scheduler-instance affinity. Finish outstanding operations before exclusive close. TCP resources imported from the standard library must remain nonblocking through any external aliases.
 
-`NativeOptions` configures executor workers, the threads that run blocking operations and how many admitted operations wait for them, timer slots per worker, and task placement. A full owning timer queue returns `WouldBlock`, even if another worker has capacity; a closed scheduler returns `BrokenPipe` for pending clock and socket operations.
+`NativeOptions` configures executor workers, the threads that run blocking operations and how many admitted operations wait for them, timer slots per worker, and task placement. Each worker reserves 16,384 timer slots by default, which `NativeScheduler::timer_capacity` reports. A task's timer registers on the worker that polls it, so one worker may receive every task's timers: size `timer_capacity` for all the timers a program holds at once. A full owning timer queue refuses a registration at once with `WouldBlock`, even if another worker has capacity; a closed scheduler returns `BrokenPipe` for pending clock and socket operations.
 
 ## Task placement
 

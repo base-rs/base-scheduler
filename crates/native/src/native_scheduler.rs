@@ -145,6 +145,11 @@ impl<S: Selector> NativeScheduler<S> {
         self.tasks.shared.workers.len()
     }
 
+    /// Timer registrations that each worker's queue holds at once before it refuses one with `WouldBlock`: the configured `timer_capacity`, or more where the timer engine rounds a small reservation up. The capacity is fixed when the scheduler is built, and a timer occupies its worker's queue, so a program whose timers may all be polled on one worker, as a server's connections may, can hold at most this many at once.
+    pub fn timer_capacity(&self) -> usize {
+        crate::worker_timers::capacity(&self.tasks.shared)
+    }
+
     /// Spawn a task on worker `worker`, below `worker_count`, rather than on the next worker in turn as `spawn` does, leaving `spawn`'s round-robin cursor unchanged. The spawn is the task's first wake, placed as any wake for that worker is: queued on it, in its local ready queue when called from that worker and otherwise in its inbox; but kept by the calling worker if it calls from within its driver turn, and, under `TaskPlacement::WorkStealing`, sent to another worker if `worker` is stuck. Afterwards, a wake by another worker's driver turn moves it to that worker, and under `TaskPlacement::WorkStealing` idle workers may take it. With `current_worker`, a program can place the tasks it spawns on the spawning worker; they stay there under `TaskPlacement::Exclusive` only, and only when spawned outside a driver turn, since a spawn from within one, like any wake, is kept by the driving worker. No scoped variant is provided.
     ///
     /// Fails with `SpawnError::SchedulerClosed`, dropping `future` without polling it, once the scheduler is closed.
