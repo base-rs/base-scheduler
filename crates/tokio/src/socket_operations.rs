@@ -310,7 +310,7 @@ impl TokioScheduler {
 }
 
 impl TokioScheduler {
-    /// Wait until `socket` is ready for `interest`. A wait for readability on a socket other than a stream also returns at error readiness, since `ready_io` adds error interest there; the pooled packet reader, its only caller on such sockets, then receives and reports the error.
+    /// Wait until `socket` is ready for `interest`. On Unix, a wait for readability on a socket other than a stream also returns at error readiness, since `ready_io` adds error interest there; the pooled packet reader, its only caller on such sockets, then receives and reports the error. On Linux and Android, a wait for writability that finds write closure without writability waits on a fresh registration, as writes do, and returns at its writability or error readiness, leaving the error to the next operation; see `stale_write_closure`.
     pub(crate) async fn socket_wait(
         &self,
         socket: &TokioSocket,

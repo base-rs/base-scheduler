@@ -40,6 +40,9 @@ macro_rules! packet_batch_tests {
             a_pending_read_returns_zero_at_a_read_shutdown => |fixture| {
                 $crate::packet_batching::a_pending_read_returns_zero_at_a_read_shutdown(fixture).await;
             },
+            a_pending_read_fails_with_a_closed_peer_port_s_refusal => |fixture| {
+                $crate::packet_batching::a_pending_read_fails_with_a_closed_peer_port_s_refusal(fixture).await;
+            },
             writes_after_a_write_shutdown_fail_with_broken_pipe => |fixture| {
                 $crate::packet_batching::writes_after_a_write_shutdown_fail_with_broken_pipe(fixture).await;
             },

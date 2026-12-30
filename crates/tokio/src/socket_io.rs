@@ -9,7 +9,7 @@ use base_scheduler::{
     IoBufSequence, IoBufSequenceMut, SocketDomain, SocketProtocol, SocketReceiveFlags,
     SocketReceiveResult, SocketSendFlags, SocketType,
 };
-use socket2::{Domain, Protocol, SockAddr, Socket, Type};
+use socket2::{Domain, Protocol, SockAddr, SockAddrStorage, Socket, Type, socklen_t};
 #[cfg(windows)]
 use std::ptr;
 use std::{
@@ -365,9 +365,12 @@ unsafe fn recv_vectors(
     flags: i32,
     receive: Receive,
 ) -> io::Result<SocketReceiveResult> {
-    // SAFETY: try_init provides address storage and length initialized to capacity. The syscall fills only this storage and the control storage, writes initialized payload within supplied ranges, and retains no pointers after return.
-    let ((bytes, truncated, control_truncated, ecn, segment_size, closed), address) = unsafe {
-        SockAddr::try_init(|address, length| {
+    // `SockAddr::try_init`, written out: an instance of that generic is placed in a codegen unit of socket2's module, which may not be this function's, and then can't be inlined here.
+    let mut storage = SockAddrStorage::zeroed();
+    let mut capacity = storage.size_of();
+    let receive_into = |address: *mut SockAddrStorage, length: *mut socklen_t| -> io::Result<_> {
+        // SAFETY: As `try_init` would, the caller passes zeroed address storage and its length initialized to capacity. The syscall fills only this storage and the control storage, writes initialized payload within supplied ranges, and retains no pointers after return.
+        unsafe {
             #[cfg(unix)]
             {
                 let mut header: libc::msghdr = std::mem::zeroed();
@@ -442,8 +445,12 @@ unsafe fn recv_vectors(
                     Err(error) => Err(error),
                 }
             }
-        })
-    }?;
+        }
+    };
+    let (bytes, truncated, control_truncated, ecn, segment_size, closed) =
+        receive_into(&mut storage, &mut capacity)?;
+    // SAFETY: The receive wrote at most `capacity` bytes of its socket's own address family into the storage.
+    let address = unsafe { SockAddr::new(storage, capacity) };
     Ok(SocketReceiveResult {
         bytes,
         address: address.as_socket(),

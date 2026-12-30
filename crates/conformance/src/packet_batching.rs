@@ -628,6 +628,37 @@ where
     reader.close().await.unwrap();
 }
 
+/// A batch read, pending on a socket connected to a closed port, fails with the refusal the system reports for a datagram sent there: `ConnectionRefused`, or `ConnectionReset` on Windows.
+pub async fn a_pending_read_fails_with_a_closed_peer_port_s_refusal<F: PacketBatchFixture>(
+    fixture: &F,
+) where
+    F::Scheduler: SocketConnect + SocketLocalAddress,
+    <F::Scheduler as SocketOperation>::Socket: 'static,
+{
+    use crate::socket_packet_io::{assert_refused, connect_to_a_closed_port, refusal_deadline};
+    let scheduler = fixture.scheduler();
+    connect_to_a_closed_port(scheduler, fixture.receiver()).await;
+    let mut reader = scheduler
+        .socket_packet_batch_reader(fixture.receiver(), 4)
+        .unwrap();
+    let mut writer = scheduler.socket_packet_writer(fixture.receiver()).unwrap();
+    let mut slot = [0; 8];
+    let mut results = [ReceivedPacketBatch::default()];
+    {
+        let (deadline, _done) = refusal_deadline();
+        let mut slots = [IoSliceMut::new(&mut slot)];
+        let mut reading = pin!(reader.read_batches(&mut slots, &mut results, &deadline));
+        assert!(
+            poll_once(&mut reading).await.is_none(),
+            "a read on a quiet socket completed"
+        );
+        writer.write(b"refused", None, &never()).await.unwrap();
+        assert_refused(reading.await.unwrap_err());
+    }
+    writer.close().await.unwrap();
+    reader.close().await.unwrap();
+}
+
 /// After a write shutdown, a batch write fails with `BrokenPipe` at once, sending nothing.
 pub async fn writes_after_a_write_shutdown_fail_with_broken_pipe<F: PacketBatchFixture>(fixture: &F)
 where

@@ -420,11 +420,22 @@ pub async fn empty_datagrams_are_not_closed<S>(
 /// How long a read waits for a closed port's refusal. ICMP over loopback arrives at once, so a read still pending after this means no refusal came.
 const REFUSAL: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// Why a read waiting for a refusal may see none.
-const NO_REFUSAL: &str = "no refusal arrived within 5 s: another socket may have taken the closed port, or the system's ICMP rate limit may have dropped the refusal";
+/// Assert that a read waiting for a refusal failed with it, rather than being cancelled at the deadline or failing otherwise.
+#[track_caller]
+pub(crate) fn assert_refused(error: OperationError) {
+    assert!(
+        !matches!(error, OperationError::Cancelled(_)),
+        "no refusal arrived within {REFUSAL:?}: another socket may have taken the closed port, or the system's ICMP rate limit may have dropped the refusal"
+    );
+    assert_eq!(
+        error.kind(),
+        refusal(),
+        "the read failed with {error}, not the refusal"
+    );
+}
 
 /// A cancellation that a helper thread cancels `REFUSAL` after this call, or as soon as the returned sender is dropped, after which nothing waits on it.
-fn refusal_deadline() -> (Cancellation, std::sync::mpsc::Sender<()>) {
+pub(crate) fn refusal_deadline() -> (Cancellation, std::sync::mpsc::Sender<()>) {
     let token = Cancellation::new();
     let (done, finished) = std::sync::mpsc::channel::<()>();
     let cancel = token.clone();
@@ -436,7 +447,7 @@ fn refusal_deadline() -> (Cancellation, std::sync::mpsc::Sender<()>) {
 }
 
 /// Connect `receiver` to a port that was just closed, on its own address.
-async fn connect_to_a_closed_port<S: SocketLocalAddress + SocketConnect>(
+pub(crate) async fn connect_to_a_closed_port<S: SocketLocalAddress + SocketConnect>(
     scheduler: &S,
     receiver: &S::Socket,
 ) {
@@ -479,7 +490,7 @@ pub async fn a_pending_read_fails_with_a_closed_peer_port_s_refusal<S>(
         let mut read = pin!(reader.read_into(&mut bytes, &deadline));
         assert!(poll_once(read.as_mut()).await.is_none());
         writer.write(b"refused", None, &never).await.unwrap();
-        assert_eq!(read.await.unwrap_err().kind(), refusal(), "{NO_REFUSAL}");
+        assert_refused(read.await.unwrap_err());
     }
     writer.close().await.unwrap();
     reader.close().await.unwrap();
@@ -503,7 +514,11 @@ pub async fn a_pending_pooled_read_fails_with_a_closed_peer_port_s_refusal<S>(
         let mut read = pin!(reader.read(&deadline));
         assert!(poll_once(read.as_mut()).await.is_none());
         writer.write(b"refused", None, &never).await.unwrap();
-        assert_eq!(read.await.err().unwrap().kind(), refusal(), "{NO_REFUSAL}");
+        assert_refused(
+            read.await
+                .err()
+                .expect("the pooled read received a datagram, not the refusal"),
+        );
     }
     writer.close().await.unwrap();
     reader.close().await.unwrap();

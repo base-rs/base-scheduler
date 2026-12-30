@@ -739,3 +739,65 @@ fn an_error_other_than_would_block_passes_through_the_probe() {
         .unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::ConnectionRefused);
 }
+
+/// A stream receive, for which the system writes no sender address, reports none, for IPv4 and IPv6.
+#[test]
+fn a_stream_receive_reports_no_sender_address() {
+    for local in ["127.0.0.1:0", "[::1]:0"] {
+        let listener = std::net::TcpListener::bind(local).unwrap();
+        let socket =
+            Socket::from(std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap());
+        let (mut peer, _) = listener.accept().unwrap();
+        socket.set_nonblocking(true).unwrap();
+        std::io::Write::write_all(&mut peer, b"x").unwrap();
+        let mut buffer = [0; 4];
+        let result = retry(|| {
+            recvmsg_poll(
+                &socket,
+                &mut [io::IoSliceMut::new(&mut buffer)],
+                SocketReceiveFlags::default(),
+                Receive::Stream,
+            )
+        })
+        .unwrap();
+        assert_eq!((result.bytes, result.address), (1, None));
+    }
+}
+
+/// A packet receive on a Unix datagram socket, whose sender address has no `SocketAddress` form, reports none, from a named sender and from an unnamed one.
+#[cfg(unix)]
+#[test]
+fn unix_datagram_receives_report_no_sender_address() {
+    // Removes the sockets' directory however the test ends.
+    struct Directory(std::path::PathBuf);
+    impl Drop for Directory {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    // Short names, to stay within the 104 bytes macOS allows a socket path.
+    let directory = Directory(std::env::temp_dir().join(format!("bst-{}", std::process::id())));
+    let _ = std::fs::remove_dir_all(&directory.0);
+    std::fs::create_dir(&directory.0).unwrap();
+    let receiver_path = directory.0.join("r");
+    let named_path = directory.0.join("n");
+    let receiver = std::os::unix::net::UnixDatagram::bind(&receiver_path).unwrap();
+    let named = std::os::unix::net::UnixDatagram::bind(&named_path).unwrap();
+    let unnamed = std::os::unix::net::UnixDatagram::unbound().unwrap();
+    let socket = Socket::from(std::os::fd::OwnedFd::from(receiver));
+    socket.set_nonblocking(true).unwrap();
+    for sender in [&named, &unnamed] {
+        sender.send_to(b"abc", &receiver_path).unwrap();
+        let mut buffer = [0; 8];
+        let result = retry(|| {
+            recvmsg_poll(
+                &socket,
+                &mut [io::IoSliceMut::new(&mut buffer)],
+                SocketReceiveFlags::default(),
+                Receive::Packet,
+            )
+        })
+        .unwrap();
+        assert_eq!((result.bytes, result.address), (3, None));
+    }
+}
