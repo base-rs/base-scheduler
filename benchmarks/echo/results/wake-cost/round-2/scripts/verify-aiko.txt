@@ -1,0 +1,9 @@
+pingpong@main stealing 1x400000 futex_wait=4 futex_wake=11 futex_other=0 epoll_wait=142588 epoll_poll=642483 write=204225 read=150615 sched_yield=16915
+pingpong@main exclusive 8x50000 futex_wait=3 futex_wake=9 futex_other=0 epoll_wait=50 epoll_poll=387884 write=59 read=60 sched_yield=0
+broadcast@main native b16 125B futex_wait=14 futex_wake=25 futex_other=0 epoll_wait=4388 epoll_poll=48800 write=5778 read=5572 sched_yield=633
+pingpong@Wp stealing 1x400000 futex_wait=193 futex_wake=10 futex_other=0 epoll_wait=3 epoll_poll=799997 write=12 read=13 sched_yield=0
+pingpong@Wp exclusive 8x50000 futex_wait=4 futex_wake=10 futex_other=0 epoll_wait=77 epoll_poll=389668 write=85 read=87 sched_yield=0
+broadcast@Wp native b16 125B futex_wait=12 futex_wake=24 futex_other=0 epoll_wait=5212 epoll_poll=48700 write=6459 read=6288 sched_yield=492
+pingpong@WpDp stealing 1x400000 futex_wait=138 futex_wake=10 futex_other=0 epoll_wait=2 epoll_poll=3756 write=8 read=12 sched_yield=0
+pingpong@WpDp exclusive 8x50000 futex_wait=2 futex_wake=8 futex_other=0 epoll_wait=345 epoll_poll=7688 write=383 read=368 sched_yield=0
+broadcast@WpDp native b16 125B futex_wait=9 futex_wake=20 futex_other=0 epoll_wait=5758 epoll_poll=7943 write=7194 read=7050 sched_yield=969

@@ -20,11 +20,13 @@ Unless stated, measurements are screens on [hana](https://github.com/base-rs/bas
 | [Multi-worker HTTP](investigation-2026-11-07-multi-worker-http.md) | adopted, open | Keeping io_uring polls on their ring made it 14–26% faster at 2–4 workers (#109); Native's p99 at 4 workers is open. |
 | [Native CPU variation](investigation-2026-11-08-native-cpu-variation.md) | open | CPU per expiry varies between processes of one executable: Native's more than threefold; io_uring's and the Tokio adapter's 20–35% in `expire-contended`. |
 | [Placement of long-lived connections](investigation-2026-12-31-connection-placement.md) | adopted, deferred | Work stealing spread a few busy WebSockets from any placement; where connections stayed on their workers, those beside busy ones waited 16–22× longer pinned, and 9–10× longer than beside one busy connection with a server per worker; periodic rebalancing fixed that every 100 ms but is deferred. |
+| [Wake cost at low concurrency](investigation-2026-12-31-wake-cost.md) | rejected | Two tasks waking each other took 1,615–1,664 ns per round trip against Tokio's 282–289. Spacing busy workers' zero-timeout turns made workers park sooner (8 pairs under exclusive placement 2× slower, a broadcast 23–46% slower). Dropping the idle wake for a lone kept task cut one-pair kernel instructions 63% but kept the stall monitor watching at saturation (timer p99 +7%). |
 
 ## Open ideas
 
 Untested; each would need its own investigation.
 
+- **No idle wake for a lone kept task, with the stall monitor watching only while a deferral is live** (W″ in [wake cost](investigation-2026-12-31-wake-cost.md)): each deferral would wake a stopped monitor behind a fence; model the monitor's protocol first.
 - **Steal single queued tasks only from stalled workers.** The driver-wakes screen suggests about 1%.
 - **Packet and pipe transfers on the readiness selector** still use the generic path, and the packet reader's pooled `read` still makes the extra `poll(2)` calls.
 - **A pooled `read` that would block registers two readiness listeners:** `Receive` clears readiness and calls `poll_wait`, the future is dropped, then `wait_readable` registers another. A receive could return `Pending` straight after the `WouldBlock` clear when the caller waits separately.

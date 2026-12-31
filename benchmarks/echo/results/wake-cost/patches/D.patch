@@ -1,0 +1,174 @@
+diff --git a/crates/native/src/worker.rs b/crates/native/src/worker.rs
+index 19074b9..ea85751 100644
+--- a/crates/native/src/worker.rs
++++ b/crates/native/src/worker.rs
+@@ -570,6 +570,8 @@ fn work(
+     let mut expired = crate::worker_timers::buffer();
+     let mut iteration = 0usize;
+     let mut needs_turn = false;
++    // SCRATCH (D): whether this worker's boundary turns are spaced by time (`Check::turn_due`).
++    let spaced = driver.as_ref().is_some_and(|active| active.spaced_turns());
+     loop {
+         iteration = iteration.wrapping_add(1);
+         worker.beat();
+@@ -617,7 +619,7 @@ fn work(
+             continue;
+         };
+         // Publish completions between ready batches. If the queue emptied, the idle path above already collected them with its actual wait timeout.
+-        if needs_turn {
++        if needs_turn && (!spaced || local.check.turn_due(shared, worker)) {
+             drive(&mut driver, Some(Duration::ZERO));
+         }
+         run_ready_batch(shared, local, runnable, &mut expired);
+diff --git a/crates/native/src/worker_timers.rs b/crates/native/src/worker_timers.rs
+index 1db5d9c..caf3f2f 100644
+--- a/crates/native/src/worker_timers.rs
++++ b/crates/native/src/worker_timers.rs
+@@ -264,11 +264,20 @@ const HINT: u64 = 10_000_000;
+ ))]
+ const EARLY: f64 = 1.0 - 1e-3;
+ 
++/// SCRATCH (D): the time between a busy readiness worker's zero-timeout driver turns at batch boundaries, in nanoseconds.
++pub(crate) const TURN_SPACING: u64 = 20_000;
++
+ /// What a worker's checks within a batch remember between them: what they read (`counter::Source`), the published
+ /// deadline that the last one compared, and for the clock that deadline's instant, or for a counter the tick from which
+ /// a check reads the clock again.
+ pub(crate) struct Check {
+     source: crate::counter::Source,
++    // SCRATCH (D): when the next boundary turn is due: counter ticks, or clock nanoseconds since the epoch; 0 while the counter's rate is still being measured, so that every boundary reads the clock (`turn_nanos`).
++    turn: std::cell::Cell<u64>,
++    // SCRATCH (D): while the counter's rate is still being measured, when the next boundary turn is due by the clock, in nanoseconds since the epoch.
++    turn_nanos: std::cell::Cell<u64>,
++    // SCRATCH (D): the time between boundary turns, in nanoseconds: `BASE_SCRATCH_TURN_NS`, or `TURN_SPACING`.
++    spacing: u64,
+     deadline: std::cell::Cell<u64>,
+     // None for a deadline beyond `Instant`'s range, which never falls due; on the platforms std supports, 2^64
+     // nanoseconds after the epoch are within it.
+@@ -288,6 +297,12 @@ impl Check {
+     pub(crate) fn new(source: crate::counter::Source) -> Self {
+         Self {
+             source,
++            turn: std::cell::Cell::new(0),
++            turn_nanos: std::cell::Cell::new(0),
++            spacing: std::env::var("BASE_SCRATCH_TURN_NS")
++                .ok()
++                .and_then(|value| value.parse().ok())
++                .unwrap_or(TURN_SPACING),
+             deadline: std::cell::Cell::new(NO_DEADLINE),
+             at: std::cell::Cell::new(None),
+             #[cfg(any(
+@@ -302,6 +317,85 @@ impl Check {
+         }
+     }
+ 
++    /// SCRATCH (D): at a batch boundary of a busy worker, whether its zero-timeout driver turn is due: at least `spacing` after the last boundary that found it due, by the check's counter once the scheduler has measured its rate, and until then by the clock, whose readings measure the rate; on the clock, by the clock.
++    #[inline(always)]
++    pub(crate) fn turn_due(&self, shared: &Shared, worker: &WorkerState) -> bool {
++        match self.source {
++            crate::counter::Source::Clock => {
++                let nanos = nanos(worker, now(shared));
++                if nanos < self.turn.get() {
++                    return false;
++                }
++                self.turn.set(nanos.saturating_add(self.spacing));
++                true
++            }
++            #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
++            crate::counter::Source::Tsc => {
++                self.counter_turn_due(shared, worker, crate::counter::Tsc)
++            }
++            #[cfg(all(
++                target_arch = "aarch64",
++                any(target_os = "linux", target_os = "android", target_os = "macos"),
++                not(miri)
++            ))]
++            crate::counter::Source::Cntvct => {
++                self.counter_turn_due(shared, worker, crate::counter::Cntvct)
++            }
++        }
++    }
++
++    #[cfg(any(
++        all(target_arch = "x86_64", target_os = "linux", not(miri)),
++        all(
++            target_arch = "aarch64",
++            any(target_os = "linux", target_os = "android", target_os = "macos"),
++            not(miri)
++        )
++    ))]
++    #[inline(always)]
++    fn counter_turn_due<C: crate::counter::Counter>(
++        &self,
++        shared: &Shared,
++        worker: &WorkerState,
++        counter: C,
++    ) -> bool {
++        let ticks = counter.read();
++        if ticks < self.turn.get() {
++            return false;
++        }
++        self.counter_turned(shared, worker, counter, ticks)
++    }
++
++    #[cfg(any(
++        all(target_arch = "x86_64", target_os = "linux", not(miri)),
++        all(
++            target_arch = "aarch64",
++            any(target_os = "linux", target_os = "android", target_os = "macos"),
++            not(miri)
++        )
++    ))]
++    #[inline(never)]
++    fn counter_turned<C: crate::counter::Counter>(
++        &self,
++        shared: &Shared,
++        worker: &WorkerState,
++        counter: C,
++        ticks: u64,
++    ) -> bool {
++        let (nanos, rate) = counter.pair(shared, worker, ticks);
++        if rate > 0.0 {
++            self.turn
++                .set(ticks.saturating_add((self.spacing as f64 * rate) as u64));
++            return true;
++        }
++        // Not measured yet: `turn` stays 0, so the next boundary reads the clock again.
++        if nanos < self.turn_nanos.get() {
++            return false;
++        }
++        self.turn_nanos.set(nanos.saturating_add(self.spacing));
++        true
++    }
++
+     /// At a batch's start: its first check reads the clock.
+     #[inline(always)]
+     pub(crate) fn renew(&self) {
+diff --git a/crates/selector/src/readiness_driver.rs b/crates/selector/src/readiness_driver.rs
+index d1cb67d..d20f502 100644
+--- a/crates/selector/src/readiness_driver.rs
++++ b/crates/selector/src/readiness_driver.rs
+@@ -590,6 +590,9 @@ impl SelectorDriver for ReadinessDriver {
+     }
+ }
+ impl SelectorWorker for ReadinessWorker {
++    fn spaced_turns(&self) -> bool {
++        true
++    }
+     fn waker(&self) -> Waker {
+         match &self.driver.inner {
+             Some(inner) => Waker::from(Arc::clone(&inner.controller)),
+diff --git a/crates/selector/src/selector_worker.rs b/crates/selector/src/selector_worker.rs
+index 0882099..1ba3536 100644
+--- a/crates/selector/src/selector_worker.rs
++++ b/crates/selector/src/selector_worker.rs
+@@ -20,4 +20,9 @@ pub trait SelectorWorker {
+     fn affine(&self) -> bool {
+         false
+     }
++
++    /// SCRATCH (wake-cost D): whether a busy executor may space this worker's zero-timeout turns between ready batches by time, rather than turning at every boundary: for a selector whose turn only collects readiness, which a later turn still finds, and submits nothing. Defaults to `false`.
++    fn spaced_turns(&self) -> bool {
++        false
++    }
+ }

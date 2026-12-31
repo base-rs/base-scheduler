@@ -1,0 +1,3 @@
+main 750232638c93ea73fe7c146f75e66e1530d1b526 SCRATCH: tl counters (timer-lateness study reporter), on e6cc303
+Wp 7d7d722be34ca8d3db1ce0af3d6b7c3e257f9a6c SCRATCH (wake-cost W′): end a lone task's deferral at the batch start, which wakes for it; and test for a lone task only where it can be deferred
+WpDp 041872028200e211ed94aca75aefc3ed54451c89 SCRATCH (wake-cost D′): a worker about to go idle after skipping a boundary turn makes that turn once before it parks

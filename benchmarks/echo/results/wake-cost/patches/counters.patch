@@ -1,0 +1,116 @@
+diff --git a/crates/native/src/lib.rs b/crates/native/src/lib.rs
+index 11fe392..2234e81 100644
+--- a/crates/native/src/lib.rs
++++ b/crates/native/src/lib.rs
+@@ -23,6 +23,8 @@ mod task_service;
+ #[cfg(all(test, not(loom)))]
+ mod test_support;
+ mod thread;
++mod tl;
++pub use tl::tl_counters;
+ mod worker;
+ mod worker_timers;
+ 
+diff --git a/crates/native/src/monitor.rs b/crates/native/src/monitor.rs
+index 702cf6b..ad1a992 100644
+--- a/crates/native/src/monitor.rs
++++ b/crates/native/src/monitor.rs
+@@ -143,6 +143,10 @@ fn classify(shared: &Shared, victim: usize, kind: Stuck) {
+ /// Fire a stuck worker's expired timers from another thread, and return the number of wakers invoked.
+ fn rescue(shared: &Arc<Shared>, victim: usize, _kind: Stuck, expired: &mut Vec<Waker>) -> usize {
+     let fired = worker_timers::expire(shared, victim, expired, true);
++    if fired > 0 {
++        crate::tl::RESCUES.fetch_add(1, Ordering::Relaxed);
++        crate::tl::RESCUED.fetch_add(fired as u64, Ordering::Relaxed);
++    }
+     #[cfg(any(test, feature = "diagnostics"))]
+     if fired > 0 {
+         let counters = &shared.monitor.counters;
+@@ -492,6 +496,7 @@ impl Passes {
+     }
+ 
+     pub(crate) fn run(&mut self) -> MonitorWait {
++        crate::tl::PASSES.fetch_add(1, Ordering::Relaxed);
+         let Some(shared) = self.shared.upgrade().filter(|shared| !shared.finished()) else {
+             return MonitorWait::Finished;
+         };
+diff --git a/crates/native/src/tl.rs b/crates/native/src/tl.rs
+new file mode 100644
+index 0000000..c684eba
+--- /dev/null
++++ b/crates/native/src/tl.rs
+@@ -0,0 +1,45 @@
++// Released under the MIT License.
++// Copyright, 2026, by Samuel Williams.
++
++//! SCRATCH (timer-lateness trade-offs study): counters a benchmark reads with `tl_counters`. Each worker's are on a
++//! line of their own, written only by that worker, with a plain load and store; the monitor's, which idle workers'
++//! rescues also count, are atomic additions.
++use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
++
++#[repr(align(128))]
++pub(crate) struct Line {
++    pub(crate) turns: AtomicU64,
++    pub(crate) checks: AtomicU64,
++    pub(crate) boundaries: AtomicU64,
++}
++
++pub(crate) static WORKERS: [Line; 64] = [const {
++    Line { turns: AtomicU64::new(0), checks: AtomicU64::new(0), boundaries: AtomicU64::new(0) }
++}; 64];
++pub(crate) static PASSES: AtomicU64 = AtomicU64::new(0);
++pub(crate) static RESCUES: AtomicU64 = AtomicU64::new(0);
++pub(crate) static RESCUED: AtomicU64 = AtomicU64::new(0);
++
++#[inline(always)]
++pub(crate) fn bump(counter: &AtomicU64) {
++    counter.store(counter.load(Relaxed).wrapping_add(1), Relaxed);
++}
++
++#[inline(always)]
++pub(crate) fn worker(identifier: usize) -> &'static Line {
++    &WORKERS[identifier & 63]
++}
++
++/// SCRATCH: driver turns, checks within batches, boundaries within batches (all workers), monitor passes, rescue calls
++/// that fired timers, and timers fired by rescue.
++pub fn tl_counters() -> [u64; 6] {
++    let sum = |field: fn(&Line) -> &AtomicU64| WORKERS.iter().map(|line| field(line).load(Relaxed)).sum::<u64>();
++    [
++        sum(|line| &line.turns),
++        sum(|line| &line.checks),
++        sum(|line| &line.boundaries),
++        PASSES.load(Relaxed),
++        RESCUES.load(Relaxed),
++        RESCUED.load(Relaxed),
++    ]
++}
+diff --git a/crates/native/src/worker.rs b/crates/native/src/worker.rs
+index bf357e8..19074b9 100644
+--- a/crates/native/src/worker.rs
++++ b/crates/native/src/worker.rs
+@@ -259,6 +259,8 @@ pub(crate) fn queued(worker: &WorkerState) -> bool {
+ }
+ 
+ thread_local! {
++    // SCRATCH (trade-offs): this thread's worker identifier, for its counters.
++    static TL_WORKER: Cell<usize> = const { Cell::new(0) };
+     static CURRENT_WORKER: RefCell<Option<LocalWorker>> = const { RefCell::new(None) };
+     // Set while this thread's driver turn dispatches events, so that `schedule` can tell a wake by this worker's own I/O state from a wake by a task or another thread.
+     static DRIVING: Cell<bool> = const { Cell::new(false) };
+@@ -480,6 +482,7 @@ fn drive(
+     timeout: Option<Duration>,
+ ) {
+     if let Some(active) = driver.as_mut() {
++        crate::tl::bump(&crate::tl::worker(TL_WORKER.get()).turns);
+         // A panicking turn ends this worker's thread, and its flag with it.
+         DRIVING.set(true);
+         let result = active.turn(timeout);
+@@ -536,6 +539,7 @@ fn run_loop(
+         .thread
+         .set(thread::current())
+         .expect("worker thread registered once");
++    TL_WORKER.set(identifier);
+     CURRENT_WORKER.with(|context| {
+         context.replace(Some(LocalWorker::new(
+             identifier,

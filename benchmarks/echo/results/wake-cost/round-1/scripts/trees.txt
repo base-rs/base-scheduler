@@ -1,0 +1,4 @@
+main 750232638c93ea73fe7c146f75e66e1530d1b526 SCRATCH: tl counters (timer-lateness study reporter), on e6cc303
+D d5e0851e68136ce4e99ecbb6123264af9b9bc467 SCRATCH (D): decide by the clock while the counter's rate is unmeasured
+W 062104c8c6020f7c9be3eaf0d3044c0427e26115 SCRATCH (wake-cost W): no idle wake for a lone kept task, which the stall mon
+DW 9c522eda9edea533678fdf42cd51416bf2cf531c SCRATCH (D): decide by the clock while the counter's rate is unmeasured

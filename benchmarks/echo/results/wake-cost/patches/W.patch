@@ -1,0 +1,148 @@
+diff --git a/crates/native/src/monitor.rs b/crates/native/src/monitor.rs
+index ad1a992..b3618c9 100644
+--- a/crates/native/src/monitor.rs
++++ b/crates/native/src/monitor.rs
+@@ -271,7 +271,9 @@ impl State {
+     pub(crate) fn look(&mut self, shared: &Arc<Shared>, now: u64) -> (u64, bool) {
+         let watching = &shared.monitor.watching;
+         // A scheduler without affine workers skips this after one load, and so does one under exclusive placement, where no mark opens a worker's queues; its timer pass still marks a worker whose timers stall, and rescues them.
+-        if shared.exclusive || !shared.affine.load(Ordering::Relaxed) {
++        // SCRATCH (W): or one in which a worker has deferred an idle wake (`worker::defer_local`).
++        let deferring = shared.deferring.load(Ordering::Relaxed);
++        if shared.exclusive || !(deferring || shared.affine.load(Ordering::Relaxed)) {
+             return (NO_DEADLINE, false);
+         }
+         let mut newly = false;
+@@ -283,7 +285,8 @@ impl State {
+         }
+         let mut wake = NO_DEADLINE;
+         for (identifier, worker) in shared.workers.iter().enumerate() {
+-            if !worker.affine.load(Ordering::Relaxed) {
++            let affine = worker.affine.load(Ordering::Relaxed);
++            if !affine && !deferring {
+                 continue;
+             }
+             let observation = &mut self.observations[identifier];
+@@ -309,7 +312,10 @@ impl State {
+                 observation.marked = None;
+                 worker.set_stuck(None);
+             }
+-            if sleeping || !queued {
++            // SCRATCH (W): a non-affine worker holds its tasks only while it is still in the turn in which it deferred an idle wake for one; a long batch, which wakes an idle worker as it starts, is not a stall here.
++            let held =
++                queued && (affine || worker.heartbeat.deferred.load(Ordering::Relaxed) == turns);
++            if sleeping || !held {
+                 continue;
+             }
+             if observation.held_since == NOT_SEEN || observation.held_turns != turns {
+diff --git a/crates/native/src/task_service.rs b/crates/native/src/task_service.rs
+index 5b81f32..e88b562 100644
+--- a/crates/native/src/task_service.rs
++++ b/crates/native/src/task_service.rs
+@@ -83,6 +83,8 @@ pub(crate) struct Shared {
+     pub(crate) calibration: crate::counter::Calibration,
+     // Whether any worker's selector worker is affine, so that the stall monitor needs to watch (`design/selector-affinity.md`) and the steal search to check; set as workers enter their drivers.
+     pub(crate) affine: std::sync::atomic::AtomicBool,
++    // SCRATCH (wake-cost W): whether any non-affine worker has kept a lone task without waking an idle worker, so that the stall monitor's look covers non-affine workers too (`worker::defer_local`).
++    pub(crate) deferring: std::sync::atomic::AtomicBool,
+     pub(crate) monitor: crate::monitor::Monitor,
+     #[cfg(test)]
+     pub(crate) paused: Mutex<Option<std::time::Instant>>,
+@@ -163,6 +165,7 @@ impl Shared {
+             #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
+             calibration: Default::default(),
+             affine: std::sync::atomic::AtomicBool::new(false),
++            deferring: std::sync::atomic::AtomicBool::new(false),
+             monitor: crate::monitor::Monitor::new(rescue),
+             #[cfg(test)]
+             paused: Mutex::new(None),
+diff --git a/crates/native/src/worker.rs b/crates/native/src/worker.rs
+index 19074b9..1434855 100644
+--- a/crates/native/src/worker.rs
++++ b/crates/native/src/worker.rs
+@@ -36,6 +36,8 @@ pub(crate) enum Stuck {
+ #[derive(Default)]
+ pub(crate) struct Heartbeat {
+     pub(crate) turns: AtomicUsize,
++    // SCRATCH (wake-cost W): the turn in which this worker last kept a lone task without waking an idle worker (`defer_local`), which the stall monitor's look reads; written only by the owner, on change.
++    pub(crate) deferred: AtomicUsize,
+     // Completed task polls, which tell a long batch from a single stuck poll.
+     #[cfg(any(test, feature = "diagnostics"))]
+     pub(crate) polls: AtomicUsize,
+@@ -219,6 +221,12 @@ impl LocalWorker {
+         &self.queues[2]
+     }
+ 
++    // SCRATCH (W): whether the task just pushed is the only one in this worker's local queues: nothing is left of the batch being run, or in `urgent`.
++    #[inline(always)]
++    fn lone(&self) -> bool {
++        self.queues.iter().map(Worker::len).sum::<usize>() == 1
++    }
++
+     // Freezes the ready queue as the batch to run, leaving the emptied batch to fill, and says whether the batch holds any task. The batch queue is empty: fresh, or run until empty.
+     fn freeze(&self) -> bool {
+         debug_assert!(self.current().is_empty(), "a batch runs until it is empty");
+@@ -292,6 +300,8 @@ pub(crate) fn schedule(shared: &Arc<Shared>, runnable: Runnable) {
+     let mut preferred = runnable.metadata().worker.load(Ordering::Relaxed);
+     // Under exclusive placement a stuck mark moves no task: a task woken for a stuck worker waits for it.
+     let exclusive = shared.exclusive;
++    // SCRATCH (W): whether the kept task is the only one waiting on this worker, which then polls it next.
++    let mut lone = false;
+     let remote = CURRENT_WORKER.with(|current| {
+         let current = current.borrow();
+         if let Some(worker) = current.as_ref() {
+@@ -304,6 +314,7 @@ pub(crate) fn schedule(shared: &Arc<Shared>, runnable: Runnable) {
+                 preferred = worker.identifier;
+                 // During its own timer pass, `urgent`: this worker polls the task before any other, unless an idle worker takes it first.
+                 worker.ready().push(runnable);
++                lone = worker.lone();
+                 return None;
+             }
+         }
+@@ -321,7 +332,9 @@ pub(crate) fn schedule(shared: &Arc<Shared>, runnable: Runnable) {
+         return;
+     }
+     // Publication precedes the sleeping flag exchange. A worker publishes its sleeping flag before rechecking queues, so a racing wake is retained.
+-    if kept {
++    if kept && lone {
++        defer_local(shared, preferred);
++    } else if kept {
+         wake_for_local(shared, preferred, preferred);
+     } else {
+         shared.wake_idle(preferred);
+@@ -361,6 +374,35 @@ fn wake_for_local(shared: &Shared, identifier: usize, preferred: usize) {
+     shared.wake_sleeping(preferred);
+ }
+ 
++/// SCRATCH (wake-cost W): after worker `identifier`, on its own thread, kept a task that is the only one waiting in its local queues, so that it polls it as soon as the current poll returns: wake no idle worker for it, as Tokio sends no notification for a task placed in an empty LIFO slot. The task stays in the queue that the next batch runs, and stealable, so the run order is unchanged. Should the current poll run on, the stall monitor watches as it watches an affine worker's kept tasks (`wake_for_local`), but only until this worker reaches its next turn boundary (`Monitor::look`), and wakes an idle worker to take the task once the worker has held it for `STALL`. Without rescue, or for an affine worker, a worker marked stuck, or under exclusive placement, as `wake_for_local`.
++fn defer_local(shared: &Shared, identifier: usize) {
++    let worker = &shared.workers[identifier];
++    if !shared.rescue
++        || shared.exclusive
++        || worker.affine.load(Ordering::Relaxed)
++        || worker.stuck().is_some()
++    {
++        return wake_for_local(shared, identifier, identifier);
++    }
++    // Its own flag is cleared, as a wake would have, as in an idle turn that wakes its own tasks; `wake_sleeping` would stop at it.
++    if worker.wake_if_sleeping() {
++        return;
++    }
++    let turns = worker.heartbeat.turns.load(Ordering::Relaxed);
++    if worker.heartbeat.deferred.load(Ordering::Relaxed) != turns {
++        worker.heartbeat.deferred.store(turns, Ordering::Relaxed);
++    }
++    if WATCHED.replace(true) {
++        return;
++    }
++    if !shared.deferring.load(Ordering::Relaxed) {
++        shared.deferring.store(true, Ordering::Relaxed);
++    }
++    // As `wake_for_local`'s: pairs with the monitor's when it stops watching.
++    fence(Ordering::SeqCst);
++    shared.monitor.watch();
++}
++
+ // The next worker after `preferred` that is not stuck, or `preferred` if every worker is.
+ fn unstuck(shared: &Shared, preferred: usize) -> usize {
+     let count = shared.workers.len();

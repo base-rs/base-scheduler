@@ -1,0 +1,8 @@
+waiting for the lock 2026-12-31 18:54:27
+lock held, load 0.49 0.40 1.22 2026-12-31 18:54:27
+services settled, service-a: active service-b: active 2026-12-31 18:54:27
+service-a: inactive service-b: inactive 2026-12-31 18:54:27
+measuring for at most 2230 s: python3 -I nothp.py ./measure.sh 2026-12-31 18:54:47
+measured 2026-12-31 19:23:55
+exit 0 at line 1: tee -a results/events.log 2026-12-31 19:23:55
+service-a: active service-b: active 2026-12-31 19:24:01

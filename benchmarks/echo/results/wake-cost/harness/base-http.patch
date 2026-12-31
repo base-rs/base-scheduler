@@ -1,0 +1,1472 @@
+diff -ruN a/benchmarks/bodies/Cargo.toml b/benchmarks/bodies/Cargo.toml
+--- a/benchmarks/bodies/Cargo.toml	2026-12-31 19:28:19.970388965 +1300
++++ b/benchmarks/bodies/Cargo.toml	2026-12-31 09:00:58.974352419 +1300
+@@ -9,10 +9,10 @@
+ [workspace]
+ 
+ [dependencies]
+-base-endpoint = "0.8.0"
++base-endpoint = "0.9.0"
+ base-http = { path = "../.." }
+ base-http1 = { path = "../../crates/http1" }
+-base-scheduler = "=0.9.2"
++base-scheduler = "0.10.0"
+ futures-lite = "2.6.1"
+ libc = "0.2"
+ 
+diff -ruN a/benchmarks/client/Cargo.toml b/benchmarks/client/Cargo.toml
+--- a/benchmarks/client/Cargo.toml	2026-12-31 19:28:19.970388965 +1300
++++ b/benchmarks/client/Cargo.toml	2026-12-31 09:00:58.974409190 +1300
+@@ -13,11 +13,11 @@
+ [dependencies]
+ base-http = { path = "../.." }
+ base-http1 = { path = "../../crates/http1" }
+-base-endpoint = { version = "=0.8.0", features = ["rustls"] }
++base-endpoint = { version = "0.9.0", features = ["rustls"] }
+ base-http-client = { path = "../../crates/client" }
+-base-pool = "=0.9.0"
+-base-scheduler = "=0.9.2"
+-base-scheduler-native = "=0.9.2"
++base-pool = "0.10.0"
++base-scheduler = "0.10.0"
++base-scheduler-native = "0.10.0"
+ futures-lite = "2.6.1"
+ futures-util = { version = "0.3.31", default-features = false, features = ["alloc", "async-await"] }
+ hdrhistogram = { version = "7.5", default-features = false }
+diff -ruN a/benchmarks/hello/Cargo.toml.in b/benchmarks/hello/Cargo.toml.in
+--- a/benchmarks/hello/Cargo.toml.in	1970-01-01 12:00:00.000000000 +1200
++++ b/benchmarks/hello/Cargo.toml.in	2026-12-31 09:05:37.598068165 +1300
+@@ -0,0 +1,190 @@
++[package]
++name = "base-http-hello-benchmark"
++version = "0.0.0"
++edition = "2024"
++rust-version = "1.92"
++publish = false
++
++[features]
++profile-tools = ["dep:allocation-counter", "dep:rustc-demangle"]
++
++[[bin]]
++name = "profile-symbols"
++path = "src/bin/profile_symbols.rs"
++required-features = ["profile-tools"]
++
++[[bin]]
++name = "allocation-probe"
++path = "src/bin/allocation_probe.rs"
++required-features = ["profile-tools"]
++
++[dependencies]
++base-endpoint = { version = "0.9.0", features = ["rustls"] }
++base-http = { path = "../.." }
++base-http-server = { path = "../../crates/server" }
++base-http1 = { path = "../../crates/http1" }
++base-scheduler = "0.10.0"
++base-scheduler-native = "0.10.0"
++base-scheduler-selector = "0.10.0"
++base-scheduler-tokio = "0.10.0"
++futures-lite = "2.6.1"
++futures-util = { version = "0.3.31", default-features = false, features = ["alloc", "async-await"] }
++http-body-util = "0.1.3"
++hyper = { version = "=1.12.0", features = ["http1", "server"] }
++hyper-util = { version = "=0.1.21", features = ["tokio"] }
++tokio = { version = "=1.54.1", features = ["rt", "net", "time", "io-util"] }
++# The HTTPS backends' TLS, on aws-lc-rs for both Base and Hyper.
++rustls = { version = "=0.23.49", default-features = false, features = ["std", "aws_lc_rs"] }
++tokio-rustls = { version = "=0.26.6", default-features = false, features = ["aws_lc_rs"] }
++allocation-counter = { version = "=0.8.1", optional = true }
++rustc-demangle = { version = "=0.1.28", optional = true }
++
++[target.'cfg(target_os = "linux")'.dependencies]
++base-scheduler-iouring = "0.10.0"
++
++[profile.release]
++debug = 1
++
++# Scenarios for `base-benchmark` 0.4 and `cargo bake benchmark:* --manifest-path benchmarks/hello/Cargo.toml`. Each is a multi-process scenario: the server is the subject, a service whose ready line is the address it bound, and its backends are the variants; the client is base-benchmark-load, an external program installed at a pinned version and given with `--program load=PATH`, the same for every subject. CPU placement is given per run with `--role-cpus`, so no CPU numbers appear here; readme.md gives each measuring host's placement, as under Placement on hana.
++# Every client validates every response. A smoke run warns about invalid responses rather than failing on them, so the smoke arguments add `--fail-on invalid`, failing the sample instead: a correct server, raw controls included at one request outstanding per connection, never sends one. Measured runs mark the window's start 500 ms before it (`--window-lead`), rather than the client's default 100 ms, since an acknowledgement after the window's start fails the run: it tolerates five times the default's delay, though not the roughly 650 ms of one load spike, whose acknowledgement came 551 ms after the window began and which only an idle host avoids. The services' window then also covers up to 500 ms of the warmup's load, about 6% of the 8-second window, at the window's load for every subject. See readme.md.
++[package.metadata.base-benchmark]
++binary = "base-http-hello-benchmark"
++# The full HTTP modes of the backend table in readme.md.
++variants = [
++    { name = "base-native", arguments = ["base-native"] },
++    { name = "base-iouring", arguments = ["base-iouring"] },
++    { name = "base-tokio", arguments = ["base-tokio"] },
++    { name = "hyper-tokio", arguments = ["hyper-tokio"] },
++    { name = "base-native-background", arguments = ["base-native-background"] },
++    { name = "hyper-task-tokio", arguments = ["hyper-task-tokio"] },
++]
++
++# Closed loop: 64 persistent connections, one request outstanding on each, as the default wrk comparison in run.py. The client runs two workers, which need two physical cores: on hana, one worker was busy for 96–100% of the window in both closed-loop scenarios, and limited raw-closed to about 94% of what two workers on two cores drove, with neither of them saturated (results/client-layout-20261109).
++[[package.metadata.base-benchmark.scenario]]
++name = "http-closed"
++
++[[package.metadata.base-benchmark.scenario.role]]
++name = "server"
++kind = "service"
++subject = true
++ready = "{address}"
++
++[[package.metadata.base-benchmark.scenario.role]]
++name = "client"
++kind = "driver"
++external = "load"
++invalid-responses = "responses_invalid"
++arguments = ["closed", "--address", "{server.address}", "--connections", "64", "--workers", "2", "--body", "Hello, world!", "--expect-header", "Content-Type: text/plain", "--expect-header", "Content-Length: 13"]
++smoke-arguments = ["--warmup", "100ms", "--duration", "200ms", "--fail-on", "invalid"]
++measure-arguments = ["--warmup", "2s", "--duration", "8s", "--window-lead", "500ms"]
++
++# Open loop at a fixed offered rate. In base-benchmark-load's evaluation on hana (results/2026-11-09-hana), one client worker was busy for about 65% of the window at this rate, and base-native and hyper-tokio served 185,000–205,000 requests per second in the closed loop.
++[[package.metadata.base-benchmark.scenario]]
++name = "http-rate"
++
++[[package.metadata.base-benchmark.scenario.role]]
++name = "server"
++kind = "service"
++subject = true
++ready = "{address}"
++
++[[package.metadata.base-benchmark.scenario.role]]
++name = "client"
++kind = "driver"
++external = "load"
++invalid-responses = "responses_invalid"
++arguments = ["rate", "--address", "{server.address}", "--rate", "100k", "--connections", "64", "--workers", "1", "--body", "Hello, world!", "--expect-header", "Content-Type: text/plain", "--expect-header", "Content-Length: 13"]
++smoke-arguments = ["--warmup", "100ms", "--duration", "200ms", "--fail-on", "invalid"]
++measure-arguments = ["--warmup", "2s", "--duration", "8s", "--window-lead", "500ms"]
++
++# The raw controls read once and write one fixed response, ignoring request framing, so they serve an HTTP client correctly only with one request outstanding per connection, the client's default depth. Their response is byte-for-byte the HTTP modes', so it is checked the same way. The client runs two workers, as in http-closed.
++[[package.metadata.base-benchmark.scenario]]
++name = "raw-closed"
++variants = [
++    { name = "base-native-raw", arguments = ["base-native-raw"] },
++    { name = "base-iouring-raw", arguments = ["base-iouring-raw"] },
++    { name = "base-iouring-owned-raw", arguments = ["base-iouring-owned-raw"] },
++    { name = "base-tokio-raw", arguments = ["base-tokio-raw"] },
++    { name = "tokio-raw", arguments = ["tokio-raw"] },
++    { name = "tokio-task-raw", arguments = ["tokio-task-raw"] },
++]
++
++[[package.metadata.base-benchmark.scenario.role]]
++name = "server"
++kind = "service"
++subject = true
++ready = "{address}"
++
++[[package.metadata.base-benchmark.scenario.role]]
++name = "client"
++kind = "driver"
++external = "load"
++invalid-responses = "responses_invalid"
++arguments = ["closed", "--address", "{server.address}", "--connections", "64", "--workers", "2", "--depth", "1", "--body", "Hello, world!", "--expect-header", "Content-Type: text/plain", "--expect-header", "Content-Length: 13"]
++smoke-arguments = ["--warmup", "100ms", "--duration", "200ms", "--fail-on", "invalid"]
++measure-arguments = ["--warmup", "2s", "--duration", "8s", "--window-lead", "500ms"]
++
++# The raw controls at the fixed rate of http-rate, as fixed_rate.py compares them.
++[[package.metadata.base-benchmark.scenario]]
++name = "raw-rate"
++variants = [
++    { name = "base-native-raw", arguments = ["base-native-raw"] },
++    { name = "base-iouring-raw", arguments = ["base-iouring-raw"] },
++    { name = "base-iouring-owned-raw", arguments = ["base-iouring-owned-raw"] },
++    { name = "base-tokio-raw", arguments = ["base-tokio-raw"] },
++    { name = "tokio-raw", arguments = ["tokio-raw"] },
++    { name = "tokio-task-raw", arguments = ["tokio-task-raw"] },
++]
++
++[[package.metadata.base-benchmark.scenario.role]]
++name = "server"
++kind = "service"
++subject = true
++ready = "{address}"
++
++[[package.metadata.base-benchmark.scenario.role]]
++name = "client"
++kind = "driver"
++external = "load"
++invalid-responses = "responses_invalid"
++arguments = ["rate", "--address", "{server.address}", "--rate", "100k", "--connections", "64", "--workers", "1", "--depth", "1", "--body", "Hello, world!", "--expect-header", "Content-Type: text/plain", "--expect-header", "Content-Length: 13"]
++smoke-arguments = ["--warmup", "100ms", "--duration", "200ms", "--fail-on", "invalid"]
++measure-arguments = ["--warmup", "2s", "--duration", "8s", "--window-lead", "500ms"]
++
++# Connection placement, as http-closed: base_http_server::Server::run given the scheduler, polling every connection within its future on one worker, against given a scope of the scheduler's scoped spawn, running each connection as its own task, on one worker and on two. Only trees with Server, from M6, have these modes. Every variant shares the server role's CPUs, so give it two, SMT siblings on hana, for the two workers.
++[[package.metadata.base-benchmark.scenario]]
++name = "http-closed-placement"
++variants = [
++    { name = "base-native", arguments = ["base-native"] },
++    { name = "base-native-spawned", arguments = ["base-native-spawned"] },
++    { name = "base-native-spawned-2", arguments = ["base-native-spawned-2"] },
++]
++
++[[package.metadata.base-benchmark.scenario.role]]
++name = "server"
++kind = "service"
++subject = true
++ready = "{address}"
++
++[[package.metadata.base-benchmark.scenario.role]]
++name = "client"
++kind = "driver"
++external = "load"
++invalid-responses = "responses_invalid"
++arguments = ["closed", "--address", "{server.address}", "--connections", "64", "--workers", "2", "--body", "Hello, world!", "--expect-header", "Content-Type: text/plain", "--expect-header", "Content-Length: 13"]
++smoke-arguments = ["--warmup", "100ms", "--duration", "200ms", "--fail-on", "invalid"]
++measure-arguments = ["--warmup", "2s", "--duration", "8s", "--window-lead", "500ms"]
++
++
++
++
++
++
++# SCRATCH (timer lateness): the scheduler under test.
++[patch.crates-io]
++base-scheduler = { path = "TREE" }
++base-scheduler-native = { path = "TREE/crates/native" }
++base-scheduler-selector = { path = "TREE/crates/selector" }
++base-scheduler-timers = { path = "TREE/crates/timers" }
++base-scheduler-tokio = { path = "TREE/crates/tokio" }
++base-scheduler-iouring = { path = "TREE/crates/iouring" }
+diff -ruN a/benchmarks/hello/src/main.rs b/benchmarks/hello/src/main.rs
+--- a/benchmarks/hello/src/main.rs	2026-12-31 19:28:19.349980671 +1300
++++ b/benchmarks/hello/src/main.rs	2026-12-31 18:47:47.537613970 +1300
+@@ -28,8 +28,100 @@
+ type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+ const BODY: &[u8] = b"Hello, world!";
+ const CONNECTION_COUNT_LIMIT: usize = 1024;
++// SCRATCH (conn-tasks): the worker count of every Native subject.
++fn ct_workers() -> usize {
++    std::env::var("CT_WORKERS").ok().and_then(|n| n.parse().ok()).unwrap_or(1)
++}
++
+ // Keep Native's stall rescue on, the default, so the benchmark measures what users get. base-scheduler suggests turning it off for benchmarks, but on this benchmark its monitor thread used no CPU ticks over about 1.1 million requests.
+-const STALL_RESCUE: bool = true;
++// SCRATCH (diag): CT_RESCUE=0 turns stall rescue off.
++fn stall_rescue() -> bool {
++    std::env::var_os("CT_RESCUE").is_none_or(|value| value != "0")
++}
++
++
++// SCRATCH (timer lateness): sleep 1 ms at a time, reporting the lateness of each wake beyond it every 2 s.
++async fn sleeper<S: Clock>(scheduler: &S) {
++    let mut late: Vec<u32> = Vec::new();
++    // SCRATCH (diag): wakes on a different thread from the sleep's registration, and the lateness of each kind.
++    let (mut moved, mut stayed): (Vec<u32>, Vec<u32>) = (Vec::new(), Vec::new());
++    let mut window = std::time::Instant::now();
++    loop {
++        let start = std::time::Instant::now();
++        let before = std::thread::current().id();
++        let _ = scheduler.sleep(std::time::Duration::from_millis(1), &Cancellation::never()).await;
++        let over = start.elapsed().saturating_sub(std::time::Duration::from_millis(1));
++        let over = over.as_micros().min(u32::MAX as u128) as u32;
++        late.push(over);
++        if std::thread::current().id() == before { stayed.push(over) } else { moved.push(over) }
++        if window.elapsed() >= std::time::Duration::from_secs(2) {
++            fn at(values: &mut Vec<u32>, q: f64) -> u32 {
++                if values.is_empty() { return 0; }
++                values.sort_unstable();
++                values[((values.len() as f64 * q) as usize).min(values.len() - 1)]
++            }
++            let (n, p50, p99, max) = (late.len(), at(&mut late, 0.5), at(&mut late, 0.99), at(&mut late, 1.0));
++            eprintln!("LATE {} {} {} {} {} {} {} {} {}", n, p50, p99, max, moved.len(), at(&mut moved, 0.5), at(&mut moved, 0.99), at(&mut stayed, 0.5), at(&mut stayed, 0.99));
++            late.clear(); moved.clear(); stayed.clear();
++            window = std::time::Instant::now();
++        }
++    }
++}
++
++// SCRATCH (trade-offs, hand-off): a plain thread wakes this task about every 1 ms, once the last wake was seen; the
++// task's wake lands in the inbox of the worker that last polled it, as a cross-worker queue's or a remote body's does.
++// Per window of about 2 s, the latency from the wake to the poll, in µs: "XW n p50 p99 max".
++async fn handoff() {
++    use std::sync::atomic::{AtomicU64, Ordering};
++    struct Shared {
++        waker: std::sync::Mutex<Option<std::task::Waker>>,
++        sent: AtomicU64,
++    }
++    let epoch = std::time::Instant::now();
++    let shared = Arc::new(Shared { waker: std::sync::Mutex::new(None), sent: AtomicU64::new(0) });
++    let remote = Arc::clone(&shared);
++    std::thread::spawn(move || loop {
++        std::thread::sleep(std::time::Duration::from_millis(1));
++        if remote.sent.load(Ordering::Acquire) != 0 {
++            continue;
++        }
++        let waker = remote.waker.lock().unwrap().clone();
++        if let Some(waker) = waker {
++            remote.sent.store((epoch.elapsed().as_nanos() as u64).max(1), Ordering::Release);
++            waker.wake();
++        }
++    });
++    let mut latencies: Vec<u32> = Vec::new();
++    let mut window = std::time::Instant::now();
++    std::future::poll_fn(|context| {
++        *shared.waker.lock().unwrap() = Some(context.waker().clone());
++        let sent = shared.sent.swap(0, Ordering::AcqRel);
++        if sent != 0 {
++            let now = epoch.elapsed().as_nanos() as u64;
++            latencies.push((now.saturating_sub(sent) / 1000).min(u32::MAX as u64) as u32);
++        }
++        if window.elapsed() >= std::time::Duration::from_secs(2) {
++            latencies.sort_unstable();
++            let at = |q: f64| latencies.get(((latencies.len() as f64 * q) as usize).min(latencies.len().saturating_sub(1))).copied().unwrap_or(0);
++            eprintln!("XW {} {} {} {}", latencies.len(), at(0.5), at(0.99), latencies.last().copied().unwrap_or(0));
++            latencies.clear();
++            window = std::time::Instant::now();
++        }
++        std::task::Poll::<()>::Pending
++    })
++    .await
++}
++
++fn spin() -> std::time::Duration {
++    static SPIN: std::sync::OnceLock<std::time::Duration> = std::sync::OnceLock::new();
++    *SPIN.get_or_init(|| {
++        std::time::Duration::from_micros(std::env::var("CT_SPIN_US").ok().and_then(|n| n.parse().ok()).unwrap_or(0))
++    })
++}
++
++fn sleeper_on() -> bool {
++    std::env::var_os("CT_SLEEPER").is_some()
++}
+ 
+ struct Hello;
+ impl<'h> Handler<'h, ServerContext> for Hello {
+@@ -47,6 +139,14 @@
+         // Match Hyper's service closure: the unused request is dropped before
+         // returning a future, which constructs a fresh response when polled.
+         async {
++            // SCRATCH (trade-offs): with CT_SPIN_US, compute for that long first, as a handler with work to do.
++            let spin = spin();
++            if !spin.is_zero() {
++                let start = std::time::Instant::now();
++                while start.elapsed() < spin {
++                    std::hint::spin_loop();
++                }
++            }
+             let mut response = Response::new(Status::OK, BufferedBody::from(BODY));
+             response.fields.add("Content-Type", "text/plain").unwrap();
+             Ok(response)
+@@ -185,7 +285,31 @@
+     }
+ }
+ 
++
++// SCRATCH (trade-offs): with TL_COUNTERS_FILE set, write the scheduler's counters there every 100 ms: driver turns,
++// checks and boundaries within batches, monitor passes, rescues and timers rescued (base_scheduler_native::tl_counters).
++fn tl_reporter() {
++    if let Some(path) = std::env::var_os("TL_COUNTERS_FILE") {
++        std::thread::spawn(move || {
++            let temporary = {
++                let mut temporary = path.clone();
++                temporary.push(".tmp");
++                temporary
++            };
++            loop {
++                let c = base_scheduler_native::tl_counters();
++                let line = format!("{} {} {} {} {} {}\n", c[0], c[1], c[2], c[3], c[4], c[5]);
++                if std::fs::write(&temporary, line).is_ok() {
++                    let _ = std::fs::rename(&temporary, &path);
++                }
++                std::thread::sleep(std::time::Duration::from_millis(100));
++            }
++        });
++    }
++}
++
+ fn main() -> Result<()> {
++    tl_reporter();
+     match std::env::args().nth(1).as_deref() {
+         Some(backend @ ("base-native" | "base-native-background" | "base-native-raw" | "base-native-tls")) => {
+             let scheduler = Arc::new(if backend == "base-native-background" {
+@@ -196,15 +320,21 @@
+                             blocking_operation_queue_length_limit: CONNECTION_COUNT_LIMIT - 1,
+                         },
+                     )?,
+-                    base_scheduler_native::NativeExecutorOptions { worker_count: 1, stall_rescue: STALL_RESCUE, ..Default::default() },
++                    base_scheduler_native::NativeExecutorOptions { worker_count: 1, stall_rescue: stall_rescue(), ..Default::default() },
+                 )?
+             } else {
+                 NativeScheduler::with_options(NativeOptions {
+-                    worker_count: 1, blocking_operation_thread_count: 1,
+-                    blocking_operation_queue_length_limit: CONNECTION_COUNT_LIMIT - 1, stall_rescue: STALL_RESCUE,
++                    worker_count: ct_workers(), blocking_operation_thread_count: 1,
++                    blocking_operation_queue_length_limit: CONNECTION_COUNT_LIMIT - 1, stall_rescue: stall_rescue(),
+                     ..Default::default()
+                 })?
+             });
++            let _sleeper = if sleeper_on() {
++                let shared = scheduler.clone();
++                Some(scheduler.spawn(async move { sleeper(shared.as_ref()).await })?)
++            } else {
++                None
++            };
+             let shared = scheduler.clone();
+             let raw = backend == "base-native-raw";
+             let encrypted = backend == "base-native-tls";
+@@ -223,11 +353,25 @@
+             scheduler.block_on(scheduler.shutdown());
+             result
+         }
++        // SCRATCH (conn-tasks): the raw server, each connection an unscoped Native task.
++        Some("base-native-tasks-raw") => {
++            let scheduler = Arc::new(NativeScheduler::with_options(NativeOptions {
++                worker_count: ct_workers(), blocking_operation_thread_count: 1,
++                blocking_operation_queue_length_limit: CONNECTION_COUNT_LIMIT - 1, stall_rescue: stall_rescue(),
++                ..Default::default()
++            })?);
++            let server = scheduler.spawn(raw::base_task_server::<_, false>(scheduler.clone()))?;
++            let result = scheduler
++                .block_on(server)
++                .map_err(|error| std::io::Error::other(error.to_string()))?;
++            scheduler.block_on(scheduler.shutdown());
++            result
++        }
+         Some(backend @ ("base-native-spawned" | "base-native-spawned-2")) => {
+             let scheduler = NativeScheduler::with_options(NativeOptions {
+-                worker_count: if backend == "base-native-spawned-2" { 2 } else { 1 },
++                worker_count: if backend == "base-native-spawned-2" { 2 } else { ct_workers() },
+                 blocking_operation_thread_count: 1,
+-                blocking_operation_queue_length_limit: CONNECTION_COUNT_LIMIT - 1, stall_rescue: STALL_RESCUE,
++                blocking_operation_queue_length_limit: CONNECTION_COUNT_LIMIT - 1, stall_rescue: stall_rescue(),
+                 ..Default::default()
+             })?;
+             // Spawned connections borrow the options, so they outlive the scope.
+@@ -235,6 +379,16 @@
+             // The scope's root runs on this thread, so the accept loop runs as a task of
+             // the scope, on a worker, as base-native's does; this thread only waits.
+             let result = scheduler.scope(async |scope| {
++                let _handoff = if sleeper_on() {
++                    Some(scope.spawn(handoff()).map_err(|error| std::io::Error::other(error.to_string()))?)
++                } else {
++                    None
++                };
++                let _sleeper = if sleeper_on() {
++                    Some(scope.spawn(sleeper(scope.scheduler())).map_err(|error| std::io::Error::other(error.to_string()))?)
++                } else {
++                    None
++                };
+                 scope
+                     .spawn(base_server(scope, &options))
+                     .map_err(|error| std::io::Error::other(error.to_string()))?
+@@ -256,7 +410,7 @@
+                 ..Default::default()
+             }, 1)?;
+             let scheduler = Arc::new(NativeScheduler::with_drivers(selector, drivers,
+-                base_scheduler_native::NativeExecutorOptions { worker_count: 1, stall_rescue: STALL_RESCUE, ..Default::default() })?);
++                base_scheduler_native::NativeExecutorOptions { worker_count: 1, stall_rescue: stall_rescue(), ..Default::default() })?);
+             let shared = scheduler.clone();
+             let raw = backend.ends_with("-raw");
+             let owned_receive = backend.starts_with("base-iouring-owned-");
+diff -ruN a/benchmarks/websocket/Cargo.toml.in b/benchmarks/websocket/Cargo.toml.in
+--- a/benchmarks/websocket/Cargo.toml.in	1970-01-01 12:00:00.000000000 +1200
++++ b/benchmarks/websocket/Cargo.toml.in	2026-12-31 09:05:37.602160309 +1300
+@@ -0,0 +1,72 @@
++[package]
++name = "base-http-websocket-benchmark"
++version = "0.0.0"
++edition = "2024"
++rust-version = "1.92"
++publish = false
++
++[workspace]
++
++[[bin]]
++name = "codec"
++path = "src/codec.rs"
++
++[[bin]]
++name = "session"
++path = "src/session.rs"
++
++[[bin]]
++name = "fanout"
++path = "src/fanout.rs"
++
++[[bin]]
++name = "send"
++path = "src/send.rs"
++
++[[bin]]
++name = "echo-server"
++path = "src/echo_server.rs"
++
++[[bin]]
++name = "echo-load"
++path = "src/echo_load.rs"
++
++[dependencies]
++# A session's reading through an upgraded HTTP/1 connection.
++base-endpoint = "0.9.0"
++base-http = { path = "../.." }
++base-http1 = { path = "../../crates/http1" }
++base-scheduler = "0.10.0"
++base-http-websocket = { path = "../../crates/websocket" }
++# The end-to-end echo benchmark's servers and client.
++base-http-server = { path = "../../crates/server" }
++base-scheduler-native = "0.10.0"
++futures-util = { version = "0.3.31", default-features = false, features = ["sink"] }
++tokio-tungstenite = { version = "=0.30.0", default-features = false, features = ["handshake"] }
++# Compared for decoding and unmasking, as servers receiving masked frames.
++fastwebsockets = { version = "=0.10.0", default-features = false, features = ["unstable-split", "upgrade", "simd"] }
++# SCRATCH (fws-h2h): fastwebsockets' own echo server, on hyper.
++hyper = { version = "1", features = ["server", "http1"] }
++hyper-util = { version = "0.1", features = ["tokio"] }
++http-body-util = "0.1"
++futures-lite = "2.6.1"
++libc = "0.2"
++tokio = { version = "1", default-features = false, features = ["rt", "net", "io-util", "time", "sync"] }
++tungstenite = { version = "=0.30.0", default-features = false }
++
++[profile.release]
++debug = 1
++
++
++
++
++
++
++# SCRATCH (timer lateness): the scheduler under test.
++[patch.crates-io]
++base-scheduler = { path = "TREE" }
++base-scheduler-native = { path = "TREE/crates/native" }
++base-scheduler-selector = { path = "TREE/crates/selector" }
++base-scheduler-timers = { path = "TREE/crates/timers" }
++base-scheduler-tokio = { path = "TREE/crates/tokio" }
++base-scheduler-iouring = { path = "TREE/crates/iouring" }
+diff -ruN a/benchmarks/websocket/src/echo_load.rs b/benchmarks/websocket/src/echo_load.rs
+--- a/benchmarks/websocket/src/echo_load.rs	2026-12-31 19:28:19.515696094 +1300
++++ b/benchmarks/websocket/src/echo_load.rs	2026-12-31 18:47:47.537613970 +1300
+@@ -22,7 +22,7 @@
+ };
+ 
+ use tokio::{
+-    io::{AsyncReadExt, AsyncWriteExt},
++    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
+     net::TcpStream,
+ };
+ 
+@@ -78,7 +78,10 @@
+ }
+ 
+ // Read one unmasked binary frame's payload into `payload`.
+-async fn receive(stream: &mut TcpStream, payload: &mut Vec<u8>) -> std::io::Result<()> {
++async fn receive(
++    stream: &mut (impl AsyncRead + Unpin),
++    payload: &mut Vec<u8>,
++) -> std::io::Result<()> {
+     let mut header = [0; 2];
+     stream.read_exact(&mut header).await?;
+     assert_eq!(header[0], 0x82, "a final binary frame");
+@@ -106,14 +109,13 @@
+ }
+ 
+ async fn connection(
+-    address: SocketAddr,
++    mut stream: TcpStream,
+     size: usize,
+     measuring: Arc<AtomicBool>,
+     stop: Arc<AtomicBool>,
+ ) -> Counts {
+     let payload: Vec<u8> = (0..size).map(|index| (index * 7) as u8).collect();
+     let frame = frame(&payload);
+-    let mut stream = open(address).await.expect("a connection");
+     let mut echo = Vec::with_capacity(size);
+     let mut counts = Counts {
+         messages: 0,
+@@ -128,7 +130,7 @@
+             counts.messages += 1;
+             counts
+                 .latencies
+-                .push(start.elapsed().as_micros().min(u128::from(u32::MAX)) as u32);
++                .push(start.elapsed().as_nanos().min(u128::from(u32::MAX)) as u32);
+         }
+     }
+     // Close, and wait for the server to end the connection.
+@@ -141,6 +143,9 @@
+ }
+ 
+ fn main() {
++    if std::env::var_os("ECHO_BROADCAST").is_some() {
++        return broadcast::main();
++    }
+     let arguments: Vec<String> = std::env::args().skip(1).collect();
+     let address: SocketAddr = arguments[0].parse().expect("an address");
+     let size: usize = arguments[1].parse().expect("a size");
+@@ -165,10 +170,19 @@
+                     .build()
+                     .unwrap();
+                 runtime.block_on(async {
+-                    let tasks: Vec<_> = (0..count)
+-                        .map(|_| {
++                    // SCRATCH (fws-h2h): opened one after another, each once
++                    // the last is upgraded, as fastwebsockets' load_test
++                    // opens them, rather than in one burst, which overflows
++                    // a listen backlog of 128.
++                    let mut streams = Vec::with_capacity(count);
++                    for _ in 0..count {
++                        streams.push(open(address).await.expect("a connection"));
++                    }
++                    let tasks: Vec<_> = streams
++                        .into_iter()
++                        .map(|stream| {
+                             tokio::spawn(connection(
+-                                address,
++                                stream,
+                                 size,
+                                 Arc::clone(&measuring),
+                                 Arc::clone(&stop),
+@@ -187,6 +201,8 @@
+     std::thread::sleep(Duration::from_secs_f64(warmup));
+     measuring.store(true, Ordering::Relaxed);
+     let start = Instant::now();
++    // SCRATCH (fws-h2h): the harness starts its counters on this line.
++    eprintln!("measuring");
+     std::thread::sleep(Duration::from_secs_f64(seconds));
+     measuring.store(false, Ordering::Relaxed);
+     let elapsed = start.elapsed().as_secs_f64();
+@@ -210,9 +226,157 @@
+             .unwrap_or(0)
+     };
+     println!(
+-        "{{\"size\":{size},\"connections\":{connections},\"messages_per_second\":{:.0},\"p50_us\":{},\"p99_us\":{}}}",
++        "{{\"size\":{size},\"connections\":{connections},\"messages_per_second\":{:.0},\"p50_us\":{:.2},\"p99_us\":{:.2},\"p999_us\":{:.2}}}",
+         messages as f64 / elapsed,
+-        percentile(0.5),
+-        percentile(0.99)
++        f64::from(percentile(0.5)) / 1e3,
++        f64::from(percentile(0.99)) / 1e3,
++        f64::from(percentile(0.999)) / 1e3
+     );
+ }
++
++// SCRATCH (fws-h2h): with `ECHO_BROADCAST` set, the broadcast client, with
++// the same arguments: `CONNECTIONS` connections over `THREADS` threads, the
++// first of which publishes one message at a time, each sent on once every
++// connection, its own included, has received the last one in full, a closed
++// loop; it prints broadcasts and deliveries a second and the latency to the
++// last delivery.
++mod broadcast {
++    use super::*;
++    use std::sync::{Barrier, Mutex, atomic::AtomicUsize};
++    use tokio::sync::Notify;
++
++    struct Shared {
++        connections: usize,
++        received: AtomicUsize,
++        done: Notify,
++        ready: Barrier,
++    }
++
++    async fn receiver(
++        mut read: impl AsyncRead + Unpin,
++        payload: Arc<Vec<u8>>,
++        shared: Arc<Shared>,
++    ) {
++        let mut message = Vec::with_capacity(payload.len());
++        loop {
++            if receive(&mut read, &mut message).await.is_err() {
++                return;
++            }
++            assert!(message == *payload, "the broadcast is what was sent");
++            if shared.received.fetch_add(1, Ordering::AcqRel) + 1 == shared.connections {
++                shared.done.notify_one();
++            }
++        }
++    }
++
++    pub fn main() {
++        let arguments: Vec<String> = std::env::args().skip(1).collect();
++        let address: SocketAddr = arguments[0].parse().expect("an address");
++        let size: usize = arguments[1].parse().expect("a size");
++        let connections: usize = arguments[2].parse().expect("a connection count");
++        let seconds: f64 = arguments[3].parse().expect("seconds");
++        let threads: usize = arguments.get(4).map_or(1, |t| t.parse().unwrap());
++        let warmup: f64 = arguments.get(5).map_or(1.0, |w| w.parse().unwrap());
++        let payload: Arc<Vec<u8>> = Arc::new((0..size).map(|index| (index * 7) as u8).collect());
++        let shared = Arc::new(Shared {
++            connections,
++            received: AtomicUsize::new(0),
++            done: Notify::new(),
++            ready: Barrier::new(threads + 1),
++        });
++        let results: Arc<Mutex<Option<(u64, Vec<u32>, f64)>>> = Arc::new(Mutex::new(None));
++        for thread in 0..threads {
++            let count = connections / threads + usize::from(thread < connections % threads);
++            let shared = Arc::clone(&shared);
++            let payload = Arc::clone(&payload);
++            let results = Arc::clone(&results);
++            std::thread::spawn(move || {
++                let runtime = tokio::runtime::Builder::new_current_thread()
++                    .enable_all()
++                    .build()
++                    .unwrap();
++                runtime.block_on(async move {
++                    let mut publisher = None;
++                    // A write half dropped shuts the connection's sending
++                    // side, which the server takes as its end: kept.
++                    let mut kept = Vec::new();
++                    for index in 0..count {
++                        let stream = open(address).await.expect("a connection");
++                        let (read, write) = stream.into_split();
++                        if thread == 0 && index == 0 {
++                            publisher = Some(write);
++                        } else {
++                            kept.push(write);
++                        }
++                        tokio::spawn(receiver(read, Arc::clone(&payload), Arc::clone(&shared)));
++                    }
++                    // Every connection is open, on every thread, before the
++                    // first message.
++                    shared.ready.wait();
++                    let Some(mut write) = publisher else {
++                        std::future::pending::<()>().await;
++                        unreachable!()
++                    };
++                    tokio::time::sleep(Duration::from_millis(200)).await;
++                    let frame = frame(&payload);
++                    let warm = Instant::now() + Duration::from_secs_f64(warmup);
++                    let mut measured = None::<Instant>;
++                    let mut broadcasts = 0u64;
++                    let mut latencies = Vec::new();
++                    loop {
++                        let now = Instant::now();
++                        if now >= warm && measured.is_none() {
++                            measured = Some(now);
++                            eprintln!("measuring");
++                        }
++                        if let Some(since) = measured
++                            && since.elapsed().as_secs_f64() >= seconds
++                        {
++                            *results.lock().unwrap() =
++                                Some((broadcasts, latencies, since.elapsed().as_secs_f64()));
++                            return;
++                        }
++                        shared.received.store(0, Ordering::Release);
++                        let start = Instant::now();
++                        write.write_all(&frame).await.expect("a write");
++                        shared.done.notified().await;
++                        if measured.is_some() {
++                            broadcasts += 1;
++                            latencies
++                                .push(start.elapsed().as_nanos().min(u128::from(u32::MAX)) as u32);
++                        }
++                    }
++                });
++            });
++        }
++        shared.ready.wait();
++        let (broadcasts, mut latencies, elapsed) = loop {
++            if let Some(result) = results.lock().unwrap().take() {
++                break result;
++            }
++            std::thread::sleep(Duration::from_millis(20));
++        };
++        latencies.sort_unstable();
++        let percentile = |fraction: f64| {
++            f64::from(
++                latencies
++                    .get(
++                        ((latencies.len() as f64 * fraction) as usize)
++                            .min(latencies.len().saturating_sub(1)),
++                    )
++                    .copied()
++                    .unwrap_or(0),
++            ) / 1e3
++        };
++        println!(
++            "{{\"size\":{size},\"connections\":{connections},\"broadcasts_per_second\":{:.0},\"messages_per_second\":{:.0},\"p50_us\":{:.2},\"p99_us\":{:.2},\"p999_us\":{:.2}}}",
++            broadcasts as f64 / elapsed,
++            (broadcasts * connections as u64) as f64 / elapsed,
++            percentile(0.5),
++            percentile(0.99),
++            percentile(0.999)
++        );
++        // The receivers never end; the servers see the connections reset.
++        std::process::exit(0);
++    }
++}
+diff -ruN a/benchmarks/websocket/src/echo_server.rs b/benchmarks/websocket/src/echo_server.rs
+--- a/benchmarks/websocket/src/echo_server.rs	2026-12-31 19:28:19.515696094 +1300
++++ b/benchmarks/websocket/src/echo_server.rs	2026-12-31 18:47:47.537613970 +1300
+@@ -25,7 +25,35 @@
+ //! It prints the address it bound on its first line.
+ use std::{convert::Infallible, net::SocketAddr};
+ 
++// SCRATCH (fws-h2h): the broadcast subjects' hub.
++#[path = "hub.rs"]
++mod hub;
++
++
++// SCRATCH (trade-offs): with TL_COUNTERS_FILE set, write the scheduler's counters there every 100 ms: driver turns,
++// checks and boundaries within batches, monitor passes, rescues and timers rescued (base_scheduler_native::tl_counters).
++fn tl_reporter() {
++    if let Some(path) = std::env::var_os("TL_COUNTERS_FILE") {
++        std::thread::spawn(move || {
++            let temporary = {
++                let mut temporary = path.clone();
++                temporary.push(".tmp");
++                temporary
++            };
++            loop {
++                let c = base_scheduler_native::tl_counters();
++                let line = format!("{} {} {} {} {} {}\n", c[0], c[1], c[2], c[3], c[4], c[5]);
++                if std::fs::write(&temporary, line).is_ok() {
++                    let _ = std::fs::rename(&temporary, &path);
++                }
++                std::thread::sleep(std::time::Duration::from_millis(100));
++            }
++        });
++    }
++}
++
+ fn main() -> Result<(), Box<dyn std::error::Error>> {
++    tl_reporter();
+     let mut arguments = std::env::args().skip(1);
+     let subject = arguments.next().ok_or("a subject")?;
+     let address: SocketAddr = arguments
+@@ -33,10 +61,16 @@
+         .unwrap_or_else(|| "127.0.0.1:0".to_owned())
+         .parse()?;
+     match subject.as_str() {
+-        "base" => base::run(address, false),
+-        "base-duplex" => base::run(address, true),
++        "base" => base::run(address, false, false),
++        "base-duplex" => base::run(address, true, false),
++        "base-broadcast" => base::run(address, true, true),
++        // SCRATCH (conn-tasks): each connection a task of a scope.
++        "base-scoped" => base::run_scoped(address, false, false),
++        "base-broadcast-scoped" => base::run_scoped(address, true, true),
+         "tungstenite" => tungstenite::run(address),
+         "fastwebsockets" => fast::run(address),
++        "fastwebsockets-broadcast" => fast::run_broadcast(address),
++        "fastwebsockets-hyper" => upstream::run(address),
+         other => Err(format!("unknown subject {other}").into()),
+     }
+ }
+@@ -51,14 +85,15 @@
+     use base_http_websocket::{
+         Error, WebSocket,
+         server::{AcceptOptions, Accepted, Application, OriginPolicy, Session, accept},
+-        wire::Message,
++        wire::{Message, OwnedMessage},
+     };
+     use base_scheduler::Spawn;
+     use base_scheduler::{Cancellation, Clock, SocketLocalAddress};
+     use base_scheduler_native::{NativeOptions, NativeScheduler};
+     use std::sync::Arc;
+ 
+-    struct Echo(bool);
++    #[derive(Clone)]
++    struct Echo(bool, Option<Arc<crate::hub::Hub<OwnedMessage>>>);
+ 
+     impl Application for Echo {
+         async fn run<I: ReadableBody, O: WritableBody, C: Clock + ?Sized>(
+@@ -66,6 +101,39 @@
+             websocket: &mut WebSocket<'_, I, O, C>,
+             cancellation: &Cancellation,
+         ) -> Result<(), Error> {
++            if let Some(hub) = self.1 {
++                // Broadcast: every data message read is published to every
++                // connection's mailbox, which this connection's loop drains
++                // into its sender's queue, as the writer sends.
++                let mailbox = hub.subscribe();
++                let result = websocket
++                    .duplex(
++                        async |reader, sender| {
++                            let reading = async {
++                                loop {
++                                    match reader.read(cancellation).await? {
++                                        message @ (Message::Text(_) | Message::Binary(_)) => {
++                                            hub.publish(message.into_owned());
++                                        }
++                                        Message::Close(_) => return Ok::<(), Error>(()),
++                                        _ => {}
++                                    }
++                                }
++                            };
++                            let sending = async {
++                                while let Some(message) = mailbox.next().await {
++                                    sender.write(&message, cancellation).await?;
++                                }
++                                Ok::<(), Error>(())
++                            };
++                            futures_lite::future::or(reading, sending).await
++                        },
++                        cancellation,
++                    )
++                    .await;
++                hub.unsubscribe(&mailbox);
++                return result;
++            }
+             if self.0 {
+                 return websocket
+                     .duplex(
+@@ -141,7 +209,7 @@
+         }
+     }
+ 
+-    struct Echoing(AcceptOptions, bool);
++    struct Echoing(AcceptOptions, Echo);
+ 
+     impl<'h> Handler<'h, ServerContext> for Echoing {
+         type Error = Infallible;
+@@ -154,16 +222,71 @@
+             _: &Cancellation,
+         ) -> Result<Response<Body<B>>, Infallible> {
+             Ok(match accept(request, &self.0) {
+-                Accepted::Upgrade(upgrade) => upgrade.respond(Echo(self.1)).map_body(Body::Session),
++                Accepted::Upgrade(upgrade) => {
++                    upgrade.respond(self.1.clone()).map_body(Body::Session)
++                }
+                 Accepted::Declined(response) => response.map_body(|_| Body::Empty),
+                 Accepted::Ordinary(_) => Response::new(Status::NOT_FOUND, Body::Empty),
+             })
+         }
+     }
+ 
+-    pub fn run(address: SocketAddr, duplex: bool) -> Result<(), Box<dyn std::error::Error>> {
++    // SCRATCH (conn-tasks): the worker count of every Native subject.
++    fn ct_workers() -> usize {
++        std::env::var("CT_WORKERS").ok().and_then(|n| n.parse().ok()).unwrap_or(1)
++    }
++
++    // SCRATCH (conn-tasks): as `run`, with Server::run on a scope, so that each connection is a scoped task; the
++    // accept loop is a scoped task on the worker, as `run`'s server is a task on it.
++    pub fn run_scoped(
++        address: SocketAddr,
++        duplex: bool,
++        broadcast: bool,
++    ) -> Result<(), Box<dyn std::error::Error>> {
++        use base_scheduler::SpawnScoped;
++        let scheduler = NativeScheduler::with_options(NativeOptions {
++            worker_count: ct_workers(),
++            ..Default::default()
++        })?;
++        let mut options = AcceptOptions::default();
++        options.origin = OriginPolicy::Any;
++        let hub = broadcast.then(crate::hub::Hub::new);
++        let handler = Echoing(options, Echo(duplex, hub));
++        let mut server_options = Options::default();
++        server_options.connection_count_limit = 4096;
++        let (handler, server_options) = (&handler, &server_options);
++        let result: Result<(), String> = scheduler.scope(async |scope| {
++            let serve = async move {
++                let scheduler = scope.scheduler();
++                let endpoint = Endpoint::bind(scheduler, address)
++                    .await
++                    .map_err(|error| error.to_string())?;
++                println!(
++                    "{}",
++                    scheduler
++                        .socket_local_address(endpoint.listener())
++                        .map_err(|error| error.to_string())?
++                );
++                Server::new(handler, endpoint, server_options)
++                    .run(scope, &Cancellation::never())
++                    .await
++                    .map(|_| ())
++                    .map_err(|error| error.to_string())
++            };
++            scope.spawn(serve).map_err(|error| error.to_string())?.await.map_err(|error| error.to_string())?
++        });
++        scheduler.block_on(scheduler.shutdown());
++        result?;
++        Ok(())
++    }
++
++    pub fn run(
++        address: SocketAddr,
++        duplex: bool,
++        broadcast: bool,
++    ) -> Result<(), Box<dyn std::error::Error>> {
+         let scheduler = Arc::new(NativeScheduler::with_options(NativeOptions {
+-            worker_count: 1,
++            worker_count: ct_workers(),
+             ..Default::default()
+         })?);
+         // The server runs on the scheduler's worker, as the hello
+@@ -174,8 +297,13 @@
+             let scheduler = shared.as_ref();
+             let mut options = AcceptOptions::default();
+             options.origin = OriginPolicy::Any;
+-            let handler = Echoing(options, duplex);
+-            let server_options = Options::default();
++            let hub = broadcast.then(crate::hub::Hub::new);
++            let handler = Echoing(options, Echo(duplex, hub));
++            // SCRATCH (fws-h2h): above the largest workload's 1024
++            // connections; the default of 256 leaves the rest unaccepted,
++            // where tokio's servers have no limit.
++            let mut server_options = Options::default();
++            server_options.connection_count_limit = 4096;
+             let endpoint = Endpoint::bind(scheduler, address)
+                 .await
+                 .map_err(|error| error.to_string())?;
+@@ -268,6 +396,61 @@
+         stream.write_all(response.as_bytes()).await
+     }
+ 
++    // SCRATCH (fws-h2h): broadcast, each connection split, its writer a task
++    // of its own draining its mailbox with `write_frame`, its reader
++    // publishing each data message's payload, copied out of the read buffer
++    // once, as fastwebsockets lends it.
++    pub fn run_broadcast(address: SocketAddr) -> Result<(), Box<dyn std::error::Error>> {
++        use fastwebsockets::{FragmentCollectorRead, Payload, WebSocketError};
++        use std::sync::Arc;
++        let runtime = tokio::runtime::Builder::new_current_thread()
++            .enable_all()
++            .build()?;
++        runtime.block_on(async {
++            let listener = TcpListener::bind(address).await?;
++            println!("{}", listener.local_addr()?);
++            let hub: Arc<crate::hub::Hub<Arc<[u8]>>> = crate::hub::Hub::new();
++            loop {
++                let (mut stream, _) = listener.accept().await?;
++                stream.set_nodelay(true)?;
++                let hub = Arc::clone(&hub);
++                tokio::spawn(async move {
++                    if handshake(&mut stream).await.is_err() {
++                        return;
++                    }
++                    let (read, write) = stream.into_split();
++                    let (read, mut write) =
++                        fastwebsockets::after_handshake_split(read, write, Role::Server);
++                    let mut read = FragmentCollectorRead::new(read);
++                    let mailbox = hub.subscribe();
++                    let writer = {
++                        let mailbox = Arc::clone(&mailbox);
++                        tokio::spawn(async move {
++                            while let Some(payload) = mailbox.next().await {
++                                let frame = Frame::binary(Payload::Borrowed(&payload));
++                                if write.write_frame(frame).await.is_err() {
++                                    return;
++                                }
++                            }
++                        })
++                    };
++                    let mut obligated = |_: Frame<'_>| async { Ok::<(), WebSocketError>(()) };
++                    while let Ok(frame) = read.read_frame(&mut obligated).await {
++                        match frame.opcode {
++                            OpCode::Text | OpCode::Binary => {
++                                hub.publish(Arc::from(&*frame.payload))
++                            }
++                            OpCode::Close => break,
++                            _ => {}
++                        }
++                    }
++                    hub.unsubscribe(&mailbox);
++                    let _ = writer.await;
++                });
++            }
++        })
++    }
++
+     pub fn run(address: SocketAddr) -> Result<(), Box<dyn std::error::Error>> {
+         let runtime = tokio::runtime::Builder::new_current_thread()
+             .enable_all()
+@@ -300,6 +483,72 @@
+                     }
+                 });
+             }
++        })
++    }
++}
++
++// SCRATCH (fws-h2h): fastwebsockets' own echo server, its
++// `examples/echo_server.rs` at ed8eea7 as published, but for the address
++// it binds and prints: hyper's upgrade, a `FragmentCollector`, each
++// connection's task `unconstrained`, and no `TCP_NODELAY`.
++mod upstream {
++    use super::*;
++    use fastwebsockets::{OpCode, WebSocketError, upgrade};
++    use http_body_util::Empty;
++    use hyper::{
++        Request, Response,
++        body::{Bytes, Incoming},
++        server::conn::http1,
++        service::service_fn,
++    };
++    use tokio::net::TcpListener;
++
++    async fn handle_client(fut: upgrade::UpgradeFut) -> Result<(), WebSocketError> {
++        let mut ws = fastwebsockets::FragmentCollector::new(fut.await?);
++        loop {
++            let frame = ws.read_frame().await?;
++            match frame.opcode {
++                OpCode::Close => break,
++                OpCode::Text | OpCode::Binary => {
++                    ws.write_frame(frame).await?;
++                }
++                _ => {}
++            }
++        }
++        Ok(())
++    }
++
++    async fn server_upgrade(
++        mut req: Request<Incoming>,
++    ) -> Result<Response<Empty<Bytes>>, WebSocketError> {
++        let (response, fut) = upgrade::upgrade(&mut req)?;
++        tokio::task::spawn(async move {
++            if let Err(e) = tokio::task::unconstrained(handle_client(fut)).await {
++                eprintln!("Error in websocket connection: {}", e);
++            }
++        });
++        Ok(response)
++    }
++
++    pub fn run(address: SocketAddr) -> Result<(), Box<dyn std::error::Error>> {
++        let rt = tokio::runtime::Builder::new_current_thread()
++            .enable_io()
++            .build()?;
++        rt.block_on(async move {
++            let listener = TcpListener::bind(address).await?;
++            println!("{}", listener.local_addr()?);
++            loop {
++                let (stream, _) = listener.accept().await?;
++                tokio::spawn(async move {
++                    let io = hyper_util::rt::TokioIo::new(stream);
++                    let conn_fut = http1::Builder::new()
++                        .serve_connection(io, service_fn(server_upgrade))
++                        .with_upgrades();
++                    if let Err(e) = conn_fut.await {
++                        println!("An error occurred: {:?}", e);
++                    }
++                });
++            }
+         })
+     }
+ }
+diff -ruN a/benchmarks/websocket/src/hub.rs b/benchmarks/websocket/src/hub.rs
+--- a/benchmarks/websocket/src/hub.rs	1970-01-01 12:00:00.000000000 +1200
++++ b/benchmarks/websocket/src/hub.rs	2026-12-31 09:00:58.974869619 +1300
+@@ -0,0 +1,94 @@
++// SCRATCH (fws-h2h): the broadcast servers' hub, the same for every subject:
++// each connection's mailbox, a queue and the waker of the task that drains
++// it, behind one lock; a message published is pushed to every mailbox and
++// wakes its drainer. Runtime-independent, so that it costs each subject the
++// same.
++
++use std::{
++    collections::VecDeque,
++    future::poll_fn,
++    sync::{Arc, Mutex},
++    task::{Poll, Waker},
++};
++
++struct Inner<T> {
++    queue: VecDeque<T>,
++    waker: Option<Waker>,
++    closed: bool,
++}
++
++pub struct Mailbox<T>(Mutex<Inner<T>>);
++
++impl<T> Mailbox<T> {
++    fn push(&self, item: T) {
++        let waker = {
++            let mut inner = self.0.lock().unwrap();
++            inner.queue.push_back(item);
++            inner.waker.take()
++        };
++        if let Some(waker) = waker {
++            waker.wake();
++        }
++    }
++
++    /// The next message, or `None` once the mailbox is closed and empty.
++    pub async fn next(&self) -> Option<T> {
++        poll_fn(|context| {
++            let mut inner = self.0.lock().unwrap();
++            if let Some(item) = inner.queue.pop_front() {
++                return Poll::Ready(Some(item));
++            }
++            if inner.closed {
++                return Poll::Ready(None);
++            }
++            inner.waker = Some(context.waker().clone());
++            Poll::Pending
++        })
++        .await
++    }
++}
++
++pub struct Hub<T> {
++    mailboxes: Mutex<Vec<Arc<Mailbox<T>>>>,
++}
++
++impl<T: Clone> Hub<T> {
++    pub fn new() -> Arc<Self> {
++        Arc::new(Self {
++            mailboxes: Mutex::new(Vec::new()),
++        })
++    }
++
++    pub fn subscribe(&self) -> Arc<Mailbox<T>> {
++        let mailbox = Arc::new(Mailbox(Mutex::new(Inner {
++            queue: VecDeque::new(),
++            waker: None,
++            closed: false,
++        })));
++        self.mailboxes.lock().unwrap().push(Arc::clone(&mailbox));
++        mailbox
++    }
++
++    pub fn unsubscribe(&self, mailbox: &Arc<Mailbox<T>>) {
++        self.mailboxes
++            .lock()
++            .unwrap()
++            .retain(|other| !Arc::ptr_eq(other, mailbox));
++        let waker = {
++            let mut inner = mailbox.0.lock().unwrap();
++            inner.closed = true;
++            inner.waker.take()
++        };
++        if let Some(waker) = waker {
++            waker.wake();
++        }
++    }
++
++    /// Push `item` to every mailbox, the publisher's own included.
++    pub fn publish(&self, item: T) {
++        let mailboxes = self.mailboxes.lock().unwrap();
++        for mailbox in mailboxes.iter() {
++            mailbox.push(item.clone());
++        }
++    }
++}
+diff -ruN a/Cargo.toml.in b/Cargo.toml.in
+--- a/Cargo.toml.in	1970-01-01 12:00:00.000000000 +1200
++++ b/Cargo.toml.in	2026-12-31 09:05:37.597047444 +1300
+@@ -0,0 +1,58 @@
++[package]
++name = "base-http"
++version = "0.8.0"
++edition = "2024"
++rust-version = "1.92"
++license = "MIT"
++repository = "https://github.com/base-rs/base-http"
++description = "Runtime-independent HTTP semantics and bodies for Base"
++readme = "readme.md"
++keywords = ["http", "request", "response", "body", "web"]
++categories = ["web-programming", "network-programming"]
++include = ["src/**", "tests/**", "design/**", "/Cargo.toml", "/readme.md", "/license.md"]
++
++[workspace]
++members = ["crates/http1", "crates/hpack", "crates/hpack-conformance", "crates/http2", "crates/protocol", "crates/server", "crates/client", "crates/content", "crates/websocket", "crates/websocket-conformance", "crates/fixtures", "bake"]
++exclude = ["benchmarks"]
++resolver = "3"
++
++[workspace.metadata.bake]
++manifest = "bake/Cargo.toml"
++
++[workspace.metadata.bake.release]
++# Benchmark records and design notes are not changes to the published crates.
++notes-exclude = ["benchmarks", "design"]
++
++[workspace.metadata.bake.naming.allow]
++pool_max_idle_per_host = "hyper-util's legacy client builder method, which the client benchmark configures."
++max_message_size = "tungstenite's `WebSocketConfig` method, which the WebSocket oracle and benchmark configure."
++max_frame_size = "tungstenite's `WebSocketConfig` method, which the WebSocket oracle and benchmark configure."
++set_max_message_size = "fastwebsockets' `WebSocket` method, which the WebSocket benchmark configures."
++max_window_bits = "RFC 7692's permessage-deflate parameters, `server_max_window_bits` and `client_max_window_bits`, which the WebSocket conformance suite names after them."
++server_max_window_bits = "RFC 7692's permessage-deflate parameter, which the WebSocket conformance suite negotiates."
++client_max_window_bits = "RFC 7692's permessage-deflate parameter, which the WebSocket conformance suite negotiates."
++
++[dependencies]
++arrayvec = "0.7.6"
++base-buffer = "0.5"
++base-scheduler = "0.10.0"
++event-listener = "5.4.2"
++smallvec = "1.15.1"
++
++[dev-dependencies]
++# Unpublished test fixtures; a path-only development dependency is omitted from the published manifest.
++base-http-fixtures = { path = "crates/fixtures" }
++base-scheduler-native = "0.10.0"
++futures-channel = "0.3.31"
++futures-lite = "2.6.1"
++futures-util = { version = "0.3.31", default-features = false, features = ["async-await-macro"] }
++tempfile = "3"
++
++# SCRATCH (trade-offs): the scheduler under test, for h2_sink.
++[patch.crates-io]
++base-scheduler = { path = "TREE" }
++base-scheduler-native = { path = "TREE/crates/native" }
++base-scheduler-selector = { path = "TREE/crates/selector" }
++base-scheduler-timers = { path = "TREE/crates/timers" }
++base-scheduler-tokio = { path = "TREE/crates/tokio" }
++base-scheduler-iouring = { path = "TREE/crates/iouring" }
+diff -ruN a/crates/client/Cargo.toml b/crates/client/Cargo.toml
+--- a/crates/client/Cargo.toml	2026-12-31 19:28:19.970388965 +1300
++++ b/crates/client/Cargo.toml	2026-12-31 09:00:58.974927551 +1300
+@@ -12,13 +12,13 @@
+ 
+ [dependencies]
+ base-http-protocol = { version = "0.8.0", path = "../protocol" }
+-base-endpoint = "0.8.0"
++base-endpoint = "0.9.0"
+ base-http = { version = "0.8.0", path = "../.." }
+ base-http1 = { version = "0.8.0", path = "../http1" }
+ base-http2 = { version = "0.8.0", path = "../http2", optional = true }
+-base-pool = "0.9.0"
++base-pool = "0.10.0"
+ base-buffer = "0.5"
+-base-scheduler = "0.9.2"
++base-scheduler = "0.10.0"
+ event-listener = "5.4.2"
+ pin-project-lite = "0.2.17"
+ crossbeam-utils = "0.8.23"
+@@ -26,10 +26,10 @@
+ futures-util = { version = "0.3.31", default-features = false, features = ["alloc", "async-await", "sink"] }
+ 
+ [dev-dependencies]
+-base-endpoint = { version = "0.8.0", features = ["rustls"] }
++base-endpoint = { version = "0.9.0", features = ["rustls"] }
+ base-http-fixtures = { path = "../fixtures" }
+ base-http-server = { version = "0.8.0", path = "../server" }
+-base-scheduler-native = "0.9.2"
++base-scheduler-native = "0.10.0"
+ futures-lite = "2.6.1"
+ rcgen = { version = "0.14.7", default-features = false, features = ["aws_lc_rs", "pem"] }
+ # Independent TLS peers and protocol-version limits. Name aws-lc-rs, as base-endpoint does, so that a test build has one crypto provider feature of its own.
+diff -ruN a/crates/content/Cargo.toml b/crates/content/Cargo.toml
+--- a/crates/content/Cargo.toml	2026-12-31 19:28:19.971004823 +1300
++++ b/crates/content/Cargo.toml	2026-12-31 09:00:58.974949711 +1300
+@@ -12,7 +12,7 @@
+ 
+ [dependencies]
+ base-http = { version = "0.8.0", path = "../.." }
+-base-scheduler = "0.9.2"
++base-scheduler = "0.10.0"
+ base-web-content = "0.1.0"
+ base-web-media-type = "0.1.0"
+ 
+@@ -20,6 +20,6 @@
+ # Unpublished test fixtures; a path-only development dependency is omitted from the published manifest.
+ base-http-fixtures = { path = "../fixtures" }
+ base-http-server = { version = "0.8.0", path = "../server" }
+-base-scheduler-native = "0.9.2"
++base-scheduler-native = "0.10.0"
+ futures-lite = "2.6.1"
+ tempfile = "3"
+diff -ruN a/crates/fixtures/Cargo.toml b/crates/fixtures/Cargo.toml
+--- a/crates/fixtures/Cargo.toml	2026-12-31 19:28:19.971004823 +1300
++++ b/crates/fixtures/Cargo.toml	2026-12-31 09:00:58.974971391 +1300
+@@ -15,9 +15,9 @@
+ # Without the server's default `tracing` feature, so that testing the server without it builds no `tracing` either.
+ base-http-server = { version = "0.8.0", path = "../server", default-features = false }
+ base-buffer = "0.5"
+-base-endpoint = { version = "0.8.0", features = ["tls"] }
+-base-scheduler = "0.9.2"
+-base-scheduler-native = "0.9.2"
++base-endpoint = { version = "0.9.0", features = ["tls"] }
++base-scheduler = "0.10.0"
++base-scheduler-native = "0.10.0"
+ event-listener = "5.4.2"
+ futures-lite = "2.6.1"
+ rcgen = { version = "0.14.7", default-features = false, features = ["aws_lc_rs", "pem"] }
+diff -ruN a/crates/http1/Cargo.toml b/crates/http1/Cargo.toml
+--- a/crates/http1/Cargo.toml	2026-12-31 19:28:19.971004823 +1300
++++ b/crates/http1/Cargo.toml	2026-12-31 09:00:58.974991892 +1300
+@@ -11,10 +11,10 @@
+ categories = ["web-programming", "network-programming", "parser-implementations"]
+ 
+ [dependencies]
+-base-endpoint = "0.8.0"
++base-endpoint = "0.9.0"
+ base-http = { version = "0.8.0", path = "../.." }
+ base-buffer = "0.5"
+-base-scheduler = "0.9.2"
++base-scheduler = "0.10.0"
+ smallvec = "1.15.1"
+ 
+ [dev-dependencies]
+diff -ruN a/crates/http2/Cargo.toml b/crates/http2/Cargo.toml
+--- a/crates/http2/Cargo.toml	2026-12-31 19:28:19.971004823 +1300
++++ b/crates/http2/Cargo.toml	2026-12-31 09:00:58.975014052 +1300
+@@ -17,8 +17,8 @@
+ base-buffer = "0.5.3"
+ # The driver reads and writes the transport's directions and meets deadlines
+ # with the scheduler's clock.
+-base-endpoint = "0.8.0"
+-base-scheduler = "0.9.2"
++base-endpoint = "0.9.0"
++base-scheduler = "0.10.0"
+ base-http = { version = "0.8.0", path = "../.." }
+ base-http-hpack = { version = "0.8.0", path = "../hpack" }
+ 
+diff -ruN a/crates/http2/interop/Cargo.toml b/crates/http2/interop/Cargo.toml
+--- a/crates/http2/interop/Cargo.toml	2026-12-31 19:28:19.971004823 +1300
++++ b/crates/http2/interop/Cargo.toml	2026-12-31 09:00:58.975035443 +1300
+@@ -6,15 +6,15 @@
+ description = "Interoperability tests of Base's HTTP/2 against the h2 crate's client and server"
+ 
+ [dev-dependencies]
+-base-endpoint = { version = "0.8.0", features = ["rustls"] }
++base-endpoint = { version = "0.9.0", features = ["rustls"] }
+ base-http = { path = "../../.." }
+ base-http-client = { path = "../../client", features = ["http2"] }
+ base-http-fixtures = { path = "../../fixtures" }
+ base-http-protocol = { path = "../../protocol", features = ["http2"] }
+ base-http-server = { path = "../../server", features = ["http2"] }
+-base-pool = "0.9.0"
+-base-scheduler = "0.9.2"
+-base-scheduler-native = "0.9.2"
++base-pool = "0.10.0"
++base-scheduler = "0.10.0"
++base-scheduler-native = "0.10.0"
+ bytes = "1"
+ futures-lite = "2.6.1"
+ futures-util = "0.3"
+diff -ruN a/crates/server/Cargo.toml b/crates/server/Cargo.toml
+--- a/crates/server/Cargo.toml	2026-12-31 19:28:19.972004844 +1300
++++ b/crates/server/Cargo.toml	2026-12-31 09:00:58.975060143 +1300
+@@ -12,12 +12,12 @@
+ 
+ [dependencies]
+ base-http-protocol = { version = "0.8.0", path = "../protocol" }
+-base-endpoint = "0.8.0"
++base-endpoint = "0.9.0"
+ base-http = { version = "0.8.0", path = "../.." }
+ base-http1 = { version = "0.8.0", path = "../http1" }
+ base-http2 = { version = "0.8.0", path = "../http2", optional = true }
+ base-buffer = "0.5"
+-base-scheduler = "0.9.2"
++base-scheduler = "0.10.0"
+ futures-util = { version = "0.3.31", default-features = false, features = ["alloc", "async-await"] }
+ # Reports acceptance stalling and resuming, with the `tracing` feature.
+ tracing = { version = "0.1.44", default-features = false, optional = true }
+@@ -26,9 +26,9 @@
+ libc = "0.2.172"
+ 
+ [dev-dependencies]
+-base-endpoint = { version = "0.8.0", features = ["rustls"] }
++base-endpoint = { version = "0.9.0", features = ["rustls"] }
+ base-http-fixtures = { path = "../fixtures" }
+-base-scheduler-native = "0.9.2"
++base-scheduler-native = "0.10.0"
+ futures-lite = "2.6.1"
+ # Captures the events the `tracing` feature emits, on the test's thread.
+ tracing = { version = "0.1.44", default-features = false, features = ["std"] }
+diff -ruN a/crates/websocket/Cargo.toml b/crates/websocket/Cargo.toml
+--- a/crates/websocket/Cargo.toml	2026-12-31 19:28:19.972004844 +1300
++++ b/crates/websocket/Cargo.toml	2026-12-31 09:00:58.975119345 +1300
+@@ -20,7 +20,7 @@
+ base-buffer = "0.5"
+ # Sessions read Base HTTP bodies.
+ base-http = { version = "0.8.0", path = "../.." }
+-base-scheduler = "0.9.2"
++base-scheduler = "0.10.0"
+ # Wakes a duplex run's waits made from another task.
+ event-listener = "5.4.2"
+ # The handshake's accept value is base64 of a SHA-1 hash.
+@@ -39,7 +39,7 @@
+ base-http-websocket-conformance = { path = "../websocket-conformance" }
+ base-http-fixtures = { path = "../fixtures" }
+ base-http-server = { version = "0.8.0", path = "../server" }
+-base-scheduler-native = "0.9.2"
++base-scheduler-native = "0.10.0"
+ futures-lite = "2.6.1"
+ tungstenite = { version = "0.30.0", default-features = false }
+ 
