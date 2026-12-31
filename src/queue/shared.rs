@@ -119,10 +119,18 @@ enum Claim<'a, T> {
 // next try, the step growing by one a try up to this.
 const SPIN_LIMIT: u32 = 6;
 
-// The power of two above `length_limit`, which numbers each position's lap.
-// It exists for every length limit up to `QUEUE_LENGTH_LIMIT`.
+// The least power of two above `length_limit`, which numbers each position's
+// lap. Up to `QUEUE_LENGTH_LIMIT` it is at most a quarter of the positions,
+// so that `behind` tells a stamp a lap ahead from one a lap behind.
 pub(super) fn one_lap(length_limit: usize) -> usize {
     (length_limit + 1).next_power_of_two()
+}
+
+// Whether a slot's stamp is behind position `tail`, as a stamp a lap behind
+// is, rather than ahead of it, as one up to a lap ahead is.
+#[inline(always)]
+pub(super) fn behind(stamp: usize, tail: usize) -> bool {
+    (stamp.wrapping_sub(tail) as isize) < 0
 }
 
 impl<T> Shared<T> {
@@ -248,7 +256,7 @@ impl<T> Shared<T> {
                 Ok(_) => Claim::Won(slot),
                 Err(_) => Claim::Taken,
             }
-        } else if (stamp.wrapping_sub(tail) as isize) < 0 {
+        } else if behind(stamp, tail) {
             // The slot is a lap behind: it holds the value of the position
             // a length before, or that position's sender has claimed it and
             // not yet published, which the receiver must take first.

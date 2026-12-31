@@ -19,11 +19,13 @@ pub use error::{QueueSendError, QueueTrySendError};
 pub use receiver::QueueReceiver;
 pub use sender::QueueSender;
 
-/// The largest length limit [`bounded_queue`] accepts: the most values a ring can hold and still number its positions.
+/// The largest length limit [`bounded_queue`] accepts: the longest ring whose positions a sender can number and tell
+/// a lap ahead from a lap behind.
 ///
-/// A ring this long would not fit in memory. The constant lets a caller that takes a length limit of its own check
-/// it, and panic where it is given, rather than when it makes its queue.
-pub const QUEUE_LENGTH_LIMIT: usize = usize::MAX >> 1;
+/// This bounds how the ring numbers its positions, not its memory: a ring this long cannot be allocated, and a shorter
+/// one can still fail to allocate when the queue is made. The constant lets a caller that takes a length limit of its
+/// own reject one that no queue accepts, where it is given.
+pub const QUEUE_LENGTH_LIMIT: usize = usize::MAX >> 2;
 
 /// Make a bounded queue that carries values from any number of senders to one receiver, on any threads, holding at
 /// most `length_limit` values.
@@ -41,7 +43,8 @@ pub const QUEUE_LENGTH_LIMIT: usize = usize::MAX >> 1;
 ///
 /// # Panics
 ///
-/// When `length_limit` is 0 or above [`QUEUE_LENGTH_LIMIT`].
+/// When `length_limit` is 0 or above [`QUEUE_LENGTH_LIMIT`]. A ring too large to allocate fails as a `Vec` of that
+/// many slots would.
 ///
 /// ```
 /// use base_scheduler::{Cancellation, bounded_queue};

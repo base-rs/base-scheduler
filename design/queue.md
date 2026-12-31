@@ -28,7 +28,7 @@ sender.try_send(chunk)?;                           // Full(chunk) or Closed(chun
 let count = receiver.receive(16, |chunk| list.push(chunk), &cancellation).await?; // 0: ended
 ```
 
-- `bounded_queue(length_limit)` allocates the ring and returns the two halves. It panics on a length of zero, or one above `QUEUE_LENGTH_LIMIT`, the most a ring can hold and still number its positions, which a caller taking a length limit of its own can check where it is given.
+- `bounded_queue(length_limit)` allocates the ring and returns the two halves. It panics on a length of zero, or one above `QUEUE_LENGTH_LIMIT`, `usize::MAX >> 2`. That is the longest ring whose lap is at most a quarter of the positions, so that a sender tells a slot a lap ahead from one a lap behind by the sign of their difference. A caller taking a length limit of its own can check it against the constant where the limit is given.
 - `QueueSender`: `try_send`, `send(value, &Cancellation)`, `is_closed`, and `closed()`, which waits for the receiver to go.
 - `QueueReceiver`: `try_receive(count_limit, into)`, `poll_receive(context, count_limit, into)` for hand-written futures, `receive(count_limit, into, &Cancellation)`, `ready_values()`, which lends the values a batch would take, so that a caller can promise exactly what its next read returns, and `is_closed`.
 - `QueueTrySendError<T>` is `Full(T)` or `Closed(T)`, and `QueueSendError<T>` is `Closed(T)` or `Cancelled(T)`. Each has `into_inner`, and formats without `T: Debug`.
@@ -84,7 +84,7 @@ The queue wakes a waiting receiver at once, but the receiving task runs only whe
 
 ## Scope
 
-- `base-scheduler`: `bounded_queue`, `QueueSender`, `QueueReceiver`, `QueueTrySendError` and `QueueSendError`, in `src/queue/`.
+- `base-scheduler`: `bounded_queue`, `QUEUE_LENGTH_LIMIT`, `QueueSender`, `QueueReceiver`, `QueueTrySendError` and `QueueSendError`, in `src/queue/`.
 - `benchmarks/queue`, comparing the queue with Tokio's, kanal's and crossbeam's bounded channels.
 - base-http's bodies and WebSocket senders across workers are to use the queue after a release, and are out of this change.
 
