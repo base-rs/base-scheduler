@@ -634,7 +634,9 @@ pub async fn a_pending_read_fails_with_a_closed_peer_port_s_refusal<F: PacketBat
     F::Scheduler: SocketOpen + SocketBind + SocketLocalAddress + SocketClose + SocketConnect,
     <F::Scheduler as SocketOperation>::Socket: 'static,
 {
-    use crate::socket_packet_io::{assert_refused, connect_to_a_refusing_port, refusal_deadline};
+    use crate::socket_packet_io::{
+        assert_refused, connect_to_a_refusing_port, refusal_deadline, release_refusing_port,
+    };
     let scheduler = fixture.scheduler();
     let holder = connect_to_a_refusing_port(scheduler, fixture.receiver()).await;
     let mut reader = scheduler
@@ -656,9 +658,7 @@ pub async fn a_pending_read_fails_with_a_closed_peer_port_s_refusal<F: PacketBat
     }
     writer.close().await.unwrap();
     reader.close().await.unwrap();
-    if let Some(holder) = holder {
-        scheduler.socket_close(holder).await.unwrap();
-    }
+    release_refusing_port(scheduler, holder).await;
 }
 
 /// After a write shutdown, a batch write fails with `BrokenPipe` at once, sending nothing.

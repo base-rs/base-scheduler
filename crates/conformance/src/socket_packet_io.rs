@@ -487,6 +487,20 @@ where
     holder
 }
 
+/// Close the socket that `connect_to_a_refusing_port` returned, once the case's refusal has arrived. On Windows there is none, as the port was freed.
+pub(crate) async fn release_refusing_port<S: SocketClose>(
+    scheduler: &S,
+    holder: Option<S::Socket>,
+) {
+    #[cfg(not(windows))]
+    scheduler
+        .socket_close(holder.expect("a holder, except on Windows"))
+        .await
+        .unwrap();
+    #[cfg(windows)]
+    let _ = (scheduler, holder);
+}
+
 /// The refusal the system reports for a datagram sent to a closed port: `ConnectionRefused`, or `ConnectionReset` on Windows.
 fn refusal() -> io::ErrorKind {
     #[cfg(windows)]
@@ -525,9 +539,7 @@ pub async fn a_pending_read_fails_with_a_closed_peer_port_s_refusal<S>(
     }
     writer.close().await.unwrap();
     reader.close().await.unwrap();
-    if let Some(holder) = holder {
-        scheduler.socket_close(holder).await.unwrap();
-    }
+    release_refusing_port(scheduler, holder).await;
 }
 
 /// A pooled read, pending on a socket connected to a port held by a socket connected to itself, or on Windows to a closed port, fails with the refusal the system reports for a datagram sent there: `ConnectionRefused`, or `ConnectionReset` on Windows.
@@ -562,9 +574,7 @@ pub async fn a_pending_pooled_read_fails_with_a_closed_peer_port_s_refusal<S>(
     }
     writer.close().await.unwrap();
     reader.close().await.unwrap();
-    if let Some(holder) = holder {
-        scheduler.socket_close(holder).await.unwrap();
-    }
+    release_refusing_port(scheduler, holder).await;
 }
 
 /// After a write shutdown, each write form fails with `BrokenPipe` at once, sending nothing.
