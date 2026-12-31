@@ -467,7 +467,7 @@ fn abandoned_retry_wait_retains_the_owned_lane_until_poll_retirement() {
     drain(&selector, &mut driver);
 }
 
-/// A bound datagram socket whose error queue holds the ICMP error of a send to a port that refuses it, kept by `IP_RECVERR`, so that every poll reports `POLLERR` and no other event.
+/// A bound datagram socket whose error queue holds the ICMP error of a send to a port held only by a socket connected to itself, kept by `IP_RECVERR`, so that every poll reports `POLLERR` and no other event.
 fn errored(selector: &IoUringSelector) -> NativeSocket {
     let never = Cancellation::never();
     let socket =
@@ -994,9 +994,9 @@ fn a_refusal_after_a_one_shot_poll_that_finds_only_pollerr_leaves_its_handle_on_
         block_on(selector.socket_open(SocketDomain::Ipv4, SocketType::Datagram, None, &never))
             .unwrap();
     block_on(selector.socket_bind(&socket, "127.0.0.1:0".parse().unwrap(), &never)).unwrap();
-    let closed = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let holder = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     socket2::SockRef::from(&socket)
-        .connect(&closed.local_addr().unwrap().into())
+        .connect(&holder.local_addr().unwrap().into())
         .unwrap();
     let monitor = selector.socket_monitor(&socket, Interest::Readable);
     let controller = selector.route();
@@ -1013,7 +1013,8 @@ fn a_refusal_after_a_one_shot_poll_that_finds_only_pollerr_leaves_its_handle_on_
     ));
     assert!(block_on(poll_once(&mut operation)).is_none());
     assert_eq!(attempts.get(), 1);
-    drop(closed);
+    // Connected to its own address, the holder takes no other socket's datagrams, so that the system refuses them, but keeps the port, so that no other socket can take it.
+    holder.connect(holder.local_addr().unwrap()).unwrap();
     socket2::SockRef::from(&socket).send(b"x").unwrap();
     let (result, _) = drive(&mut driver, operation);
     assert_eq!(result.unwrap_err().kind(), io::ErrorKind::ConnectionRefused);

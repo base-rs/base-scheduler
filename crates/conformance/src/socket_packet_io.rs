@@ -414,7 +414,7 @@ pub async fn empty_datagrams_are_not_closed<S>(
     writer.close().await.unwrap();
 }
 
-/// How long a read waits for a closed port's refusal. ICMP over loopback arrives at once, so a read still pending after this means no refusal came.
+/// How long a read waits for a refusal. ICMP over loopback arrives at once, so a read still pending after this means no refusal came.
 const REFUSAL: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Assert that a read waiting for a refusal failed with it, rather than being cancelled at the deadline or failing otherwise.
@@ -422,7 +422,7 @@ const REFUSAL: std::time::Duration = std::time::Duration::from_secs(5);
 pub(crate) fn assert_refused(error: OperationError) {
     assert!(
         !matches!(error, OperationError::Cancelled(_)),
-        "no refusal arrived within {REFUSAL:?}: the system's ICMP rate limit may have dropped it"
+        "no refusal arrived within {REFUSAL:?}: the system sent none, or dropped it, as macOS's ICMP rate limit can"
     );
     assert_eq!(
         error.kind(),
@@ -484,7 +484,7 @@ fn refusal() -> io::ErrorKind {
     refusal
 }
 
-/// A read into a buffer, pending on a socket connected to a closed port, fails with the refusal the system reports for a datagram sent there: `ConnectionRefused`, or `ConnectionReset` on Windows.
+/// A read into a buffer, pending on a socket connected to a port held by a socket connected to itself, fails with the refusal the system reports for a datagram sent there: `ConnectionRefused`, or `ConnectionReset` on Windows.
 pub async fn a_pending_read_fails_with_a_closed_peer_port_s_refusal<S>(
     scheduler: &S,
     _sender: &S::Socket,
@@ -516,7 +516,7 @@ pub async fn a_pending_read_fails_with_a_closed_peer_port_s_refusal<S>(
     scheduler.socket_close(holder).await.unwrap();
 }
 
-/// A pooled read, pending on a socket connected to a closed port, fails with the refusal the system reports for a datagram sent there: `ConnectionRefused`, or `ConnectionReset` on Windows.
+/// A pooled read, pending on a socket connected to a port held by a socket connected to itself, fails with the refusal the system reports for a datagram sent there: `ConnectionRefused`, or `ConnectionReset` on Windows.
 pub async fn a_pending_pooled_read_fails_with_a_closed_peer_port_s_refusal<S>(
     scheduler: &S,
     _sender: &S::Socket,

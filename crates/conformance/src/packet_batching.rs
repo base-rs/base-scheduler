@@ -627,7 +627,7 @@ where
     reader.close().await.unwrap();
 }
 
-/// A batch read, pending on a socket connected to a closed port, fails with the refusal the system reports for a datagram sent there: `ConnectionRefused`, or `ConnectionReset` on Windows.
+/// A batch read, pending on a socket connected to a port held by a socket connected to itself, fails with the refusal the system reports for a datagram sent there: `ConnectionRefused`, or `ConnectionReset` on Windows.
 pub async fn a_pending_read_fails_with_a_closed_peer_port_s_refusal<F: PacketBatchFixture>(
     fixture: &F,
 ) where
