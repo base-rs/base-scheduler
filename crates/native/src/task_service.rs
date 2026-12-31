@@ -105,6 +105,11 @@ impl WorkerRegistration {
 }
 impl Drop for WorkerRegistration {
     fn drop(&mut self) {
+        // LOOM: a model that deadlocks unwinds its threads with no thread of loom's running, where any of its operations panics again and aborts the test binary.
+        #[cfg(all(test, loom))]
+        if std::thread::panicking() {
+            return;
+        }
         self.0.retire_worker();
     }
 }
