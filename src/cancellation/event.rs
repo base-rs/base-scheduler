@@ -67,8 +67,11 @@ struct Node {
     // The waker to wake while the node is listed, and `None` otherwise, so that
     // the lock never drops a waker of the executor's.
     waker: Option<Waker>,
-    // Set by the notification that took the node off the list, last, with
-    // Release, once it has taken the waker.
+    // Set by the notification that took the node off the list, with Release,
+    // once it has unlinked the node and taken its waker, so that an owner that
+    // reads `true` with Acquire sees both done without relying on the lock it
+    // then takes. The owner reads it without the lock in `poll`, which says
+    // why reading `false` there is enough to return.
     notified: AtomicBool,
     // Whether the node is listed, or was taken off by a notification its owner
     // has not yet seen.
@@ -78,7 +81,8 @@ struct Node {
     registered: (*const (), *const RawWakerVTable),
 }
 
-// A waker's identity, which is equal for two wakers when `will_wake` holds.
+// A waker's identity, which is equal for two wakers exactly when `will_wake`
+// holds.
 // Compared through a field, never through a reference to the whole node,
 // which a notification may be writing.
 fn identity(waker: &Waker) -> (*const (), *const RawWakerVTable) {
@@ -169,7 +173,8 @@ impl List {
                 return false;
             };
             // SAFETY: A listed node is alive, holds its waker, and is read and
-            // written only under the lock, which the caller holds. Once off the
+            // written only under the lock, which the caller holds, but for
+            // `notified`, which its owner may read without it. Once off the
             // list with `notified` set, it is its owner's alone again, so that
             // is the last this touches.
             unsafe {
@@ -258,8 +263,9 @@ pub(super) struct Wait<'a, F> {
 }
 
 // SAFETY: The node is shared with other threads only through the list, under
-// its lock, and its `linked` not at all; the rest is the event, shared by
-// reference, and the condition.
+// its lock, but for `notified`, an atomic its owner may read without the lock,
+// and its `linked` and `registered` not at all; the rest is the event, shared
+// by reference, and the condition.
 unsafe impl<F: Send> Send for Wait<'_, F> {}
 
 // SAFETY: A shared reference to a wait reaches the event and the condition, and
@@ -278,11 +284,18 @@ impl<F: Fn() -> bool> Future for Wait<'_, F> {
         let node = this.node.get();
         // SAFETY: Only the owner reaches `linked`, through the pin.
         if unsafe { (*node).linked } {
-            // Not yet notified, and polled through the waker it registered: a
-            // notification this does not see takes and wakes that waker, so the
-            // wait stays listed as it is. The owner alone writes `registered`,
-            // and reads `notified` as an atomic while a notification may write
-            // it.
+            // Not yet notified, and polled through the waker it registered:
+            // return without the lock. This reads `registered`, which only the
+            // owner writes, and `notified`, and nothing else of the node.
+            // Reading `false` is enough, whatever the orderings: a notification
+            // stores `true` before it wakes the waker it took, which is the one
+            // registered. Either that wake does not happen before this poll,
+            // and the executor polls the wait again after it, or it does,
+            // through the executor that scheduled this poll, and then so does
+            // the store, which this read must then see. A waker that reuses the
+            // registered one's identity can exist only once that one is
+            // dropped, which, while the node holds it, only its wake does, so
+            // the same holds. Reading `true` takes the lock below.
             // SAFETY: As for `linked`; the node is alive while pinned.
             unsafe {
                 if (*node).registered == identity(context.waker())
@@ -296,19 +309,13 @@ impl<F: Fn() -> bool> Future for Wait<'_, F> {
             // the lock is held.
             unsafe {
                 if !(*node).notified.load(Ordering::Relaxed) {
-                    if (*node)
-                        .waker
-                        .as_ref()
-                        .is_some_and(|waker| waker.will_wake(context.waker()))
-                    {
-                        return Poll::Pending;
-                    }
                     drop(waits);
-                    // Polled through another waker: keep the wait listed and swap
-                    // in a clone of that waker, made outside the lock and
-                    // installed under it, dropping the one it replaces outside it
-                    // again. A panic in either leaves the node as it was, listed
-                    // or notified, for `drop` to remove.
+                    // Polled through a waker other than the one it registered,
+                    // which returned above: keep the wait listed and swap in a
+                    // clone of this waker, made outside the lock and installed
+                    // under it, dropping the one it replaces outside it again. A
+                    // panic in either leaves the node as it was, listed or
+                    // notified, for `drop` to remove.
                     let waker = context.waker().clone();
                     let waits = this.event.lock();
                     if !(*node).notified.load(Ordering::Relaxed) {

@@ -318,14 +318,7 @@ fn a_panicking_unused_clone_leaves_the_wait_notified() {
     }));
     assert!(panic.is_err());
     // SAFETY: Nothing else reaches the node's `linked` or, off the list, the rest.
-    unsafe {
-        assert!(
-            (*nodes[0]).linked
-                && (*nodes[0])
-                    .notified
-                    .load(std::sync::atomic::Ordering::Relaxed)
-        )
-    };
+    unsafe { assert!((*nodes[0]).linked && (*nodes[0]).notified.load(Ordering::Relaxed)) };
     drop(waiting);
     drop(behind);
     assert!(event.is_empty());
@@ -454,6 +447,24 @@ fn a_panic_payload_whose_drop_panics_neither_aborts_nor_leaks() {
     assert!(panic.is_err());
     assert_eq!(wakes(&counting), 1);
     assert_eq!(Arc::strong_count(&counting), 2);
+}
+
+// A wait polled through one waker, then another, then the first again: the
+// third poll takes the lock, since the waker installed is the second, and
+// installs the first, which the notification then wakes.
+#[test]
+fn a_wait_polled_back_through_its_first_waker_is_woken_through_it() {
+    let event = Event::default();
+    let holds = AtomicBool::new(false);
+    let (first, first_waker) = counting();
+    let (second, second_waker) = counting();
+    let mut waiting = wait(&event, &holds);
+    assert!(poll(&mut waiting, &first_waker).is_pending());
+    assert!(poll(&mut waiting, &second_waker).is_pending());
+    assert!(poll(&mut waiting, &first_waker).is_pending());
+    hold(&event, &holds);
+    assert_eq!((wakes(&first), wakes(&second)), (1, 0));
+    assert!(poll(&mut waiting, &first_waker).is_ready());
 }
 
 // How many times the threaded races below run: few under Miri, which is slow.
