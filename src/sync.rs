@@ -6,14 +6,21 @@
 // a dev-dependency. Built as a dependency, as for Native's models, the crate
 // keeps the standard library's under `--cfg loom` too. The cell takes loom's
 // closure interface in both, so that loom can track each access. `model` holds
-// what loom models share. The queue uses them, as does the cancellation's
-// event; other modules can, by importing from here rather than from `std`.
+// what loom models share. The queue uses them, as do the cancellation's event
+// and the scoped spawn's join, which parks through `thread`; other modules can,
+// by importing from here rather than from `std`.
 
 #[cfg(not(all(test, loom)))]
 pub(crate) use std::sync::{
     Arc, Mutex, MutexGuard,
     atomic::{AtomicBool, AtomicUsize, Ordering, fence},
 };
+
+#[cfg(not(all(test, loom)))]
+pub(crate) use std::thread;
+
+#[cfg(all(test, loom))]
+pub(crate) use loom::thread;
 
 #[cfg(all(test, loom))]
 pub(crate) use loom::sync::{
