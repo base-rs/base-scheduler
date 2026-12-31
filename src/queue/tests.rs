@@ -910,3 +910,14 @@ fn a_contended_send_that_finds_the_queue_full_returns_its_value() {
     ));
     assert_eq!(received(&mut receiver), [1, 2]);
 }
+
+#[test]
+fn every_accepted_length_limit_has_a_lap() {
+    assert_eq!(super::shared::one_lap(1), 2);
+    assert_eq!(super::shared::one_lap(3), 4);
+    assert_eq!(super::shared::one_lap(4), 8);
+    assert_eq!(
+        super::shared::one_lap(crate::QUEUE_LENGTH_LIMIT),
+        1 << (usize::BITS - 1)
+    );
+}

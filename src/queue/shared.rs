@@ -119,13 +119,20 @@ enum Claim<'a, T> {
 // next try, the step growing by one a try up to this.
 const SPIN_LIMIT: u32 = 6;
 
+// The power of two above `length_limit`, which numbers each position's lap.
+// It exists for every length limit up to `QUEUE_LENGTH_LIMIT`.
+pub(super) fn one_lap(length_limit: usize) -> usize {
+    (length_limit + 1).next_power_of_two()
+}
+
 impl<T> Shared<T> {
     pub(super) fn new(length_limit: usize) -> Arc<Self> {
         assert!(length_limit != 0, "a queue holds at least one value");
-        let one_lap = length_limit
-            .checked_add(1)
-            .and_then(usize::checked_next_power_of_two)
-            .expect("the queue's length limit is too large");
+        assert!(
+            length_limit <= super::QUEUE_LENGTH_LIMIT,
+            "the queue's length limit is too large"
+        );
+        let one_lap = one_lap(length_limit);
         let slots = (0..length_limit)
             .map(|index| Slot {
                 stamp: AtomicUsize::new(index),

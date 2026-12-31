@@ -28,7 +28,7 @@ sender.try_send(chunk)?;                           // Full(chunk) or Closed(chun
 let count = receiver.receive(16, |chunk| list.push(chunk), &cancellation).await?; // 0: ended
 ```
 
-- `bounded_queue(length_limit)` allocates the ring and returns the two halves. It panics on a length of zero, or one too large to number the ring's positions.
+- `bounded_queue(length_limit)` allocates the ring and returns the two halves. It panics on a length of zero, or one above `QUEUE_LENGTH_LIMIT`, the most a ring can hold and still number its positions, which a caller taking a length limit of its own can check where it is given.
 - `QueueSender`: `try_send`, `send(value, &Cancellation)`, `is_closed`, and `closed()`, which waits for the receiver to go.
 - `QueueReceiver`: `try_receive(count_limit, into)`, `poll_receive(context, count_limit, into)` for hand-written futures, `receive(count_limit, into, &Cancellation)`, `ready_values()`, which lends the values a batch would take, so that a caller can promise exactly what its next read returns, and `is_closed`.
 - `QueueTrySendError<T>` is `Full(T)` or `Closed(T)`, and `QueueSendError<T>` is `Closed(T)` or `Cancelled(T)`. Each has `into_inner`, and formats without `T: Debug`.
