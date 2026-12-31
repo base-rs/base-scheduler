@@ -627,7 +627,7 @@ where
     reader.close().await.unwrap();
 }
 
-/// A batch read, pending on a socket connected to a port held by a socket connected to itself, fails with the refusal the system reports for a datagram sent there: `ConnectionRefused`, or `ConnectionReset` on Windows.
+/// A batch read, pending on a socket connected to a port held by a socket connected to itself, or on Windows to a closed port, fails with the refusal the system reports for a datagram sent there: `ConnectionRefused`, or `ConnectionReset` on Windows.
 pub async fn a_pending_read_fails_with_a_closed_peer_port_s_refusal<F: PacketBatchFixture>(
     fixture: &F,
 ) where
@@ -656,7 +656,9 @@ pub async fn a_pending_read_fails_with_a_closed_peer_port_s_refusal<F: PacketBat
     }
     writer.close().await.unwrap();
     reader.close().await.unwrap();
-    scheduler.socket_close(holder).await.unwrap();
+    if let Some(holder) = holder {
+        scheduler.socket_close(holder).await.unwrap();
+    }
 }
 
 /// After a write shutdown, a batch write fails with `BrokenPipe` at once, sending nothing.

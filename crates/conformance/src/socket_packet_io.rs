@@ -422,7 +422,7 @@ const REFUSAL: std::time::Duration = std::time::Duration::from_secs(5);
 pub(crate) fn assert_refused(error: OperationError) {
     assert!(
         !matches!(error, OperationError::Cancelled(_)),
-        "no refusal arrived within {REFUSAL:?}: the system sent none, or dropped it, as macOS's ICMP rate limit can"
+        "no refusal arrived within {REFUSAL:?}: the system sent none, or dropped it, as macOS's ICMP rate limit can, or on Windows another socket took the closed port"
     );
     assert_eq!(
         error.kind(),
@@ -443,10 +443,13 @@ pub(crate) fn refusal_deadline() -> (Cancellation, std::sync::mpsc::Sender<()>) 
     (token, done)
 }
 
-/// Connect `receiver` to a port on its own address that refuses its datagrams, and return the socket that holds the port, for the case to close once its refusal has arrived. The scheduler opens a datagram socket, binds it to take an ephemeral port on the receiver's address, and connects it to its own address, so that the cases need no networking from the platform's standard library. A connected datagram socket takes only its peer's datagrams, so the system finds no socket for the receiver's and refuses them, while the port stays in use, so that no other socket binding an ephemeral port can take it and receive them instead, as one could take a port that had been freed.
-pub(crate) async fn connect_to_a_refusing_port<S>(scheduler: &S, receiver: &S::Socket) -> S::Socket
+/// Connect `receiver` to a port on its own address that refuses its datagrams, and return the socket that holds the port, if any, for the case to close once its refusal has arrived. The scheduler opens a datagram socket and binds it to take an ephemeral port on the receiver's address, so that the cases need no networking from the platform's standard library. Except on Windows, the socket is then connected to its own address: a connected datagram socket takes only its peer's datagrams, so the system finds no socket for the receiver's and refuses them, while the port stays in use, so that no other socket binding an ephemeral port can take it and receive them instead, as one could take a port that had been freed. Windows sends no refusal for a datagram that a connected socket does not take, so there the socket is closed to free the port, and another socket can still take it.
+pub(crate) async fn connect_to_a_refusing_port<S>(
+    scheduler: &S,
+    receiver: &S::Socket,
+) -> Option<S::Socket>
 where
-    S: SocketOpen + SocketBind + SocketLocalAddress + SocketConnect,
+    S: SocketOpen + SocketBind + SocketLocalAddress + SocketClose + SocketConnect,
 {
     let never = Cancellation::never();
     let local = scheduler.socket_local_address(receiver).unwrap();
@@ -464,10 +467,19 @@ where
     any.set_port(0);
     scheduler.socket_bind(&holder, any, &never).await.unwrap();
     let refusing = scheduler.socket_local_address(&holder).unwrap();
-    scheduler
-        .socket_connect(&holder, refusing, &never)
-        .await
-        .unwrap();
+    #[cfg(windows)]
+    let holder = {
+        scheduler.socket_close(holder).await.unwrap();
+        None
+    };
+    #[cfg(not(windows))]
+    let holder = {
+        scheduler
+            .socket_connect(&holder, refusing, &never)
+            .await
+            .unwrap();
+        Some(holder)
+    };
     scheduler
         .socket_connect(receiver, refusing, &never)
         .await
@@ -484,7 +496,7 @@ fn refusal() -> io::ErrorKind {
     refusal
 }
 
-/// A read into a buffer, pending on a socket connected to a port held by a socket connected to itself, fails with the refusal the system reports for a datagram sent there: `ConnectionRefused`, or `ConnectionReset` on Windows.
+/// A read into a buffer, pending on a socket connected to a port held by a socket connected to itself, or on Windows to a closed port, fails with the refusal the system reports for a datagram sent there: `ConnectionRefused`, or `ConnectionReset` on Windows.
 pub async fn a_pending_read_fails_with_a_closed_peer_port_s_refusal<S>(
     scheduler: &S,
     _sender: &S::Socket,
@@ -513,10 +525,12 @@ pub async fn a_pending_read_fails_with_a_closed_peer_port_s_refusal<S>(
     }
     writer.close().await.unwrap();
     reader.close().await.unwrap();
-    scheduler.socket_close(holder).await.unwrap();
+    if let Some(holder) = holder {
+        scheduler.socket_close(holder).await.unwrap();
+    }
 }
 
-/// A pooled read, pending on a socket connected to a port held by a socket connected to itself, fails with the refusal the system reports for a datagram sent there: `ConnectionRefused`, or `ConnectionReset` on Windows.
+/// A pooled read, pending on a socket connected to a port held by a socket connected to itself, or on Windows to a closed port, fails with the refusal the system reports for a datagram sent there: `ConnectionRefused`, or `ConnectionReset` on Windows.
 pub async fn a_pending_pooled_read_fails_with_a_closed_peer_port_s_refusal<S>(
     scheduler: &S,
     _sender: &S::Socket,
@@ -548,7 +562,9 @@ pub async fn a_pending_pooled_read_fails_with_a_closed_peer_port_s_refusal<S>(
     }
     writer.close().await.unwrap();
     reader.close().await.unwrap();
-    scheduler.socket_close(holder).await.unwrap();
+    if let Some(holder) = holder {
+        scheduler.socket_close(holder).await.unwrap();
+    }
 }
 
 /// After a write shutdown, each write form fails with `BrokenPipe` at once, sending nothing.
