@@ -820,16 +820,16 @@ fn submitted_message_keeps_payload_alive_after_waiter_drop_until_driver_retireme
     assert_eq!(drops.load(Ordering::SeqCst), 1);
 }
 
-/// A bound datagram socket whose first receive reported the ICMP refusal of a send to a closed port, and whose error queue, under `IP_RECVERR`, still holds that error, so that every poll reports `POLLERR`.
+/// A bound datagram socket whose first receive reported the ICMP refusal of a send to a port that refuses it, and whose error queue, under `IP_RECVERR`, still holds that error, so that every poll reports `POLLERR`.
 fn refused(selector: &IoUringSelector, driver: &mut IoUringDriver) -> NativeSocket {
     let socket = block_on(socket(selector));
     set_option(&socket, libc::IPPROTO_IP, libc::IP_RECVERR, 1);
-    let closed = std::net::UdpSocket::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap();
+    // Connected to its own address, the holder keeps the port in use, so that no other socket can take it, but takes no other socket's datagrams, so that the system refuses them.
+    let holder = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let refusing = holder.local_addr().unwrap();
+    holder.connect(refusing).unwrap();
     socket2::SockRef::from(&socket)
-        .send_to(b"x", &closed.into())
+        .send_to(b"x", &refusing.into())
         .unwrap();
     let (refused, _) = receive_packet(selector, driver, &socket);
     assert_eq!(

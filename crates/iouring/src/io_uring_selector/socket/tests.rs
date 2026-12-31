@@ -467,7 +467,7 @@ fn abandoned_retry_wait_retains_the_owned_lane_until_poll_retirement() {
     drain(&selector, &mut driver);
 }
 
-/// A bound datagram socket whose error queue holds the ICMP error of a send to a closed port, kept by `IP_RECVERR`, so that every poll reports `POLLERR` and no other event.
+/// A bound datagram socket whose error queue holds the ICMP error of a send to a port that refuses it, kept by `IP_RECVERR`, so that every poll reports `POLLERR` and no other event.
 fn errored(selector: &IoUringSelector) -> NativeSocket {
     let never = Cancellation::never();
     let socket =
@@ -475,12 +475,12 @@ fn errored(selector: &IoUringSelector) -> NativeSocket {
             .unwrap();
     block_on(selector.socket_bind(&socket, "127.0.0.1:0".parse().unwrap(), &never)).unwrap();
     set_option(&socket, libc::IPPROTO_IP, libc::IP_RECVERR, 1);
-    let closed = std::net::UdpSocket::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap();
+    // Connected to its own address, the holder keeps the port in use, so that no other socket can take it, but takes no other socket's datagrams, so that the system refuses them.
+    let holder = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let refusing = holder.local_addr().unwrap();
+    holder.connect(refusing).unwrap();
     socket2::SockRef::from(&socket)
-        .send_to(b"x", &closed.into())
+        .send_to(b"x", &refusing.into())
         .unwrap();
     let mut poll = libc::pollfd {
         fd: std::os::fd::AsRawFd::as_raw_fd(&socket),
