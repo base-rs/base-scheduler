@@ -173,7 +173,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          # Copyright lines come from the full history of the commits under review, not of GitHub's merge commit.
+          # In a pull request run, the check takes the commits under review as the squash merge onto their base branch, which `fetch-depth: 0` fetches; GitHub's merge commit would add a commit of its own.
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
       - uses: actions-rust-lang/setup-rust-toolchain@v2
