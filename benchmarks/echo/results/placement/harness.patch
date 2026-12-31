@@ -1,0 +1,1261 @@
+diff -ruN a/benchmarks/websocket/Cargo.toml b/benchmarks/websocket/Cargo.toml
+--- a/benchmarks/websocket/Cargo.toml
++++ b/benchmarks/websocket/Cargo.toml
+@@ -31,25 +31,42 @@
+ name = "echo-load"
+ path = "src/echo_load.rs"
+ 
++# SCRATCH (rebalance): the skew client.
++[[bin]]
++name = "skew-load"
++path = "src/skew_load.rs"
++
+ [dependencies]
+ # A session's reading through an upgraded HTTP/1 connection.
+-base-endpoint = "0.8.0"
++base-endpoint = "0.9.0"
+ base-http = { path = "../.." }
+ base-http1 = { path = "../../crates/http1" }
+-base-scheduler = "=0.9.2"
++base-scheduler = "0.10.0"
+ base-http-websocket = { path = "../../crates/websocket" }
+ # The end-to-end echo benchmark's servers and client.
+ base-http-server = { path = "../../crates/server" }
+-base-scheduler-native = "=0.9.2"
++base-scheduler-native = "0.10.0"
+ futures-util = { version = "0.3.31", default-features = false, features = ["sink"] }
+ tokio-tungstenite = { version = "=0.30.0", default-features = false, features = ["handshake"] }
+ # Compared for decoding and unmasking, as servers receiving masked frames.
+-fastwebsockets = { version = "=0.10.0", default-features = false }
++fastwebsockets = { version = "=0.10.0", default-features = false, features = ["unstable-split", "upgrade", "simd"] }
++# SCRATCH (fws-h2h): fastwebsockets' own echo server, on hyper.
++hyper = { version = "1", features = ["server", "http1"] }
++hyper-util = { version = "0.1", features = ["tokio"] }
++http-body-util = "0.1"
+ futures-lite = "2.6.1"
+ libc = "0.2"
+-tokio = { version = "1", default-features = false, features = ["rt", "net", "io-util", "time"] }
++tokio = { version = "1", default-features = false, features = ["rt", "net", "io-util", "time", "sync"] }
+ tungstenite = { version = "=0.30.0", default-features = false }
+ 
+ [profile.release]
+ debug = 1
+ 
++# SCRATCH (rebalance): the scheduler under test.
++[patch.crates-io]
++base-scheduler = { path = "/home/samuel/.cache/base-rs-agents/sched/rebalance/sched" }
++base-scheduler-native = { path = "/home/samuel/.cache/base-rs-agents/sched/rebalance/sched/crates/native" }
++base-scheduler-selector = { path = "/home/samuel/.cache/base-rs-agents/sched/rebalance/sched/crates/selector" }
++base-scheduler-timers = { path = "/home/samuel/.cache/base-rs-agents/sched/rebalance/sched/crates/timers" }
++base-scheduler-tokio = { path = "/home/samuel/.cache/base-rs-agents/sched/rebalance/sched/crates/tokio" }
++base-scheduler-iouring = { path = "/home/samuel/.cache/base-rs-agents/sched/rebalance/sched/crates/iouring" }
+diff -ruN a/benchmarks/websocket/src/echo_load.rs b/benchmarks/websocket/src/echo_load.rs
+--- a/benchmarks/websocket/src/echo_load.rs
++++ b/benchmarks/websocket/src/echo_load.rs
+@@ -22,7 +22,7 @@
+ };
+ 
+ use tokio::{
+-    io::{AsyncReadExt, AsyncWriteExt},
++    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
+     net::TcpStream,
+ };
+ 
+@@ -78,7 +78,10 @@
+ }
+ 
+ // Read one unmasked binary frame's payload into `payload`.
+-async fn receive(stream: &mut TcpStream, payload: &mut Vec<u8>) -> std::io::Result<()> {
++async fn receive(
++    stream: &mut (impl AsyncRead + Unpin),
++    payload: &mut Vec<u8>,
++) -> std::io::Result<()> {
+     let mut header = [0; 2];
+     stream.read_exact(&mut header).await?;
+     assert_eq!(header[0], 0x82, "a final binary frame");
+@@ -106,14 +109,13 @@
+ }
+ 
+ async fn connection(
+-    address: SocketAddr,
++    mut stream: TcpStream,
+     size: usize,
+     measuring: Arc<AtomicBool>,
+     stop: Arc<AtomicBool>,
+ ) -> Counts {
+     let payload: Vec<u8> = (0..size).map(|index| (index * 7) as u8).collect();
+     let frame = frame(&payload);
+-    let mut stream = open(address).await.expect("a connection");
+     let mut echo = Vec::with_capacity(size);
+     let mut counts = Counts {
+         messages: 0,
+@@ -128,7 +130,7 @@
+             counts.messages += 1;
+             counts
+                 .latencies
+-                .push(start.elapsed().as_micros().min(u128::from(u32::MAX)) as u32);
++                .push(start.elapsed().as_nanos().min(u128::from(u32::MAX)) as u32);
+         }
+     }
+     // Close, and wait for the server to end the connection.
+@@ -141,6 +143,9 @@
+ }
+ 
+ fn main() {
++    if std::env::var_os("ECHO_BROADCAST").is_some() {
++        return broadcast::main();
++    }
+     let arguments: Vec<String> = std::env::args().skip(1).collect();
+     let address: SocketAddr = arguments[0].parse().expect("an address");
+     let size: usize = arguments[1].parse().expect("a size");
+@@ -165,10 +170,19 @@
+                     .build()
+                     .unwrap();
+                 runtime.block_on(async {
+-                    let tasks: Vec<_> = (0..count)
+-                        .map(|_| {
++                    // SCRATCH (fws-h2h): opened one after another, each once
++                    // the last is upgraded, as fastwebsockets' load_test
++                    // opens them, rather than in one burst, which overflows
++                    // a listen backlog of 128.
++                    let mut streams = Vec::with_capacity(count);
++                    for _ in 0..count {
++                        streams.push(open(address).await.expect("a connection"));
++                    }
++                    let tasks: Vec<_> = streams
++                        .into_iter()
++                        .map(|stream| {
+                             tokio::spawn(connection(
+-                                address,
++                                stream,
+                                 size,
+                                 Arc::clone(&measuring),
+                                 Arc::clone(&stop),
+@@ -187,6 +201,8 @@
+     std::thread::sleep(Duration::from_secs_f64(warmup));
+     measuring.store(true, Ordering::Relaxed);
+     let start = Instant::now();
++    // SCRATCH (fws-h2h): the harness starts its counters on this line.
++    eprintln!("measuring");
+     std::thread::sleep(Duration::from_secs_f64(seconds));
+     measuring.store(false, Ordering::Relaxed);
+     let elapsed = start.elapsed().as_secs_f64();
+@@ -210,9 +226,157 @@
+             .unwrap_or(0)
+     };
+     println!(
+-        "{{\"size\":{size},\"connections\":{connections},\"messages_per_second\":{:.0},\"p50_us\":{},\"p99_us\":{}}}",
++        "{{\"size\":{size},\"connections\":{connections},\"messages_per_second\":{:.0},\"p50_us\":{:.2},\"p99_us\":{:.2},\"p999_us\":{:.2}}}",
+         messages as f64 / elapsed,
+-        percentile(0.5),
+-        percentile(0.99)
++        f64::from(percentile(0.5)) / 1e3,
++        f64::from(percentile(0.99)) / 1e3,
++        f64::from(percentile(0.999)) / 1e3
+     );
+ }
++
++// SCRATCH (fws-h2h): with `ECHO_BROADCAST` set, the broadcast client, with
++// the same arguments: `CONNECTIONS` connections over `THREADS` threads, the
++// first of which publishes one message at a time, each sent on once every
++// connection, its own included, has received the last one in full, a closed
++// loop; it prints broadcasts and deliveries a second and the latency to the
++// last delivery.
++mod broadcast {
++    use super::*;
++    use std::sync::{Barrier, Mutex, atomic::AtomicUsize};
++    use tokio::sync::Notify;
++
++    struct Shared {
++        connections: usize,
++        received: AtomicUsize,
++        done: Notify,
++        ready: Barrier,
++    }
++
++    async fn receiver(
++        mut read: impl AsyncRead + Unpin,
++        payload: Arc<Vec<u8>>,
++        shared: Arc<Shared>,
++    ) {
++        let mut message = Vec::with_capacity(payload.len());
++        loop {
++            if receive(&mut read, &mut message).await.is_err() {
++                return;
++            }
++            assert!(message == *payload, "the broadcast is what was sent");
++            if shared.received.fetch_add(1, Ordering::AcqRel) + 1 == shared.connections {
++                shared.done.notify_one();
++            }
++        }
++    }
++
++    pub fn main() {
++        let arguments: Vec<String> = std::env::args().skip(1).collect();
++        let address: SocketAddr = arguments[0].parse().expect("an address");
++        let size: usize = arguments[1].parse().expect("a size");
++        let connections: usize = arguments[2].parse().expect("a connection count");
++        let seconds: f64 = arguments[3].parse().expect("seconds");
++        let threads: usize = arguments.get(4).map_or(1, |t| t.parse().unwrap());
++        let warmup: f64 = arguments.get(5).map_or(1.0, |w| w.parse().unwrap());
++        let payload: Arc<Vec<u8>> = Arc::new((0..size).map(|index| (index * 7) as u8).collect());
++        let shared = Arc::new(Shared {
++            connections,
++            received: AtomicUsize::new(0),
++            done: Notify::new(),
++            ready: Barrier::new(threads + 1),
++        });
++        let results: Arc<Mutex<Option<(u64, Vec<u32>, f64)>>> = Arc::new(Mutex::new(None));
++        for thread in 0..threads {
++            let count = connections / threads + usize::from(thread < connections % threads);
++            let shared = Arc::clone(&shared);
++            let payload = Arc::clone(&payload);
++            let results = Arc::clone(&results);
++            std::thread::spawn(move || {
++                let runtime = tokio::runtime::Builder::new_current_thread()
++                    .enable_all()
++                    .build()
++                    .unwrap();
++                runtime.block_on(async move {
++                    let mut publisher = None;
++                    // A write half dropped shuts the connection's sending
++                    // side, which the server takes as its end: kept.
++                    let mut kept = Vec::new();
++                    for index in 0..count {
++                        let stream = open(address).await.expect("a connection");
++                        let (read, write) = stream.into_split();
++                        if thread == 0 && index == 0 {
++                            publisher = Some(write);
++                        } else {
++                            kept.push(write);
++                        }
++                        tokio::spawn(receiver(read, Arc::clone(&payload), Arc::clone(&shared)));
++                    }
++                    // Every connection is open, on every thread, before the
++                    // first message.
++                    shared.ready.wait();
++                    let Some(mut write) = publisher else {
++                        std::future::pending::<()>().await;
++                        unreachable!()
++                    };
++                    tokio::time::sleep(Duration::from_millis(200)).await;
++                    let frame = frame(&payload);
++                    let warm = Instant::now() + Duration::from_secs_f64(warmup);
++                    let mut measured = None::<Instant>;
++                    let mut broadcasts = 0u64;
++                    let mut latencies = Vec::new();
++                    loop {
++                        let now = Instant::now();
++                        if now >= warm && measured.is_none() {
++                            measured = Some(now);
++                            eprintln!("measuring");
++                        }
++                        if let Some(since) = measured
++                            && since.elapsed().as_secs_f64() >= seconds
++                        {
++                            *results.lock().unwrap() =
++                                Some((broadcasts, latencies, since.elapsed().as_secs_f64()));
++                            return;
++                        }
++                        shared.received.store(0, Ordering::Release);
++                        let start = Instant::now();
++                        write.write_all(&frame).await.expect("a write");
++                        shared.done.notified().await;
++                        if measured.is_some() {
++                            broadcasts += 1;
++                            latencies
++                                .push(start.elapsed().as_nanos().min(u128::from(u32::MAX)) as u32);
++                        }
++                    }
++                });
++            });
++        }
++        shared.ready.wait();
++        let (broadcasts, mut latencies, elapsed) = loop {
++            if let Some(result) = results.lock().unwrap().take() {
++                break result;
++            }
++            std::thread::sleep(Duration::from_millis(20));
++        };
++        latencies.sort_unstable();
++        let percentile = |fraction: f64| {
++            f64::from(
++                latencies
++                    .get(
++                        ((latencies.len() as f64 * fraction) as usize)
++                            .min(latencies.len().saturating_sub(1)),
++                    )
++                    .copied()
++                    .unwrap_or(0),
++            ) / 1e3
++        };
++        println!(
++            "{{\"size\":{size},\"connections\":{connections},\"broadcasts_per_second\":{:.0},\"messages_per_second\":{:.0},\"p50_us\":{:.2},\"p99_us\":{:.2},\"p999_us\":{:.2}}}",
++            broadcasts as f64 / elapsed,
++            (broadcasts * connections as u64) as f64 / elapsed,
++            percentile(0.5),
++            percentile(0.99),
++            percentile(0.999)
++        );
++        // The receivers never end; the servers see the connections reset.
++        std::process::exit(0);
++    }
++}
+diff -ruN a/benchmarks/websocket/src/echo_server.rs b/benchmarks/websocket/src/echo_server.rs
+--- a/benchmarks/websocket/src/echo_server.rs
++++ b/benchmarks/websocket/src/echo_server.rs
+@@ -25,6 +25,56 @@
+ //! It prints the address it bound on its first line.
+ use std::{convert::Infallible, net::SocketAddr};
+ 
++// SCRATCH (fws-h2h): the broadcast subjects' hub.
++#[path = "hub.rs"]
++mod hub;
++
++// SCRATCH (conn-tasks A×N): a listener on `address` with SO_REUSEADDR and SO_REUSEPORT, so that several listen on it
++// and the kernel spreads connections among them; the backlog of base-http's Endpoint::bind.
++fn reuse_port_listener(address: std::net::SocketAddr) -> std::io::Result<std::net::TcpListener> {
++    use std::os::fd::FromRawFd;
++    let std::net::SocketAddr::V4(v4) = address else {
++        return Err(std::io::Error::other("IPv4 only"));
++    };
++    // SAFETY: plain socket calls on a descriptor this function owns, through the TcpListener made from it.
++    unsafe {
++        let fd = libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
++        if fd < 0 {
++            return Err(std::io::Error::last_os_error());
++        }
++        let listener = std::net::TcpListener::from_raw_fd(fd);
++        let one: libc::c_int = 1;
++        for option in [libc::SO_REUSEADDR, libc::SO_REUSEPORT] {
++            if libc::setsockopt(fd, libc::SOL_SOCKET, option, (&one as *const libc::c_int).cast(),
++                std::mem::size_of::<libc::c_int>() as libc::socklen_t) != 0 {
++                return Err(std::io::Error::last_os_error());
++            }
++        }
++        let socket_address = libc::sockaddr_in {
++            sin_family: libc::AF_INET as libc::sa_family_t,
++            sin_port: v4.port().to_be(),
++            sin_addr: libc::in_addr { s_addr: u32::from_ne_bytes(v4.ip().octets()) },
++            sin_zero: [0; 8],
++        };
++        if libc::bind(fd, (&socket_address as *const libc::sockaddr_in).cast(),
++            std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t) != 0 {
++            return Err(std::io::Error::last_os_error());
++        }
++        if libc::listen(fd, 128) != 0 {
++            return Err(std::io::Error::last_os_error());
++        }
++        Ok(listener)
++    }
++}
++
++fn ct_placement() -> base_scheduler_native::TaskPlacement {
++    if std::env::var_os("CT_EXCLUSIVE").is_some() {
++        base_scheduler_native::TaskPlacement::Exclusive
++    } else {
++        base_scheduler_native::TaskPlacement::WorkStealing
++    }
++}
++
+ fn main() -> Result<(), Box<dyn std::error::Error>> {
+     let mut arguments = std::env::args().skip(1);
+     let subject = arguments.next().ok_or("a subject")?;
+@@ -33,10 +83,19 @@
+         .unwrap_or_else(|| "127.0.0.1:0".to_owned())
+         .parse()?;
+     match subject.as_str() {
+-        "base" => base::run(address, false),
+-        "base-duplex" => base::run(address, true),
++        "base" => base::run(address, false, false),
++        "base-duplex" => base::run(address, true, false),
++        "base-broadcast" => base::run(address, true, true),
++        // SCRATCH (conn-tasks): each connection a task of a scope.
++        "base-scoped" => base::run_scoped(address, false, false),
++        "base-broadcast-scoped" => base::run_scoped(address, true, true),
++        // SCRATCH (conn-tasks A×N): one in-place server per worker.
++        "base-multi" => base::run_multi(address, false, false),
++        "base-broadcast-multi" => base::run_multi(address, true, true),
+         "tungstenite" => tungstenite::run(address),
+         "fastwebsockets" => fast::run(address),
++        "fastwebsockets-broadcast" => fast::run_broadcast(address),
++        "fastwebsockets-hyper" => upstream::run(address),
+         other => Err(format!("unknown subject {other}").into()),
+     }
+ }
+@@ -51,14 +110,15 @@
+     use base_http_websocket::{
+         Error, WebSocket,
+         server::{AcceptOptions, Accepted, Application, OriginPolicy, Session, accept},
+-        wire::Message,
++        wire::{Message, OwnedMessage},
+     };
+     use base_scheduler::Spawn;
+     use base_scheduler::{Cancellation, Clock, SocketLocalAddress};
+     use base_scheduler_native::{NativeOptions, NativeScheduler};
+     use std::sync::Arc;
+ 
+-    struct Echo(bool);
++    #[derive(Clone)]
++    struct Echo(bool, Option<Arc<crate::hub::Hub<OwnedMessage>>>);
+ 
+     impl Application for Echo {
+         async fn run<I: ReadableBody, O: WritableBody, C: Clock + ?Sized>(
+@@ -66,6 +126,39 @@
+             websocket: &mut WebSocket<'_, I, O, C>,
+             cancellation: &Cancellation,
+         ) -> Result<(), Error> {
++            if let Some(hub) = self.1 {
++                // Broadcast: every data message read is published to every
++                // connection's mailbox, which this connection's loop drains
++                // into its sender's queue, as the writer sends.
++                let mailbox = hub.subscribe();
++                let result = websocket
++                    .duplex(
++                        async |reader, sender| {
++                            let reading = async {
++                                loop {
++                                    match reader.read(cancellation).await? {
++                                        message @ (Message::Text(_) | Message::Binary(_)) => {
++                                            hub.publish(message.into_owned());
++                                        }
++                                        Message::Close(_) => return Ok::<(), Error>(()),
++                                        _ => {}
++                                    }
++                                }
++                            };
++                            let sending = async {
++                                while let Some(message) = mailbox.next().await {
++                                    sender.write(&message, cancellation).await?;
++                                }
++                                Ok::<(), Error>(())
++                            };
++                            futures_lite::future::or(reading, sending).await
++                        },
++                        cancellation,
++                    )
++                    .await;
++                hub.unsubscribe(&mailbox);
++                return result;
++            }
+             if self.0 {
+                 return websocket
+                     .duplex(
+@@ -85,6 +178,11 @@
+             }
+             loop {
+                 match websocket.read(cancellation).await? {
++                    // SCRATCH (rebalance): a binary WHO? is answered with W and this worker's index.
++                    Message::Binary(bytes) if &bytes[..] == b"WHO?" => {
++                        let worker = base_scheduler_native::current_worker_index().map_or(255, |worker| worker as u8);
++                        websocket.send(&OwnedMessage::binary(vec![b'W', worker]), cancellation).await?;
++                    }
+                     message @ (Message::Text(_) | Message::Binary(_)) => {
+                         let message = message.into_owned();
+                         websocket.send(&message, cancellation).await?;
+@@ -141,7 +239,7 @@
+         }
+     }
+ 
+-    struct Echoing(AcceptOptions, bool);
++    struct Echoing(AcceptOptions, Echo);
+ 
+     impl<'h> Handler<'h, ServerContext> for Echoing {
+         type Error = Infallible;
+@@ -154,16 +252,125 @@
+             _: &Cancellation,
+         ) -> Result<Response<Body<B>>, Infallible> {
+             Ok(match accept(request, &self.0) {
+-                Accepted::Upgrade(upgrade) => upgrade.respond(Echo(self.1)).map_body(Body::Session),
++                Accepted::Upgrade(upgrade) => {
++                    upgrade.respond(self.1.clone()).map_body(Body::Session)
++                }
+                 Accepted::Declined(response) => response.map_body(|_| Body::Empty),
+                 Accepted::Ordinary(_) => Response::new(Status::NOT_FOUND, Body::Empty),
+             })
+         }
+     }
+ 
+-    pub fn run(address: SocketAddr, duplex: bool) -> Result<(), Box<dyn std::error::Error>> {
++    // SCRATCH (conn-tasks): the worker count of every Native subject.
++    fn ct_workers() -> usize {
++        std::env::var("CT_WORKERS").ok().and_then(|n| n.parse().ok()).unwrap_or(1)
++    }
++
++    // SCRATCH (conn-tasks): as `run`, with Server::run on a scope, so that each connection is a scoped task; the
++    // accept loop is a scoped task on the worker, as `run`'s server is a task on it.
++    pub fn run_scoped(
++        address: SocketAddr,
++        duplex: bool,
++        broadcast: bool,
++    ) -> Result<(), Box<dyn std::error::Error>> {
++        use base_scheduler::SpawnScoped;
++        let scheduler = NativeScheduler::with_options(NativeOptions {
++            worker_count: ct_workers(),
++            // SCRATCH (rebalance): CT_EXCLUSIVE pins each connection task to the worker it is spawned on.
++            placement: crate::ct_placement(),
++            ..Default::default()
++        })?;
++        let mut options = AcceptOptions::default();
++        options.origin = OriginPolicy::Any;
++        let hub = broadcast.then(crate::hub::Hub::new);
++        let handler = Echoing(options, Echo(duplex, hub));
++        let mut server_options = Options::default();
++        server_options.connection_count_limit = 4096;
++        let (handler, server_options) = (&handler, &server_options);
++        let result: Result<(), String> = scheduler.scope(async |scope| {
++            let serve = async move {
++                let scheduler = scope.scheduler();
++                let endpoint = Endpoint::bind(scheduler, address)
++                    .await
++                    .map_err(|error| error.to_string())?;
++                println!(
++                    "{}",
++                    scheduler
++                        .socket_local_address(endpoint.listener())
++                        .map_err(|error| error.to_string())?
++                );
++                Server::new(handler, endpoint, server_options)
++                    .run(scope, &Cancellation::never())
++                    .await
++                    .map(|_| ())
++                    .map_err(|error| error.to_string())
++            };
++            scope.spawn(serve).map_err(|error| error.to_string())?.await.map_err(|error| error.to_string())?
++        });
++        scheduler.block_on(scheduler.shutdown());
++        result?;
++        Ok(())
++    }
++
++    // SCRATCH (conn-tasks A×N): CT_WORKERS in-place servers, one spawned on each worker, each on its own
++    // SO_REUSEPORT listener for `address`, sharing one broadcast hub.
++    pub fn run_multi(
++        address: SocketAddr,
++        duplex: bool,
++        broadcast: bool,
++    ) -> Result<(), Box<dyn std::error::Error>> {
++        use base_scheduler::SocketRegistration as _;
++        let workers = ct_workers();
++        let scheduler = Arc::new(NativeScheduler::with_options(NativeOptions {
++            worker_count: workers,
++            placement: crate::ct_placement(),
++            ..Default::default()
++        })?);
++        let first = crate::reuse_port_listener(address)?;
++        let local = first.local_addr()?;
++        let mut listeners = vec![first];
++        for _ in 1..workers {
++            listeners.push(crate::reuse_port_listener(local)?);
++        }
++        let hub = broadcast.then(crate::hub::Hub::new);
++        let mut servers = Vec::new();
++        for (worker, listener) in listeners.into_iter().enumerate() {
++            let shared = Arc::clone(&scheduler);
++            let hub = hub.clone();
++            servers.push(scheduler.spawn_on_worker(worker, async move {
++                let scheduler = shared.as_ref();
++                let mut options = AcceptOptions::default();
++                options.origin = OriginPolicy::Any;
++                let handler = Echoing(options, Echo(duplex, hub));
++                let mut server_options = Options::default();
++                server_options.connection_count_limit = 4096;
++                let listener = scheduler.register_listener(listener).map_err(|error| error.to_string())?;
++                Server::new(&handler, Endpoint::new(listener), &server_options)
++                    .run(scheduler, &Cancellation::never())
++                    .await
++                    .map(|_| ())
++                    .map_err(|error| error.to_string())
++            })?);
++        }
++        println!("{local}");
++        let result = scheduler.block_on(async {
++            for server in servers {
++                server.await.map_err(|error| error.to_string())??;
++            }
++            Ok::<(), String>(())
++        });
++        scheduler.block_on(scheduler.shutdown());
++        result?;
++        Ok(())
++    }
++
++    pub fn run(
++        address: SocketAddr,
++        duplex: bool,
++        broadcast: bool,
++    ) -> Result<(), Box<dyn std::error::Error>> {
+         let scheduler = Arc::new(NativeScheduler::with_options(NativeOptions {
+-            worker_count: 1,
++            worker_count: ct_workers(),
+             ..Default::default()
+         })?);
+         // The server runs on the scheduler's worker, as the hello
+@@ -174,8 +381,13 @@
+             let scheduler = shared.as_ref();
+             let mut options = AcceptOptions::default();
+             options.origin = OriginPolicy::Any;
+-            let handler = Echoing(options, duplex);
+-            let server_options = Options::default();
++            let hub = broadcast.then(crate::hub::Hub::new);
++            let handler = Echoing(options, Echo(duplex, hub));
++            // SCRATCH (fws-h2h): above the largest workload's 1024
++            // connections; the default of 256 leaves the rest unaccepted,
++            // where tokio's servers have no limit.
++            let mut server_options = Options::default();
++            server_options.connection_count_limit = 4096;
+             let endpoint = Endpoint::bind(scheduler, address)
+                 .await
+                 .map_err(|error| error.to_string())?;
+@@ -268,6 +480,61 @@
+         stream.write_all(response.as_bytes()).await
+     }
+ 
++    // SCRATCH (fws-h2h): broadcast, each connection split, its writer a task
++    // of its own draining its mailbox with `write_frame`, its reader
++    // publishing each data message's payload, copied out of the read buffer
++    // once, as fastwebsockets lends it.
++    pub fn run_broadcast(address: SocketAddr) -> Result<(), Box<dyn std::error::Error>> {
++        use fastwebsockets::{FragmentCollectorRead, Payload, WebSocketError};
++        use std::sync::Arc;
++        let runtime = tokio::runtime::Builder::new_current_thread()
++            .enable_all()
++            .build()?;
++        runtime.block_on(async {
++            let listener = TcpListener::bind(address).await?;
++            println!("{}", listener.local_addr()?);
++            let hub: Arc<crate::hub::Hub<Arc<[u8]>>> = crate::hub::Hub::new();
++            loop {
++                let (mut stream, _) = listener.accept().await?;
++                stream.set_nodelay(true)?;
++                let hub = Arc::clone(&hub);
++                tokio::spawn(async move {
++                    if handshake(&mut stream).await.is_err() {
++                        return;
++                    }
++                    let (read, write) = stream.into_split();
++                    let (read, mut write) =
++                        fastwebsockets::after_handshake_split(read, write, Role::Server);
++                    let mut read = FragmentCollectorRead::new(read);
++                    let mailbox = hub.subscribe();
++                    let writer = {
++                        let mailbox = Arc::clone(&mailbox);
++                        tokio::spawn(async move {
++                            while let Some(payload) = mailbox.next().await {
++                                let frame = Frame::binary(Payload::Borrowed(&payload));
++                                if write.write_frame(frame).await.is_err() {
++                                    return;
++                                }
++                            }
++                        })
++                    };
++                    let mut obligated = |_: Frame<'_>| async { Ok::<(), WebSocketError>(()) };
++                    while let Ok(frame) = read.read_frame(&mut obligated).await {
++                        match frame.opcode {
++                            OpCode::Text | OpCode::Binary => {
++                                hub.publish(Arc::from(&*frame.payload))
++                            }
++                            OpCode::Close => break,
++                            _ => {}
++                        }
++                    }
++                    hub.unsubscribe(&mailbox);
++                    let _ = writer.await;
++                });
++            }
++        })
++    }
++
+     pub fn run(address: SocketAddr) -> Result<(), Box<dyn std::error::Error>> {
+         let runtime = tokio::runtime::Builder::new_current_thread()
+             .enable_all()
+@@ -300,6 +567,72 @@
+                     }
+                 });
+             }
++        })
++    }
++}
++
++// SCRATCH (fws-h2h): fastwebsockets' own echo server, its
++// `examples/echo_server.rs` at ed8eea7 as published, but for the address
++// it binds and prints: hyper's upgrade, a `FragmentCollector`, each
++// connection's task `unconstrained`, and no `TCP_NODELAY`.
++mod upstream {
++    use super::*;
++    use fastwebsockets::{OpCode, WebSocketError, upgrade};
++    use http_body_util::Empty;
++    use hyper::{
++        Request, Response,
++        body::{Bytes, Incoming},
++        server::conn::http1,
++        service::service_fn,
++    };
++    use tokio::net::TcpListener;
++
++    async fn handle_client(fut: upgrade::UpgradeFut) -> Result<(), WebSocketError> {
++        let mut ws = fastwebsockets::FragmentCollector::new(fut.await?);
++        loop {
++            let frame = ws.read_frame().await?;
++            match frame.opcode {
++                OpCode::Close => break,
++                OpCode::Text | OpCode::Binary => {
++                    ws.write_frame(frame).await?;
++                }
++                _ => {}
++            }
++        }
++        Ok(())
++    }
++
++    async fn server_upgrade(
++        mut req: Request<Incoming>,
++    ) -> Result<Response<Empty<Bytes>>, WebSocketError> {
++        let (response, fut) = upgrade::upgrade(&mut req)?;
++        tokio::task::spawn(async move {
++            if let Err(e) = tokio::task::unconstrained(handle_client(fut)).await {
++                eprintln!("Error in websocket connection: {}", e);
++            }
++        });
++        Ok(response)
++    }
++
++    pub fn run(address: SocketAddr) -> Result<(), Box<dyn std::error::Error>> {
++        let rt = tokio::runtime::Builder::new_current_thread()
++            .enable_io()
++            .build()?;
++        rt.block_on(async move {
++            let listener = TcpListener::bind(address).await?;
++            println!("{}", listener.local_addr()?);
++            loop {
++                let (stream, _) = listener.accept().await?;
++                tokio::spawn(async move {
++                    let io = hyper_util::rt::TokioIo::new(stream);
++                    let conn_fut = http1::Builder::new()
++                        .serve_connection(io, service_fn(server_upgrade))
++                        .with_upgrades();
++                    if let Err(e) = conn_fut.await {
++                        println!("An error occurred: {:?}", e);
++                    }
++                });
++            }
+         })
+     }
+ }
+diff -ruN a/benchmarks/websocket/src/hub.rs b/benchmarks/websocket/src/hub.rs
+--- a/benchmarks/websocket/src/hub.rs
++++ b/benchmarks/websocket/src/hub.rs
+@@ -0,0 +1,94 @@
++// SCRATCH (fws-h2h): the broadcast servers' hub, the same for every subject:
++// each connection's mailbox, a queue and the waker of the task that drains
++// it, behind one lock; a message published is pushed to every mailbox and
++// wakes its drainer. Runtime-independent, so that it costs each subject the
++// same.
++
++use std::{
++    collections::VecDeque,
++    future::poll_fn,
++    sync::{Arc, Mutex},
++    task::{Poll, Waker},
++};
++
++struct Inner<T> {
++    queue: VecDeque<T>,
++    waker: Option<Waker>,
++    closed: bool,
++}
++
++pub struct Mailbox<T>(Mutex<Inner<T>>);
++
++impl<T> Mailbox<T> {
++    fn push(&self, item: T) {
++        let waker = {
++            let mut inner = self.0.lock().unwrap();
++            inner.queue.push_back(item);
++            inner.waker.take()
++        };
++        if let Some(waker) = waker {
++            waker.wake();
++        }
++    }
++
++    /// The next message, or `None` once the mailbox is closed and empty.
++    pub async fn next(&self) -> Option<T> {
++        poll_fn(|context| {
++            let mut inner = self.0.lock().unwrap();
++            if let Some(item) = inner.queue.pop_front() {
++                return Poll::Ready(Some(item));
++            }
++            if inner.closed {
++                return Poll::Ready(None);
++            }
++            inner.waker = Some(context.waker().clone());
++            Poll::Pending
++        })
++        .await
++    }
++}
++
++pub struct Hub<T> {
++    mailboxes: Mutex<Vec<Arc<Mailbox<T>>>>,
++}
++
++impl<T: Clone> Hub<T> {
++    pub fn new() -> Arc<Self> {
++        Arc::new(Self {
++            mailboxes: Mutex::new(Vec::new()),
++        })
++    }
++
++    pub fn subscribe(&self) -> Arc<Mailbox<T>> {
++        let mailbox = Arc::new(Mailbox(Mutex::new(Inner {
++            queue: VecDeque::new(),
++            waker: None,
++            closed: false,
++        })));
++        self.mailboxes.lock().unwrap().push(Arc::clone(&mailbox));
++        mailbox
++    }
++
++    pub fn unsubscribe(&self, mailbox: &Arc<Mailbox<T>>) {
++        self.mailboxes
++            .lock()
++            .unwrap()
++            .retain(|other| !Arc::ptr_eq(other, mailbox));
++        let waker = {
++            let mut inner = mailbox.0.lock().unwrap();
++            inner.closed = true;
++            inner.waker.take()
++        };
++        if let Some(waker) = waker {
++            waker.wake();
++        }
++    }
++
++    /// Push `item` to every mailbox, the publisher's own included.
++    pub fn publish(&self, item: T) {
++        let mailboxes = self.mailboxes.lock().unwrap();
++        for mailbox in mailboxes.iter() {
++            mailbox.push(item.clone());
++        }
++    }
++}
+diff -ruN a/benchmarks/websocket/src/skew_load.rs b/benchmarks/websocket/src/skew_load.rs
+--- a/benchmarks/websocket/src/skew_load.rs
++++ b/benchmarks/websocket/src/skew_load.rs
+@@ -0,0 +1,415 @@
++// Released under the MIT License.
++// Copyright, 2026, by Samuel Williams.
++
++//! SCRATCH (rebalance): the skew client. `HOT` connections each keep `DEPTH` messages of `SIZE` bytes in flight, as
++//! busy as they can be; `LIGHT` connections each send one message every `INTERVAL_MS` milliseconds, at a random phase,
++//! and wait for its echo, so the light load is paced and stays far below what the server can do. Once a second each
++//! hot connection, and every tenth message of each light one, asks the server which worker runs it: a binary `WHO?`,
++//! which the scratch echo server answers with `W` and its worker's index (`current_worker_index`). Connections are
++//! spread over `THREADS` threads of tokio's current-thread runtime, opened one after another, the hot first.
++//!
++//! `skew-load ADDRESS LIGHT HOT SECONDS [THREADS [INTERVAL_MS [DEPTH [SIZE]]]]` prints, once every connection is
++//! open, `measuring` to stderr, and at the end one JSON line a second, `{"t":…}` with the hot connections' messages
++//! and workers, the light ones' latency p50, p99 and maximum in microseconds, and how many light connections each
++//! worker had, then a summary line, `{"summary":…}`.
++//!
++//! With `SKEW_HOT_AT=P0,P1,…` the connections open one at a time in one global order, the hot connection `i` at
++//! position `Pi` and light ones filling the rest, so that a server placing connections round-robin puts them where
++//! the scenario wants (for 4 workers: `0,1,2,3` spread, `0,1,4,5` two pairs, `0,4,8,12` all on one worker).
++use std::{
++    collections::VecDeque,
++    net::SocketAddr,
++    sync::{
++        Arc, Barrier, Mutex,
++        atomic::{AtomicBool, AtomicU8, Ordering},
++    },
++    time::{Duration, Instant},
++};
++
++use tokio::{
++    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
++    net::TcpStream,
++};
++
++const KEY: [u8; 4] = [0x37, 0xfa, 0x21, 0x3d];
++const UNKNOWN: u8 = 255;
++
++fn frame(payload: &[u8]) -> Vec<u8> {
++    let mut frame = vec![0x82];
++    match payload.len() {
++        length @ 0..=125 => frame.push(0x80 | length as u8),
++        length @ 126..=65_535 => {
++            frame.push(0x80 | 126);
++            frame.extend((length as u16).to_be_bytes());
++        }
++        length => {
++            frame.push(0x80 | 127);
++            frame.extend((length as u64).to_be_bytes());
++        }
++    }
++    frame.extend(KEY);
++    frame.extend(payload.iter().enumerate().map(|(index, byte)| byte ^ KEY[index % 4]));
++    frame
++}
++
++async fn open(address: SocketAddr) -> std::io::Result<TcpStream> {
++    let mut stream = TcpStream::connect(address).await?;
++    stream.set_nodelay(true)?;
++    stream
++        .write_all(
++            format!(
++                "GET / HTTP/1.1\r\nHost: {address}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
++            )
++            .as_bytes(),
++        )
++        .await?;
++    let mut head = Vec::new();
++    let mut byte = [0];
++    while !head.ends_with(b"\r\n\r\n") {
++        stream.read_exact(&mut byte).await?;
++        head.push(byte[0]);
++    }
++    assert!(head.starts_with(b"HTTP/1.1 101"), "{}", String::from_utf8_lossy(&head));
++    Ok(stream)
++}
++
++async fn receive(stream: &mut (impl AsyncRead + Unpin), payload: &mut Vec<u8>) -> std::io::Result<()> {
++    let mut header = [0; 2];
++    stream.read_exact(&mut header).await?;
++    assert_eq!(header[0], 0x82, "a final binary frame");
++    let length = match header[1] {
++        126 => {
++            let mut length = [0; 2];
++            stream.read_exact(&mut length).await?;
++            usize::from(u16::from_be_bytes(length))
++        }
++        127 => {
++            let mut length = [0; 8];
++            stream.read_exact(&mut length).await?;
++            u64::from_be_bytes(length) as usize
++        }
++        length => usize::from(length),
++    };
++    payload.resize(length, 0);
++    stream.read_exact(payload).await?;
++    Ok(())
++}
++
++// The worker a `WHO?` answer names.
++fn worker_of(answer: &[u8]) -> u8 {
++    assert!(answer.len() == 2 && answer[0] == b'W', "a WHO? answer: {answer:?}");
++    answer[1]
++}
++
++struct Clock {
++    start: Instant,
++    seconds: usize,
++}
++
++impl Clock {
++    fn second(&self) -> Option<usize> {
++        let second = self.start.elapsed().as_secs() as usize;
++        (second < self.seconds).then_some(second)
++    }
++}
++
++// Per second: messages echoed, and the worker last named.
++struct Hot {
++    messages: Vec<u64>,
++    workers: Vec<u8>,
++}
++
++async fn hot(
++    mut stream: TcpStream,
++    payload: Arc<Vec<u8>>,
++    depth: usize,
++    clock: Arc<Clock>,
++    stop: Arc<AtomicBool>,
++) -> Hot {
++    let data = frame(&payload);
++    let who = frame(b"WHO?");
++    let mut result = Hot { messages: vec![0; clock.seconds], workers: vec![UNKNOWN; clock.seconds] };
++    // What each message in flight is: an echo (false) or a WHO? (true).
++    let mut flight = VecDeque::with_capacity(depth + 1);
++    for _ in 0..depth {
++        stream.write_all(&data).await.expect("a write");
++        flight.push_back(false);
++    }
++    let mut asked = usize::MAX;
++    let mut echo = Vec::with_capacity(payload.len());
++    while !stop.load(Ordering::Relaxed) {
++        receive(&mut stream, &mut echo).await.expect("an echo");
++        let second = clock.second();
++        if flight.pop_front().expect("a message in flight") {
++            let worker = worker_of(&echo);
++            if let Some(second) = second {
++                result.workers[second] = worker;
++            }
++            continue;
++        }
++        assert!(echo == *payload, "the echo is what was sent");
++        if let Some(second) = second {
++            result.messages[second] += 1;
++            if asked != second {
++                asked = second;
++                stream.write_all(&who).await.expect("a write");
++                flight.push_back(true);
++            }
++        }
++        stream.write_all(&data).await.expect("a write");
++        flight.push_back(false);
++    }
++    result
++}
++
++async fn light(
++    mut stream: TcpStream,
++    payload: Arc<Vec<u8>>,
++    interval: Duration,
++    phase: Duration,
++    clock: Arc<Clock>,
++    latencies: Arc<Mutex<Vec<Vec<u64>>>>,
++    worker: Arc<AtomicU8>,
++    stop: Arc<AtomicBool>,
++) {
++    let data = frame(&payload);
++    let who = frame(b"WHO?");
++    let mut echo = Vec::with_capacity(payload.len());
++    let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + phase, interval);
++    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
++    let mut sent = 0u64;
++    // Each sample: the worker that last answered `WHO?` in the top 32 bits, the latency in nanoseconds below.
++    let mut mine: Vec<Vec<u64>> = vec![Vec::new(); clock.seconds];
++    while !stop.load(Ordering::Relaxed) {
++        ticker.tick().await;
++        let start = Instant::now();
++        if sent % 10 == 0 {
++            stream.write_all(&who).await.expect("a write");
++            receive(&mut stream, &mut echo).await.expect("an answer");
++            worker.store(worker_of(&echo), Ordering::Relaxed);
++        }
++        sent += 1;
++        let start = if sent % 10 == 1 { Instant::now() } else { start };
++        stream.write_all(&data).await.expect("a write");
++        receive(&mut stream, &mut echo).await.expect("an echo");
++        assert!(echo == *payload, "the echo is what was sent");
++        if let Some(second) = clock.second() {
++            let nanoseconds = start.elapsed().as_nanos().min(u128::from(u32::MAX)) as u64;
++            mine[second].push(u64::from(worker.load(Ordering::Relaxed)) << 32 | nanoseconds);
++        }
++    }
++    let mut latencies = latencies.lock().unwrap();
++    for (all, mine) in latencies.iter_mut().zip(mine) {
++        all.extend(mine);
++    }
++}
++
++fn main() {
++    let arguments: Vec<String> = std::env::args().skip(1).collect();
++    let address: SocketAddr = arguments[0].parse().expect("an address");
++    let lights: usize = arguments[1].parse().expect("a light connection count");
++    let hots: usize = arguments[2].parse().expect("a hot connection count");
++    let seconds: usize = arguments[3].parse().expect("seconds");
++    let threads: usize = arguments.get(4).map_or(4, |value| value.parse().unwrap());
++    let interval = Duration::from_millis(arguments.get(5).map_or(100, |value| value.parse().unwrap()));
++    let depth: usize = arguments.get(6).map_or(16, |value| value.parse().unwrap());
++    let size: usize = arguments.get(7).map_or(64, |value| value.parse().unwrap());
++    let payload: Arc<Vec<u8>> = Arc::new((0..size).map(|index| (index * 7) as u8).collect());
++    let stop = Arc::new(AtomicBool::new(false));
++    let latencies = Arc::new(Mutex::new(vec![Vec::<u64>::new(); seconds]));
++    let light_workers: Arc<Vec<Arc<AtomicU8>>> = Arc::new((0..lights).map(|_| Arc::new(AtomicU8::new(UNKNOWN))).collect());
++    // Light workers sampled at each second's end, by the main thread.
++    let opened = Arc::new(Barrier::new(threads + 1));
++    let started = Arc::new(Mutex::new(None::<Arc<Clock>>));
++    let go = Arc::new(Barrier::new(threads + 1));
++    // The global open order, as (hot, index) per position, and the next position to open.
++    let order: Option<Arc<Vec<(bool, usize)>>> = std::env::var("SKEW_HOT_AT").ok().map(|positions| {
++        let positions: Vec<usize> = positions.split(',').map(|value| value.trim().parse().expect("a position")).collect();
++        assert_eq!(positions.len(), hots, "one SKEW_HOT_AT position per hot connection");
++        let mut order = Vec::with_capacity(hots + lights);
++        let mut light = 0;
++        for position in 0..hots + lights {
++            if let Some(hot) = positions.iter().position(|&value| value == position) {
++                order.push((true, hot));
++            } else {
++                order.push((false, light));
++                light += 1;
++            }
++        }
++        assert_eq!(light, lights, "SKEW_HOT_AT positions within the connection count");
++        Arc::new(order)
++    });
++    let turn = Arc::new(std::sync::atomic::AtomicUsize::new(0));
++    let handles: Vec<_> = (0..threads)
++        .map(|thread| {
++            let (payload, stop, latencies, light_workers) =
++                (Arc::clone(&payload), Arc::clone(&stop), Arc::clone(&latencies), Arc::clone(&light_workers));
++            let (opened, started, go) = (Arc::clone(&opened), Arc::clone(&started), Arc::clone(&go));
++            let (order, turn) = (order.clone(), Arc::clone(&turn));
++            std::thread::spawn(move || {
++                let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
++                runtime.block_on(async move {
++                    // Hot connections first, so that they are accepted first, then this thread's share of light ones.
++                    let mut hot_streams = Vec::new();
++                    let mut light_streams = Vec::new();
++                    if let Some(order) = order {
++                        for (position, &(is_hot, index)) in order.iter().enumerate() {
++                            if index % threads != thread {
++                                continue;
++                            }
++                            while turn.load(Ordering::Acquire) != position {
++                                std::thread::yield_now();
++                            }
++                            let stream = open(address).await.expect("a connection");
++                            if is_hot {
++                                hot_streams.push((index, stream));
++                            } else {
++                                light_streams.push((index, stream));
++                            }
++                            turn.store(position + 1, Ordering::Release);
++                        }
++                    } else {
++                        for index in (thread..hots).step_by(threads) {
++                            hot_streams.push((index, open(address).await.expect("a hot connection")));
++                        }
++                        for index in (thread..lights).step_by(threads) {
++                            light_streams.push((index, open(address).await.expect("a light connection")));
++                        }
++                    }
++                    opened.wait();
++                    go.wait();
++                    let clock = started.lock().unwrap().clone().expect("a clock");
++                    let mut seed = 0x9e37_79b9_7f4a_7c15u64 ^ thread as u64;
++                    let lights: Vec<_> = light_streams
++                        .into_iter()
++                        .map(|(index, stream)| {
++                            seed ^= seed << 13;
++                            seed ^= seed >> 7;
++                            seed ^= seed << 17;
++                            let phase = Duration::from_nanos(seed % interval.as_nanos() as u64);
++                            tokio::spawn(light(
++                                stream,
++                                Arc::clone(&payload),
++                                interval,
++                                phase,
++                                Arc::clone(&clock),
++                                Arc::clone(&latencies),
++                                Arc::clone(&light_workers[index]),
++                                Arc::clone(&stop),
++                            ))
++                        })
++                        .collect();
++                    let hots: Vec<_> = hot_streams
++                        .into_iter()
++                        .map(|(index, stream)| {
++                            (index, tokio::spawn(hot(stream, Arc::clone(&payload), depth, Arc::clone(&clock), Arc::clone(&stop))))
++                        })
++                        .collect();
++                    let mut results = Vec::new();
++                    for (index, task) in hots {
++                        results.push((index, task.await.unwrap()));
++                    }
++                    for task in lights {
++                        task.await.unwrap();
++                    }
++                    results
++                })
++            })
++        })
++        .collect();
++    opened.wait();
++    let clock = Arc::new(Clock { start: Instant::now(), seconds });
++    *started.lock().unwrap() = Some(Arc::clone(&clock));
++    go.wait();
++    eprintln!("measuring");
++    let mut light_counts: Vec<Vec<usize>> = Vec::with_capacity(seconds);
++    for second in 0..seconds {
++        let end = clock.start + Duration::from_secs(second as u64 + 1);
++        std::thread::sleep(end.saturating_duration_since(Instant::now()));
++        let mut counts = vec![0usize; 65];
++        for worker in light_workers.iter() {
++            let worker = worker.load(Ordering::Relaxed);
++            counts[usize::from(worker.min(64))] += 1;
++        }
++        light_counts.push(counts);
++    }
++    stop.store(true, Ordering::Relaxed);
++    // A hot connection ends once its next echo arrives, a light one once its next tick does.
++    let mut hot_results: Vec<(usize, Hot)> = handles.into_iter().flat_map(|handle| handle.join().unwrap()).collect();
++    hot_results.sort_by_key(|(index, _)| *index);
++    let latencies = latencies.lock().unwrap();
++    let percentile = |values: &[u32], fraction: f64| -> f64 {
++        values
++            .get(((values.len() as f64 * fraction) as usize).min(values.len().saturating_sub(1)))
++            .map_or(0.0, |value| f64::from(*value) / 1e3)
++    };
++    let by_worker = |samples: &[u64]| -> String {
++        let mut workers: Vec<Vec<u32>> = Vec::new();
++        for sample in samples {
++            let worker = (sample >> 32) as usize;
++            if worker == usize::from(UNKNOWN) {
++                continue;
++            }
++            if workers.len() <= worker {
++                workers.resize(worker + 1, Vec::new());
++            }
++            workers[worker].push(*sample as u32);
++        }
++        workers
++            .iter_mut()
++            .map(|values| {
++                values.sort_unstable();
++                format!("[{},{:.1},{:.1}]", values.len(), percentile(values, 0.5), percentile(values, 0.99))
++            })
++            .collect::<Vec<_>>()
++            .join(",")
++    };
++    let mut all = Vec::new();
++    let mut all_samples = Vec::new();
++    let mut moves = 0usize;
++    for second in 0..seconds {
++        let samples = &latencies[second];
++        all_samples.extend_from_slice(samples);
++        let mut values: Vec<u32> = samples.iter().map(|sample| *sample as u32).collect();
++        values.sort_unstable();
++        all.extend_from_slice(&values);
++        let hot_messages: Vec<String> = hot_results.iter().map(|(_, hot)| hot.messages[second].to_string()).collect();
++        let hot_workers: Vec<String> = hot_results.iter().map(|(_, hot)| hot.workers[second].to_string()).collect();
++        if second > 0 {
++            moves += hot_results
++                .iter()
++                .filter(|(_, hot)| {
++                    let (before, now) = (hot.workers[second - 1], hot.workers[second]);
++                    before != UNKNOWN && now != UNKNOWN && before != now
++                })
++                .count();
++        }
++        let workers = light_counts[second].iter().rposition(|count| *count > 0).map_or(0, |last| last + 1).min(64);
++        let light: Vec<String> = light_counts[second][..workers].iter().map(|count| count.to_string()).collect();
++        println!(
++            "{{\"t\":{second},\"hot\":[{}],\"hot_workers\":[{}],\"light_n\":{},\"light_p50_us\":{:.1},\"light_p99_us\":{:.1},\"light_max_us\":{:.1},\"light_workers\":[{}],\"light_unknown\":{},\"light_by_worker\":[{}]}}",
++            hot_messages.join(","),
++            hot_workers.join(","),
++            values.len(),
++            percentile(&values, 0.5),
++            percentile(&values, 0.99),
++            values.last().map_or(0.0, |value| f64::from(*value) / 1e3),
++            light.join(","),
++            light_counts[second][64],
++            by_worker(samples),
++        );
++    }
++    all.sort_unstable();
++    let total: u64 = hot_results.iter().map(|(_, hot)| hot.messages.iter().sum::<u64>()).sum();
++    println!(
++        "{{\"summary\":{{\"seconds\":{seconds},\"hot_per_second\":{:.0},\"light_n\":{},\"light_p50_us\":{:.1},\"light_p99_us\":{:.1},\"light_max_us\":{:.1},\"hot_moves\":{moves},\"light_by_worker\":[{}]}}}}",
++        total as f64 / seconds as f64,
++        all.len(),
++        percentile(&all, 0.5),
++        percentile(&all, 0.99),
++        all.last().map_or(0.0, |value| f64::from(*value) / 1e3),
++        by_worker(&all_samples),
++    );
++    // Light connections never closed; the server sees them reset.
++    std::process::exit(0);
++}

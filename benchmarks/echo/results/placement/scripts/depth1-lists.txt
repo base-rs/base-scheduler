@@ -1,0 +1,9 @@
+# The two lists run-depth1.sh ran, 180 s each: `./run-depth1.sh 180 "$LIST"`, one line per run,
+# "name build mode scenario hot depth envs". The second ran after `all64` was added to its placements.
+B1-all4 proto base-scoped all4 4 1
+B1-all16 proto base-scoped all16 16 1
+P1-all16 proto base-scoped all16 16 1 CT_EXCLUSIVE=1
+B1-spread16 proto base-scoped spread16 16 1
+
+B1-all64 proto base-scoped all64 64 1
+P1-all64 proto base-scoped all64 64 1 CT_EXCLUSIVE=1

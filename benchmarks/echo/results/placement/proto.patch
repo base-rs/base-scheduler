@@ -1,0 +1,540 @@
+diff --git a/crates/native/src/lib.rs b/crates/native/src/lib.rs
+index 504d2e0..6480788 100644
+--- a/crates/native/src/lib.rs
++++ b/crates/native/src/lib.rs
+@@ -11,6 +11,7 @@ mod native_options;
+ mod native_scheduler;
+ mod native_task;
+ mod panic;
++mod rebalance;
+ #[cfg(feature = "diagnostics")]
+ mod rescue_statistics;
+ mod selector_operations;
+diff --git a/crates/native/src/rebalance.rs b/crates/native/src/rebalance.rs
+new file mode 100644
+index 0000000..e72d48e
+--- /dev/null
++++ b/crates/native/src/rebalance.rs
+@@ -0,0 +1,223 @@
++// Released under the MIT License.
++// Copyright, 2026, by Samuel Williams.
++
++//! SCRATCH (rebalance study): pin plus periodic rebalance.
++//!
++//! With `NATIVE_REBALANCE_MS=P` set, a balancer thread samples every worker every `NATIVE_REBALANCE_TICK_US`
++//! (default 500): whether it is asleep, and which task it last began polling. Every `P` ms it compares the workers'
++//! busy fractions; if the busiest exceeds the idlest by at least `NATIVE_REBALANCE_THRESHOLD` (default 0.2), it asks
++//! the busiest worker to move the task with the largest sampled share there whose share is below the difference
++//! (so that moving it narrows the imbalance), and that was not moved in the last `NATIVE_REBALANCE_COOLDOWN_MS`
++//! (default 1000). The worker marks that task as it next begins polling it: its preferred worker becomes the
++//! target, and its next wake by the old worker's readiness driver moves the registration that woke it to the
++//! target's poller (`base_scheduler_selector::rehome_dispatching`) and sends it there. The balancer never
++//! dereferences a task: it compares addresses that workers publish, which only the worker polling a task acts on.
++//!
++//! `NATIVE_REBALANCE_FORCE=1` moves the top task of the busiest worker to the next worker every period, whatever
++//! the imbalance and without cooldown, to measure a migration's cost. `NATIVE_REBALANCE_LOG=1` prints one line a
++//! second to standard error: busy fractions, requests, marks and rehomes.
++
++use crate::task_service::{Runnable, Shared};
++use std::collections::HashMap;
++use std::sync::atomic::{AtomicUsize, Ordering};
++use std::sync::{Arc, Weak};
++use std::time::{Duration, Instant};
++
++#[derive(Default)]
++pub(crate) struct Sample {
++    /// The address of the task this worker last began polling; 0 while it is idle.
++    pub(crate) current: AtomicUsize,
++    /// The task the balancer asks this worker to move, 0 for none, and 1 + the worker to move it to.
++    pub(crate) shed: AtomicUsize,
++    pub(crate) shed_to: AtomicUsize,
++    /// Tasks marked for moving, and registrations that followed.
++    pub(crate) marked: AtomicUsize,
++    pub(crate) rehomed: AtomicUsize,
++}
++
++#[derive(Clone, Copy)]
++pub(crate) struct Options {
++    period: Duration,
++    tick: Duration,
++    threshold: f64,
++    cooldown: Duration,
++    force: bool,
++    log: bool,
++}
++
++impl Options {
++    pub(crate) fn from_environment() -> Option<Self> {
++        let number = |name: &str| std::env::var(name).ok().and_then(|value| value.parse::<f64>().ok());
++        let period = number("NATIVE_REBALANCE_MS")?;
++        Some(Self {
++            period: Duration::from_secs_f64(period / 1e3),
++            tick: Duration::from_secs_f64(number("NATIVE_REBALANCE_TICK_US").unwrap_or(500.0) / 1e6),
++            threshold: number("NATIVE_REBALANCE_THRESHOLD").unwrap_or(0.2),
++            cooldown: Duration::from_secs_f64(number("NATIVE_REBALANCE_COOLDOWN_MS").unwrap_or(1000.0) / 1e3),
++            force: std::env::var_os("NATIVE_REBALANCE_FORCE").is_some(),
++            log: std::env::var_os("NATIVE_REBALANCE_LOG").is_some(),
++        })
++    }
++}
++
++/// As worker `identifier` begins polling `task`: publish it, and mark it if the balancer asked for it.
++#[inline(always)]
++pub(crate) fn sample(shared: &Shared, identifier: usize, task: &Runnable) {
++    let sample = &shared.workers[identifier].sample;
++    let address = std::ptr::from_ref(task.metadata()) as usize;
++    sample.current.store(address, Ordering::Relaxed);
++    if sample.shed.load(Ordering::Relaxed) == address {
++        mark(shared, identifier, task);
++    }
++}
++
++#[inline(never)]
++#[cold]
++fn mark(shared: &Shared, identifier: usize, task: &Runnable) {
++    let sample = &shared.workers[identifier].sample;
++    let target = sample.shed_to.load(Ordering::Acquire);
++    sample.shed.store(0, Ordering::Relaxed);
++    if target == 0 || target - 1 == identifier || target - 1 >= shared.workers.len() {
++        return;
++    }
++    // Wakes during this poll, and any after it but a readiness wake by this worker, go to the target; the first
++    // readiness wake by this worker takes the registration with it (`follow`). `run_task` stored this worker as the
++    // task's before calling here, so this store wins.
++    task.metadata().worker.store(target - 1, Ordering::Relaxed);
++    task.metadata().moving.store(target, Ordering::Relaxed);
++    sample.marked.fetch_add(1, Ordering::Relaxed);
++}
++
++/// In `schedule`, on worker `identifier` within its driver turn: whether `runnable`, being moved, now goes to its
++/// target, its registration having followed. Its preferred worker is then the target.
++#[inline(always)]
++pub(crate) fn follow(shared: &Shared, identifier: usize, runnable: &Runnable) -> bool {
++    let moving = runnable.metadata().moving.load(Ordering::Relaxed);
++    if moving == 0 {
++        return false;
++    }
++    follow_slow(shared, identifier, runnable, moving - 1)
++}
++
++#[inline(never)]
++fn follow_slow(shared: &Shared, identifier: usize, runnable: &Runnable, target: usize) -> bool {
++    if target == identifier {
++        runnable.metadata().moving.store(0, Ordering::Relaxed);
++        return false;
++    }
++    match base_scheduler_selector::rehome_dispatching(target) {
++        Some(true) => {
++            runnable.metadata().moving.store(0, Ordering::Relaxed);
++            runnable.metadata().worker.store(target, Ordering::Relaxed);
++            shared.workers[identifier].sample.rehomed.fetch_add(1, Ordering::Relaxed);
++            true
++        }
++        // A wake by this driver that is not a readiness publication, or a registration that could not move: keep the
++        // task here, as without rebalancing, and try again at its next readiness wake.
++        _ => false,
++    }
++}
++
++pub(crate) fn start(shared: &Arc<Shared>) -> std::io::Result<()> {
++    let Some(options) = Options::from_environment() else {
++        return Ok(());
++    };
++    let weak = Arc::downgrade(shared);
++    std::thread::Builder::new()
++        .name("base-native-balance".into())
++        .spawn(move || balance(weak, options))?;
++    Ok(())
++}
++
++fn balance(shared: Weak<Shared>, options: Options) {
++    let count = match shared.upgrade() {
++        Some(shared) => shared.workers.len(),
++        None => return,
++    };
++    let mut busy = vec![0u64; count];
++    let mut tasks: Vec<HashMap<usize, u64>> = vec![HashMap::new(); count];
++    let mut ticks = 0u64;
++    let mut moved: HashMap<usize, Instant> = HashMap::new();
++    let mut requests = 0u64;
++    let mut period_start = Instant::now();
++    let mut log_start = Instant::now();
++    let mut log_busy = vec![0u64; count];
++    let mut log_ticks = 0u64;
++    let mut log_requests = 0u64;
++    loop {
++        std::thread::sleep(options.tick);
++        let Some(shared) = shared.upgrade() else {
++            return;
++        };
++        if shared.finished() {
++            return;
++        }
++        for (index, worker) in shared.workers.iter().enumerate() {
++            if !worker.is_sleeping() {
++                busy[index] += 1;
++                log_busy[index] += 1;
++                let current = worker.sample.current.load(Ordering::Relaxed);
++                if current != 0 {
++                    *tasks[index].entry(current).or_insert(0) += 1;
++                }
++            }
++        }
++        ticks += 1;
++        log_ticks += 1;
++        let now = Instant::now();
++        if now.duration_since(period_start) >= options.period && ticks > 0 {
++            // A request not taken within its period lapses: its task may have ended or stopped running.
++            for worker in &shared.workers {
++                worker.sample.shed.store(0, Ordering::Relaxed);
++            }
++            moved.retain(|_, at| now.duration_since(*at) < options.cooldown);
++            let fraction = |index: usize| busy[index] as f64 / ticks as f64;
++            let busiest = (0..count).max_by(|a, b| fraction(*a).total_cmp(&fraction(*b))).unwrap();
++            let target = if options.force {
++                (busiest + 1) % count
++            } else {
++                (0..count).min_by(|a, b| fraction(*a).total_cmp(&fraction(*b))).unwrap()
++            };
++            let difference = fraction(busiest) - fraction(target);
++            if busiest != target && (options.force || difference >= options.threshold) {
++                let candidate = tasks[busiest]
++                    .iter()
++                    .map(|(&task, &samples)| (task, samples as f64 / ticks as f64))
++                    .filter(|&(task, share)| {
++                        options.force || (share < difference && share >= 0.02 && !moved.contains_key(&task))
++                    })
++                    .max_by(|a, b| a.1.total_cmp(&b.1));
++                if let Some((task, _)) = candidate {
++                    let sample = &shared.workers[busiest].sample;
++                    sample.shed_to.store(target + 1, Ordering::Release);
++                    sample.shed.store(task, Ordering::Release);
++                    if !options.force {
++                        moved.insert(task, now);
++                    }
++                    requests += 1;
++                    log_requests += 1;
++                }
++            }
++            busy.iter_mut().for_each(|value| *value = 0);
++            tasks.iter_mut().for_each(HashMap::clear);
++            ticks = 0;
++            period_start = now;
++        }
++        if options.log && now.duration_since(log_start) >= Duration::from_secs(1) {
++            let fractions: Vec<String> = log_busy
++                .iter()
++                .map(|value| format!("{:.2}", *value as f64 / log_ticks.max(1) as f64))
++                .collect();
++            let marked: usize = shared.workers.iter().map(|worker| worker.sample.marked.load(Ordering::Relaxed)).sum();
++            let rehomed: usize = shared.workers.iter().map(|worker| worker.sample.rehomed.load(Ordering::Relaxed)).sum();
++            eprintln!(
++                "REBALANCE busy [{}] requests {log_requests} total_requests {requests} marked {marked} rehomed {rehomed}",
++                fractions.join(" ")
++            );
++            log_busy.iter_mut().for_each(|value| *value = 0);
++            log_ticks = 0;
++            log_requests = 0;
++            log_start = now;
++        }
++    }
++}
+diff --git a/crates/native/src/task_service.rs b/crates/native/src/task_service.rs
+index 4a2fef0..b3ce498 100644
+--- a/crates/native/src/task_service.rs
++++ b/crates/native/src/task_service.rs
+@@ -21,6 +21,8 @@ use std::{
+ 
+ pub(crate) struct TaskState {
+     pub(crate) worker: AtomicUsize,
++    /// SCRATCH (rebalance): 1 + the worker the balancer moves this task to, until its I/O registration follows; 0 otherwise.
++    pub(crate) moving: AtomicUsize,
+     /// For a scoped task, what can still reach its future.
+     pub(crate) scoped: Option<Arc<ScopedHolders>>,
+ }
+@@ -77,6 +79,8 @@ pub(crate) struct Shared {
+     pub(crate) rescue: bool,
+     // Whether every task stays on its worker; `TaskPlacement::Exclusive`. Fixed before the workers start.
+     pub(crate) exclusive: bool,
++    // SCRATCH (rebalance): whether workers publish the task they poll for the balancer (`NATIVE_REBALANCE_MS`).
++    pub(crate) rebalancing: bool,
+     // Whether any worker's selector worker is affine, so that the stall monitor needs to watch (`design/selector-affinity.md`) and the steal search to check; set as workers enter their drivers.
+     pub(crate) affine: std::sync::atomic::AtomicBool,
+     pub(crate) monitor: crate::monitor::Monitor,
+@@ -150,6 +154,7 @@ impl Shared {
+             timer_next: AtomicUsize::new(0),
+             rescue,
+             exclusive: false,
++            rebalancing: crate::rebalance::Options::from_environment().is_some(),
+             affine: std::sync::atomic::AtomicBool::new(false),
+             monitor: crate::monitor::Monitor::new(rescue),
+             #[cfg(test)]
+@@ -256,6 +261,7 @@ impl TaskService {
+             })?;
+         }
+         service.start_monitor(None)?;
++        crate::rebalance::start(&service.shared)?;
+         Ok(service)
+     }
+     pub(crate) fn with_drivers<D: base_scheduler_selector::SelectorDriver>(
+@@ -284,6 +290,7 @@ impl TaskService {
+             })?;
+         }
+         service.start_monitor(host)?;
++        crate::rebalance::start(&service.shared)?;
+         Ok(service)
+     }
+     fn start_monitor(
+@@ -369,6 +376,7 @@ impl TaskService {
+         let (runnable, task) = async_task::Builder::new()
+             .metadata(TaskState {
+                 worker: AtomicUsize::new(worker),
++                moving: AtomicUsize::new(0),
+                 scoped: None,
+             })
+             .spawn(
+@@ -421,6 +429,7 @@ impl TaskService {
+             async_task::Builder::new()
+                 .metadata(TaskState {
+                     worker: AtomicUsize::new(worker),
++                    moving: AtomicUsize::new(0),
+                     scoped: Some(Arc::clone(&holders)),
+                 })
+                 .spawn_unchecked(
+diff --git a/crates/native/src/worker.rs b/crates/native/src/worker.rs
+index d6ac0d1..2358927 100644
+--- a/crates/native/src/worker.rs
++++ b/crates/native/src/worker.rs
+@@ -66,6 +66,8 @@ pub(crate) struct WorkerState {
+     pub(crate) unclassified_rescues: AtomicUsize,
+     stealers: [Stealer<Runnable>; 3],
+     sleeping: CachePadded<AtomicBool>,
++    // SCRATCH (rebalance): what this worker publishes for the balancer, and the balancer's request of it.
++    pub(crate) sample: CachePadded<crate::rebalance::Sample>,
+     // Whether this worker's selector worker is affine (`design/selector-affinity.md`): other workers take from its local queues only once it stops reaching turn boundaries. Set when it enters its driver.
+     pub(crate) affine: AtomicBool,
+     thread: OnceLock<Thread>,
+@@ -95,6 +97,7 @@ impl WorkerState {
+             unclassified_rescues: AtomicUsize::new(0),
+             stealers,
+             sleeping: CachePadded(AtomicBool::new(false)),
++            sample: CachePadded(crate::rebalance::Sample::default()),
+             affine: AtomicBool::new(false),
+             thread: OnceLock::new(),
+             driver_waker: OnceLock::new(),
+@@ -239,6 +242,7 @@ enum Queue {
+ 
+ /// On worker `worker`'s own thread, as it enters its idle path: store it asleep, so that the first task it keeps after has the monitor watch it again (`wake_for_local`).
+ fn asleep(worker: &WorkerState) {
++    worker.sample.current.store(0, Ordering::Relaxed);
+     worker.sleeping.store(true, Ordering::SeqCst);
+     WATCHED.set(false);
+ }
+@@ -289,9 +293,19 @@ pub(crate) fn schedule(shared: &Arc<Shared>, runnable: Runnable) {
+         let current = current.borrow();
+         if let Some(worker) = current.as_ref() {
+             // A worker of the same scheduler keeps the task when it is the preferred worker, or, under work stealing, when the preferred worker is stuck and cannot run it. It also keeps a task woken by its own driver turn: the registration or ring operation that woke the task belongs to this worker, so after a steal, routing to the last poller would make every later event of that task a remote push, and often a wake, until it was stolen back; and under exclusive placement, the task reaches the worker that owns its I/O at its first such wake. A rescue never runs inside a driver turn: the pre-park check runs before the idle turn, and a monitor host may not run passes on a worker (`MonitorHost::start`).
++            let driving = DRIVING.get();
++            // SCRATCH (rebalance): a task the balancer moved, woken by its old worker's driver turn, takes the registration that woke it to its new worker, and goes there.
++            if driving
++                && shared.rebalancing
++                && std::ptr::eq(worker.scheduler.as_ptr(), Arc::as_ptr(shared))
++                && crate::rebalance::follow(shared, worker.identifier, &runnable)
++            {
++                preferred = runnable.metadata().worker.load(Ordering::Relaxed);
++                return Some(runnable);
++            }
+             if std::ptr::eq(worker.scheduler.as_ptr(), Arc::as_ptr(shared))
+                 && (preferred == worker.identifier
+-                    || DRIVING.get()
++                    || driving
+                     || (!exclusive && shared.workers[preferred].stuck().is_some()))
+             {
+                 preferred = worker.identifier;
+@@ -657,6 +671,9 @@ fn run_ready_batch(
+ #[inline(always)]
+ fn run_task(shared: &Shared, identifier: usize, task: Runnable) {
+     task.metadata().worker.store(identifier, Ordering::Relaxed);
++    if shared.rebalancing {
++        crate::rebalance::sample(shared, identifier, &task);
++    }
+     let scoped = task.metadata().scoped.clone();
+     // Contain task-machinery panics as well as the guarded future's panics.
+     crate::panic::contain(|| {
+diff --git a/crates/selector/src/lib.rs b/crates/selector/src/lib.rs
+index 7747405..48710b7 100644
+--- a/crates/selector/src/lib.rs
++++ b/crates/selector/src/lib.rs
+@@ -79,7 +79,7 @@ readiness! {
+ 
+     #[cfg_attr(not(unix), path = "readiness_driver/fallback.rs")]
+     mod readiness_driver;
+-    pub use readiness_driver::{ReadinessDriver, ReadinessWorker};
++    pub use readiness_driver::{ReadinessDriver, ReadinessWorker, rehome_dispatching};
+ 
+     mod readiness_selector;
+     mod selector_options;
+diff --git a/crates/selector/src/readiness_driver.rs b/crates/selector/src/readiness_driver.rs
+index d1cb67d..4f27568 100644
+--- a/crates/selector/src/readiness_driver.rs
++++ b/crates/selector/src/readiness_driver.rs
+@@ -272,8 +272,11 @@ fn closed() -> io::Error {
+ }
+ 
+ pub(crate) struct Registration {
+-    owner: Weak<Controller>,
+-    key: usize,
++    // SCRATCH (rebalance): movable between controllers (`rehome`), so behind a lock that rehoming and deregistration take.
++    owner: Mutex<Weak<Controller>>,
++    key: AtomicUsize,
++    // SCRATCH (rebalance): the socket's descriptor, for rehoming; valid while the registration is active, since its socket deregisters before closing.
++    fd: i32,
+     inactive: AtomicBool,
+     readable: Direction,
+     writable: Direction,
+@@ -288,7 +291,7 @@ impl Registration {
+         }
+         #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "android")))]
+         {
+-            self.key
++            self.key.load(Ordering::Relaxed)
+         }
+     }
+     pub(crate) fn direction(&self, interest: Interest) -> &Direction {
+@@ -373,8 +376,9 @@ impl SocketRegistrations {
+             .filter(|next| *next != usize::MAX)
+             .ok_or_else(|| io::Error::other("readiness event keys exhausted"))?;
+         let registration = Arc::new(Registration {
+-            owner: Arc::downgrade(&owner),
+-            key,
++            owner: Mutex::new(Arc::downgrade(&owner)),
++            key: AtomicUsize::new(key),
++            fd: std::os::fd::AsRawFd::as_raw_fd(socket),
+             inactive: AtomicBool::new(false),
+             readable: Direction::new(),
+             writable: Direction::new(),
+@@ -399,8 +403,10 @@ impl SocketRegistrations {
+     }
+ }
+ fn deregister(registration: &Registration, socket: &socket2::Socket) {
++    // SCRATCH (rebalance): held through deletion, so that a rehome does not move the registration meanwhile.
++    let owner_lock = registration.owner.lock().unwrap();
+     registration.inactive.store(true, Ordering::Release);
+-    let Some(owner) = registration.owner.upgrade() else {
++    let Some(owner) = owner_lock.upgrade() else {
+         // Its driver and poller have already been destroyed.
+         return;
+     };
+@@ -411,7 +417,7 @@ fn deregister(registration: &Registration, socket: &socket2::Socket) {
+     }
+     let notify = {
+         let mut table = owner.table.lock().unwrap();
+-        if let Some(record) = table.registrations.remove(&registration.key) {
++        if let Some(record) = table.registrations.remove(&registration.key.load(Ordering::Relaxed)) {
+             table.retired.push(record);
+             owner.needs_release.store(true, Ordering::Release);
+         }
+@@ -476,6 +482,8 @@ impl DriverState {
+             if registration.inactive.load(Ordering::Acquire) {
+                 continue;
+             }
++            // SCRATCH (rebalance): wakes from this registration's publications may rehome it (`rehome_dispatching`).
++            DISPATCHING.set((registration as *const Registration, Arc::as_ptr(&self.group)));
+             if event.readable {
+                 #[cfg(target_os = "macos")]
+                 registration
+@@ -491,11 +499,94 @@ impl DriverState {
+             if event.writable {
+                 registration.publish_writable();
+             }
++            DISPATCHING.set((std::ptr::null(), std::ptr::null()));
+         }
+         Ok(())
+     }
+ }
+ 
++// SCRATCH (rebalance): the registration whose readiness this thread's driver is publishing, and its group.
++thread_local! {
++    static DISPATCHING: std::cell::Cell<(*const Registration, *const DriverGroup)> =
++        const { std::cell::Cell::new((std::ptr::null(), std::ptr::null())) };
++}
++
++/// SCRATCH (rebalance study): from a waker that this thread's readiness driver is calling as it publishes one
++/// registration's readiness, move that registration to worker `target`'s poller, so that its later events wake there.
++/// `None` when this thread is not publishing a readiness event; otherwise whether the registration is now on `target`.
++#[doc(hidden)]
++pub fn rehome_dispatching(target: usize) -> Option<bool> {
++    let (registration, group) = DISPATCHING.get();
++    if registration.is_null() {
++        return None;
++    }
++    // SAFETY: set only while `dispatch` publishes this registration, whose batch keeps it and its group alive.
++    let (registration, group) = unsafe { (&*registration, &*group) };
++    Some(registration.rehome(group, target))
++}
++
++impl Registration {
++    // SCRATCH (rebalance): delete from the current owner's poller and add to `target`'s with the same token. The record moves
++    // between the tables; the old owner's batch that may still name it keeps it alive through the new table's reference.
++    fn rehome(&self, group: &DriverGroup, target: usize) -> bool {
++        let Some(new) = group.controllers.get(target) else {
++            return false;
++        };
++        let mut owner = self.owner.lock().unwrap();
++        if self.inactive.load(Ordering::Acquire) {
++            return false;
++        }
++        let Some(old) = owner.upgrade() else {
++            return false;
++        };
++        if Arc::ptr_eq(&old, new) {
++            return true;
++        }
++        // SAFETY: an active registration's socket stays open until it deregisters, which this lock excludes.
++        let socket = std::mem::ManuallyDrop::new(unsafe {
++            <socket2::Socket as std::os::fd::FromRawFd>::from_raw_fd(self.fd)
++        });
++        let key = self.key.load(Ordering::Relaxed);
++        let record = {
++            let mut table = old.table.lock().unwrap();
++            if table.closed {
++                return false;
++            }
++            table.registrations.remove(&key)
++        };
++        let Some(record) = record else {
++            return false;
++        };
++        if old.poller.delete(&socket).is_err() {
++            old.table.lock().unwrap().registrations.insert(key, record);
++            return false;
++        }
++        let mut table = new.table.lock().unwrap();
++        let added = !table.closed && {
++            let next = table.next;
++            table.next = next + 1;
++            self.key.store(next, Ordering::Relaxed);
++            table.registrations.insert(next, Arc::clone(&record));
++            // SAFETY: the record is now owned by `new`'s table until deletion, as `get` installs one.
++            unsafe { new.poller.add_with_mode(&socket, Event::all(self.token()).with_priority(), PollMode::Edge) }
++                .is_ok()
++        };
++        if added {
++            *owner = Arc::downgrade(new);
++            return true;
++        }
++        let next = self.key.load(Ordering::Relaxed);
++        table.registrations.remove(&next);
++        drop(table);
++        // Back on the old poller, best effort: readiness reports at once on an add, so no edge is lost.
++        self.key.store(key, Ordering::Relaxed);
++        old.table.lock().unwrap().registrations.insert(key, record);
++        // SAFETY: as above, owned again by `old`'s table.
++        let _ = unsafe { old.poller.add_with_mode(&socket, Event::all(self.token()).with_priority(), PollMode::Edge) };
++        false
++    }
++}
++
+ /// A movable readiness driver for one executor worker.
+ ///
+ /// Construct with `ReadinessSelector::with_workers`, then enter and drive it.

@@ -1,0 +1,29 @@
+diff --git a/crates/native/src/lib.rs b/crates/native/src/lib.rs
+index 2fc85b4..504d2e0 100644
+--- a/crates/native/src/lib.rs
++++ b/crates/native/src/lib.rs
+@@ -43,3 +43,8 @@ pub use rescue_statistics::RescueStatistics;
+ pub use task_placement::TaskPlacement;
+ 
+ pub use worker_timers::NativeTimer;
++
++/// SCRATCH (rebalance study): the calling thread's worker index, for any Native scheduler's worker, or `None`.
++pub fn current_worker_index() -> Option<usize> {
++    worker::current_index()
++}
+diff --git a/crates/native/src/worker.rs b/crates/native/src/worker.rs
+index c7cffe3..d6ac0d1 100644
+--- a/crates/native/src/worker.rs
++++ b/crates/native/src/worker.rs
+@@ -267,6 +267,11 @@ pub(crate) fn assert_outside_worker() {
+     );
+ }
+ 
++// SCRATCH (rebalance study): this thread's worker identifier, of whichever scheduler.
++pub(crate) fn current_index() -> Option<usize> {
++    CURRENT_WORKER.with(|current| current.borrow().as_ref().map(|local| local.identifier))
++}
++
+ /// The current thread's worker identifier, if it is a worker of `shared`.
+ pub(crate) fn current(shared: &Arc<Shared>) -> Option<usize> {
+     CURRENT_WORKER.with(|current| {

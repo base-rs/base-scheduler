@@ -19,6 +19,7 @@ Unless stated, measurements are screens on [hana](https://github.com/base-rs/bas
 | [Timer batching](investigation-2026-11-06-timer-batching.md) | rejected | The periodic diagnostic's p50 rise is mostly its own feedback; deferring idle wakes was a trade-off. |
 | [Multi-worker HTTP](investigation-2026-11-07-multi-worker-http.md) | adopted, open | Keeping io_uring polls on their ring made it 14–26% faster at 2–4 workers (#109); Native's p99 at 4 workers is open. |
 | [Native CPU variation](investigation-2026-11-08-native-cpu-variation.md) | open | CPU per expiry varies between processes of one executable: Native's more than threefold; io_uring's and the Tokio adapter's 20–35% in `expire-contended`. |
+| [Placement of long-lived connections](investigation-2026-12-31-connection-placement.md) | adopted, deferred | Work stealing spread a few busy WebSockets from any placement; where connections stayed on their workers, those beside busy ones waited 16–22× longer pinned, and 9–10× longer than beside one busy connection with a server per worker; periodic rebalancing fixed that every 100 ms but is deferred. |
 
 ## Open ideas
 
