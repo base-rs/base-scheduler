@@ -1,0 +1,45 @@
+name: Loom
+
+# Its own workflow, with the test workflow's triggers, so that `test-result`,
+# which reads the jobs of its own run, never counts this one: the job reports
+# without gating a merge.
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  merge_group:
+    types: [checks_requested]
+  workflow_dispatch:
+  schedule:
+    - cron: "37 5 * * *"
+
+permissions:
+  contents: read
+
+jobs:
+  # Loom runs the bounded queue's models (`src/queue/loom.rs`): every
+  # interleaving of its atomics, within each model's preemption bound. Every
+  # run takes all but `two_senders_wait_for_room`, which alone takes several
+  # minutes; the daily and manual runs take that one too.
+  loom:
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
+        with:
+          rustflags: --cfg loom
+          cache-shared-key: loom-v1
+      - name: Build the models
+        timeout-minutes: 10
+        run: cargo test --locked --release -p base-scheduler --lib --no-run
+      - name: Check the queue's models
+        timeout-minutes: 10
+        run: |
+          cargo test --locked --release -p base-scheduler --lib -- queue::loom:: --skip two_senders_wait_for_room
+      - name: Check the queue's longest model
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        timeout-minutes: 30
+        run: |
+          cargo test --locked --release -p base-scheduler --lib -- --exact queue::loom::two_senders_wait_for_room
