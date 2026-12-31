@@ -19,7 +19,9 @@
 // with two workers run the sleeping flags' stores as swaps, to avoid a false
 // deadlock in loom (`crate::sync::SleepingFlag`), and so cannot catch a waker
 // that relies on its swap instead of a fence of its own; the model with one
-// worker keeps the real stores.
+// worker keeps the real stores. Two smaller models check the shutdown
+// protocol's fences with the real stores: closure's, and the one a worker
+// issues as it leaves, which no model of the whole loop checks.
 //
 // Run them with
 // `RUSTFLAGS="--cfg loom" cargo test --release -p base-scheduler-native --no-default-features --lib worker::loom`;
@@ -439,14 +441,16 @@ fn an_exclusive_wake_from_another_thread_reaches_and_wakes_the_tasks_worker() {
 // a count from before the decrement, as the destroying worker reads `closed`
 // from before closure; unless the destroying worker, once it finds the
 // scheduler finished, wakes the others as it leaves (`run_loop`), that worker
-// sleeps with nothing left to wake it. The exit wake covers the count of live
-// futures without the fence that event-listener's `Event::notify` issues in
+// sleeps with nothing left to wake it. The future's decrement happens before
+// the runnable's retirement that follows it on the same worker, so the count
+// of live futures needs nothing the count of runnables does not, and not the
+// fence that event-listener's `Event::notify` issues in
 // `TaskRegistration::drop`: with that call removed, this model still passes,
-// and fails without the exit wake. Every other model's shutdown checks the same
-// for the count of runnables. Two workers; the drain that `shutdown` waits on
-// is left out. It runs the sleeping flags' stores as swaps
-// (`crate::sync::SleepingFlag`), so it cannot catch a waker that relies on its
-// swap instead of a fence of its own.
+// and fails without the exit wake. Two workers; the drain that `shutdown`
+// waits on is left out. It runs the sleeping flags' stores as swaps
+// (`crate::sync::SleepingFlag`), so it passes with the exit wake unfenced,
+// which `a_worker_leaving_wakes_one_that_read_the_count_from_before_its_last_retirement`
+// checks.
 #[test]
 fn a_future_destroyed_as_the_scheduler_closes_lets_every_worker_exit() {
     model_swapping_stores(2, || {
@@ -456,6 +460,96 @@ fn a_future_destroyed_as_the_scheduler_closes_lets_every_worker_exit() {
         gate.polled.wait();
         drop(task);
         shut_down(service);
+    });
+}
+
+// A scheduler's state with one worker and no threads, for the models of the
+// shutdown protocol, which run its parties on threads of their own.
+fn bare_service() -> TaskService {
+    let queues: Vec<crate::worker::Queues> =
+        vec![std::array::from_fn(|_| crossbeam_deque::Worker::new_fifo())];
+    TaskService {
+        shared: Arc::new(Shared::new(&queues, 1, false)),
+    }
+}
+
+// The idle path of the worker, as `work` runs it once a search finds nothing:
+// store its flag, fence, recheck that the scheduler has not finished, and park
+// until woken. A wake comes only from a party that found the scheduler
+// finished, and loom's unpark orders what that party did before the worker's
+// return from park, so the worker finds it finished then. It stores its flag
+// asleep once, so loom's false deadlock (`crate::sync::SleepingFlag`) does not
+// arise, and it keeps the real store.
+fn sleep_until_finished(shared: &Shared) {
+    let worker = &shared.workers[0];
+    assert!(worker.thread.set(crate::sync::thread::current()).is_ok());
+    super::asleep(worker);
+    crate::sync::fence(std::sync::atomic::Ordering::SeqCst);
+    let _ = super::finish_idle_search(
+        worker,
+        crossbeam_deque::Steal::Empty,
+        || !shared.finished(),
+        crate::sync::thread::park,
+    );
+    assert!(
+        shared.finished(),
+        "a worker woke before the scheduler finished"
+    );
+}
+
+// Checks the exit wake's fence, which the models with two workers cannot: their
+// swapped stores let a worker's idle fence acquire the waker's swap, so they
+// pass with `run_loop` calling `wake_all` instead. With the scheduler closed and
+// one runnable outstanding, one thread retires it (`Shared::retire_runnable`,
+// which reads closure and wakes the workers unfenced) and leaves as a worker
+// does on finding the scheduler finished (`Shared::wake_all_fenced`), while the
+// worker goes to sleep (`sleep_until_finished`), real store and all. Without
+// the fence, the worker can read the count from before the retirement while the
+// leaving thread's swaps read its flag from before it stored it, and it sleeps
+// for good. It checks the code from those functions down; `run_loop`'s call of
+// `wake_all_fenced` is the leaving thread's own here, and the rest of either
+// worker's loop is left out.
+#[test]
+fn a_worker_leaving_wakes_one_that_read_the_count_from_before_its_last_retirement() {
+    model(3, || {
+        let service = bare_service();
+        let shared = Arc::clone(&service.shared);
+        shared.count_runnable();
+        service.close();
+        let sleeper = {
+            let shared = Arc::clone(&shared);
+            loom::thread::spawn(move || sleep_until_finished(&shared))
+        };
+        let leaver = {
+            let shared = Arc::clone(&shared);
+            loom::thread::spawn(move || {
+                shared.retire_runnable();
+                shared.wake_all_fenced();
+            })
+        };
+        sleeper.join().unwrap();
+        leaver.join().unwrap();
+    });
+}
+
+// Checks closure's fence with a real store, as the model with one worker does
+// through the whole loop: one thread closes the scheduler (`TaskService::close`)
+// while its worker goes to sleep (`sleep_until_finished`). Without the fence,
+// the worker can read `closed` from before closure while closure's swap reads
+// its flag from before it stored it, and it sleeps for good. The rest of the
+// worker's loop is left out.
+#[test]
+fn closure_wakes_a_worker_that_read_it_open() {
+    model(3, || {
+        let service = bare_service();
+        let shared = Arc::clone(&service.shared);
+        let sleeper = {
+            let shared = Arc::clone(&shared);
+            loom::thread::spawn(move || sleep_until_finished(&shared))
+        };
+        service.close();
+        sleeper.join().unwrap();
+        drop(service);
     });
 }
 

@@ -246,6 +246,13 @@ impl Shared {
         }
     }
 }
+#[cfg(all(test, loom))]
+impl Shared {
+    /// Count a runnable as `schedule` does, for the shutdown protocol's models in `worker/loom.rs`, which retire it without a task.
+    pub(crate) fn count_runnable(&self) {
+        self.outstanding.fetch_add(1, Ordering::AcqRel);
+    }
+}
 impl TaskService {
     pub(crate) fn new(
         worker_count: usize,
