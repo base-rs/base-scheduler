@@ -16,7 +16,7 @@
 //
 // A listed wait polled again through the waker it registered, and not yet
 // notified, returns without the lock: a notification it does not see yet will
-// wake that waker, which is the one polling it.
+// wake that waker, which wakes the task polling it.
 
 use crate::sync::{AtomicBool, Mutex, MutexGuard, Ordering};
 use std::cell::UnsafeCell;
@@ -70,9 +70,10 @@ struct Node {
     // Set by the notification that took the node off the list, with Release,
     // once it has taken the node's waker, and read with Acquire, so that an
     // owner that reads `true` sees the waker taken even before it takes the
-    // lock. Nothing relies on that yet: the owner takes the lock before it
-    // touches the node. `poll` says why reading `false` is enough, whatever
-    // the orderings.
+    // lock. The owner takes the lock before it touches the node all the same,
+    // so the pair is kept as a guard for a later reader of the node that does
+    // not, at no cost on x86 and an `ldar` on ARM. `poll` says why reading
+    // `false` is enough, whatever the orderings.
     notified: AtomicBool,
     // Whether the node is listed, or was taken off by a notification its owner
     // has not yet seen.
@@ -82,10 +83,9 @@ struct Node {
     registered: (*const (), *const RawWakerVTable),
 }
 
-// A waker's identity, which is equal for two wakers exactly when `will_wake`
-// holds.
-// Compared through a field, never through a reference to the whole node,
-// which a notification may be writing.
+// A waker's identity: the pair std's `will_wake` compares. It is compared
+// through a field, never through a reference to the whole node, which a
+// notification may be writing.
 fn identity(waker: &Waker) -> (*const (), *const RawWakerVTable) {
     (waker.data(), waker.vtable())
 }
@@ -294,16 +294,18 @@ impl<F: Fn() -> bool> Future for Wait<'_, F> {
             // under the lock, only before a notification, and it stores `true`
             // before it wakes that waker. The owner's own `false`, stored when
             // it linked, comes before that store, and its next comes after this
-            // poll. As the `Waker` contract requires, a wake is followed by a
-            // poll that it happens before, by whatever route, and polls of one
-            // future happen one after another. If that poll were this one or an
-            // earlier one, the store would happen before this read, which would
-            // then see `true`, so the poll comes later. A waker equal to the
-            // registered one wakes the same task, as `will_wake` promises. One
-            // that reuses its identity after it is freed, such as a new task's
-            // at the same address, exists only once the registered one is
-            // dropped, which, once registered, only the notification's wake
-            // does, so the same holds. Reading `true` takes the lock below.
+            // poll. As the `Waker` contract documents, a wake is followed by a
+            // poll of its task that it happens before, by whatever route, and
+            // that task's polls of this wait happen one after another. If that
+            // poll were this one or an earlier one, the store would happen
+            // before this read, which would then see `true`, so the poll comes
+            // later. An equal identity wakes the same task, as `will_wake`
+            // guarantees; for wakers that own their task, an identity can be
+            // reused only once the registered waker is dropped, which only the
+            // notification's wake does. An executor whose stale wakers share a
+            // later task's identity breaks that guarantee, and this path,
+            // unlike the lock, does not tolerate it. Reading `true` takes the
+            // lock below.
             // SAFETY: As for `linked`; the node is alive while pinned.
             unsafe {
                 if (*node).registered == identity(context.waker())
