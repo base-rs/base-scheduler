@@ -253,7 +253,7 @@ Dropping an ordinary clock wait releases its registration. Reusable timer waits 
 
 ## Bounded queues
 
-[`bounded_queue(length_limit)`](https://github.com/base-rs/base-scheduler/blob/main/src/queue.rs) returns a `QueueSender<T>` and a `QueueReceiver<T>`, which carry values from any number of tasks to one, on any threads, holding at most `length_limit` of them. It allocates the ring once; sending, receiving, waiting and waking allocate nothing, and a value moves through without its payload being copied. It panics on a length of zero, or one too large to number the ring's positions. The [design](../design/queue.md) records the protocol and its measurements.
+[`bounded_queue(length_limit)`](https://github.com/base-rs/base-scheduler/blob/main/src/queue.rs) returns a `QueueSender<T>` and a `QueueReceiver<T>`, which carry values from any number of tasks to one, on any threads, holding at most `length_limit` of them. It allocates the ring once; sending, receiving, waiting and waking allocate nothing, and a value moves through without its payload being copied. It panics on a length of zero, or one above `QUEUE_LENGTH_LIMIT`, which a caller taking a length limit of its own can check where the limit is given. The [design](../design/queue.md) records the protocol and its measurements.
 
 | Method | Arguments → result | Semantics |
 | --- | --- | --- |

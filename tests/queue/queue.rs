@@ -3,8 +3,8 @@
 
 use crate::support::{Counted, WakeCounter, poll};
 use base_scheduler::{
-    Cancellation, Cancelled, QueueReceiver, QueueSendError, QueueSender, QueueTrySendError,
-    SharedBuffer, bounded_queue, budget,
+    Cancellation, Cancelled, QUEUE_LENGTH_LIMIT, QueueReceiver, QueueSendError, QueueSender,
+    QueueTrySendError, SharedBuffer, bounded_queue, budget,
 };
 use futures_lite::future::block_on;
 use std::cell::Cell;
@@ -79,7 +79,7 @@ fn a_queue_of_no_values_panics() {
 #[test]
 #[should_panic(expected = "the queue's length limit is too large")]
 fn a_queue_too_large_to_number_panics() {
-    let _ = bounded_queue::<u8>(usize::MAX);
+    let _ = bounded_queue::<u8>(QUEUE_LENGTH_LIMIT + 1);
 }
 
 #[test]

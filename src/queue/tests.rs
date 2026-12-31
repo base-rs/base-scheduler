@@ -910,3 +910,24 @@ fn a_contended_send_that_finds_the_queue_full_returns_its_value() {
     ));
     assert_eq!(received(&mut receiver), [1, 2]);
 }
+
+#[test]
+fn the_longest_ring_tells_a_lap_ahead_from_a_lap_behind() {
+    use super::shared::{behind, one_lap};
+    assert_eq!(one_lap(1), 2);
+    assert_eq!(one_lap(3), 4);
+    assert_eq!(one_lap(4), 8);
+    let longest = one_lap(crate::QUEUE_LENGTH_LIMIT);
+    assert_eq!(longest, 1 << (usize::BITS - 2));
+    for tail in [0, 1, usize::MAX, usize::MAX / 2, usize::MAX / 2 + 1] {
+        // A slot whose sender published and whose value was taken is a lap
+        // ahead; one holding the value of the position a length before is
+        // a lap behind.
+        assert!(!behind(tail.wrapping_add(longest), tail));
+        assert!(!behind(tail.wrapping_add(1), tail));
+        assert!(behind(tail.wrapping_sub(longest - 1), tail));
+        // A lap twice as long, the next power of two, would read a lap
+        // ahead as behind.
+        assert!(behind(tail.wrapping_add(longest * 2), tail));
+    }
+}

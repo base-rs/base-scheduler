@@ -223,7 +223,10 @@ pub use pipe_writing::PipeWriting;
 pub use process_wait::ProcessWait;
 pub use process_wait_flags::ProcessWaitFlags;
 pub use process_wait_result::ProcessWaitResult;
-pub use queue::{QueueReceiver, QueueSendError, QueueSender, QueueTrySendError, bounded_queue};
+pub use queue::{
+    QUEUE_LENGTH_LIMIT, QueueReceiver, QueueSendError, QueueSender, QueueTrySendError,
+    bounded_queue,
+};
 pub use receive_coalescing::ReceiveCoalescing;
 pub use receive_ecn::ReceiveEcn;
 pub use received_packet_batch::ReceivedPacketBatch;
