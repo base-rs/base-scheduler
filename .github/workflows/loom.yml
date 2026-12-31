@@ -52,7 +52,7 @@ jobs:
         run: |
           cargo test --locked --release -p base-scheduler-native --no-default-features --lib -- worker::loom::
       - name: Check the cancellation event's models
-        timeout-minutes: 10
+        timeout-minutes: 2
         run: |
           cargo test --locked --release -p base-scheduler --lib -- cancellation::event::loom::
       - name: Check the queue's longest model
