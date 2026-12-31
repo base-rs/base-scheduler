@@ -13,16 +13,21 @@
 // An event is notified only once its waits' condition holds, which it then does
 // for good, and a wait checks the condition under the lock before it joins the
 // list, so nothing joins once a notification has begun, and it ends.
+//
+// A listed wait polled again through the waker it registered, and not yet
+// notified, returns without the lock: a notification it does not see yet will
+// wake that waker, which wakes the task polling it.
 
+use crate::sync::{AtomicBool, Mutex, MutexGuard, Ordering};
 use std::cell::UnsafeCell;
 use std::future::Future;
 use std::marker::PhantomPinned;
 use std::mem::MaybeUninit;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::Pin;
-use std::ptr::NonNull;
-use std::sync::{Mutex, MutexGuard, PoisonError};
-use std::task::{Context, Poll, Waker};
+use std::ptr::{self, NonNull};
+use std::sync::PoisonError;
+use std::task::{Context, Poll, RawWakerVTable, Waker};
 
 pub(super) struct Event {
     waits: Mutex<List>,
@@ -53,19 +58,36 @@ struct List {
 // its memory can be reused.
 unsafe impl Send for List {}
 
-// Read and written only while holding the lock, once linked, but for `linked`,
-// which only the wait's owner reads or writes.
+// Read and written only while holding the lock, once linked, but for `linked`
+// and `registered`, which only the wait's owner reads or writes, and
+// `notified`, which its owner may read without the lock.
 struct Node {
     previous: Option<NonNull<Node>>,
     next: Option<NonNull<Node>>,
     // The waker to wake while the node is listed, and `None` otherwise, so that
     // the lock never drops a waker of the executor's.
     waker: Option<Waker>,
-    // Set by the notification that took the node off the list.
-    notified: bool,
+    // Set by the notification that took the node off the list, with Release,
+    // once it has taken the node's waker, and read with Acquire before the
+    // lock, so that an owner that reads `true` sees the waker taken even before
+    // it takes the lock. The owner takes the lock before it touches the node
+    // all the same, so the pair is kept as a guard for a later reader of the
+    // node that does not, at no cost on x86 and little on ARM. `poll` says why
+    // reading `false` is enough, whatever the orderings.
+    notified: AtomicBool,
     // Whether the node is listed, or was taken off by a notification its owner
     // has not yet seen.
     linked: bool,
+    // The identity of the waker the owner last installed, as `will_wake`
+    // compares wakers, so that a poll compares it without the lock.
+    registered: (*const (), *const RawWakerVTable),
+}
+
+// A waker's identity: the pair std's `will_wake` compares. It is compared
+// through a field, never through a reference to the whole node, which a
+// notification may be writing.
+fn identity(waker: &Waker) -> (*const (), *const RawWakerVTable) {
+    (waker.data(), waker.vtable())
 }
 
 impl Event {
@@ -91,8 +113,9 @@ impl Event {
                 previous: None,
                 next: None,
                 waker: None,
-                notified: false,
+                notified: AtomicBool::new(false),
                 linked: false,
+                registered: (ptr::null(), ptr::null()),
             }),
             _pinned: PhantomPinned,
         }
@@ -151,12 +174,15 @@ impl List {
                 return false;
             };
             // SAFETY: A listed node is alive, holds its waker, and is read and
-            // written only under the lock, which the caller holds. Once off the
-            // list with `notified` set, it is its owner's alone again.
+            // written only under the lock, which the caller holds, but for
+            // `notified`, which its owner may read without it. Once off the
+            // list with `notified` set, it is its owner's alone again, so that
+            // is the last this touches.
             unsafe {
                 self.unlink(node);
-                (*node.as_ptr()).notified = true;
-                batch.push((*node.as_ptr()).waker.take().unwrap_unchecked());
+                let waker = (*node.as_ptr()).waker.take().unwrap_unchecked();
+                (*node.as_ptr()).notified.store(true, Ordering::Release);
+                batch.push(waker);
             }
         }
         self.head.is_some()
@@ -238,8 +264,9 @@ pub(super) struct Wait<'a, F> {
 }
 
 // SAFETY: The node is shared with other threads only through the list, under
-// its lock, and its `linked` not at all; the rest is the event, shared by
-// reference, and the condition.
+// its lock, but for `notified`, an atomic its owner may read without the lock,
+// and its `linked` and `registered` not at all; the rest is the event, shared
+// by reference, and the condition.
 unsafe impl<F: Send> Send for Wait<'_, F> {}
 
 // SAFETY: A shared reference to a wait reaches the event and the condition, and
@@ -258,27 +285,61 @@ impl<F: Fn() -> bool> Future for Wait<'_, F> {
         let node = this.node.get();
         // SAFETY: Only the owner reaches `linked`, through the pin.
         if unsafe { (*node).linked } {
+            // Not yet notified, and polled through the waker it registered:
+            // return without the lock. Besides `linked`, this reads
+            // `registered`, which only the owner writes, and `notified`, and
+            // nothing else of the node. Reading `false` is enough, whatever the
+            // orderings. The notification that takes this registration takes
+            // the waker registered, since `registered` changes with the waker,
+            // under the lock, only before a notification, and it stores `true`
+            // before it wakes that waker. The owner's own `false`, stored when
+            // it linked, comes before that store, and its next comes after this
+            // poll. As `Waker::wake` documents, a wake is followed, while the
+            // executor runs and the task has not finished, by a poll of its
+            // task that it happens before, by whatever route; and since `poll`
+            // takes the future by `Pin<&mut Self>`, that task's polls, and so
+            // its polls of this wait, happen one after another. If that poll
+            // were this one or an earlier one, the store would happen before
+            // this read, which would then see `true`, so the poll comes later.
+            // An equal identity wakes the same task, as `will_wake` guarantees;
+            // for wakers that own their task, an identity can be reused only
+            // once the registered waker is dropped, which, while it is
+            // registered, only the notification's wake does, after its store,
+            // so a poll through a reused identity reads `true`. This path also
+            // assumes that a waker equal to the registered one wakes, for as
+            // long as it has been registered, the task now polling, which
+            // `will_wake` states only when it compares. An executor that gives
+            // a later task an earlier task's identity, and drops the wakes the
+            // earlier one gets after it finishes, keeps `will_wake`'s
+            // guarantee; but a wait that outlived the earlier task, polled by
+            // the later one, may then miss a notification whose wake went to
+            // the earlier task, which the lock, ordering the notification
+            // before the poll, saw as notified. Reading `true` takes the lock
+            // below.
+            // SAFETY: As for `linked`; the node is alive while pinned.
+            unsafe {
+                if (*node).registered == identity(context.waker())
+                    && !(*node).notified.load(Ordering::Acquire)
+                {
+                    return Poll::Pending;
+                }
+            }
             let waits = this.event.lock();
             // SAFETY: The node is listed or was taken off by a notification, and
             // the lock is held.
             unsafe {
-                if !(*node).notified {
-                    if (*node)
-                        .waker
-                        .as_ref()
-                        .is_some_and(|waker| waker.will_wake(context.waker()))
-                    {
-                        return Poll::Pending;
-                    }
+                if !(*node).notified.load(Ordering::Relaxed) {
                     drop(waits);
-                    // Polled through another waker: keep the wait listed and swap
-                    // in a clone of that waker, made outside the lock and
-                    // installed under it, dropping the one it replaces outside it
-                    // again. A panic in either leaves the node as it was, listed
-                    // or notified, for `drop` to remove.
+                    // Polled through a waker other than the one it registered,
+                    // which returned above: keep the wait listed and swap in a
+                    // clone of this waker, made outside the lock and installed
+                    // under it, dropping the one it replaces outside it again. A
+                    // panic in either leaves the node as it was, listed or
+                    // notified, for `drop` to remove.
                     let waker = context.waker().clone();
                     let waits = this.event.lock();
-                    if !(*node).notified {
+                    if !(*node).notified.load(Ordering::Relaxed) {
+                        (*node).registered = identity(&waker);
                         let previous = (*node).waker.replace(waker);
                         drop(waits);
                         drop(previous);
@@ -310,8 +371,9 @@ impl<F: Fn() -> bool> Future for Wait<'_, F> {
         // SAFETY: The node is off the list, the owner's alone, and pinned, so it
         // stays where the list points until it unlinks itself on drop.
         unsafe {
+            (*node).registered = identity(&waker);
             (*node).waker = Some(waker);
-            (*node).notified = false;
+            (*node).notified.store(false, Ordering::Relaxed);
             (*node).linked = true;
             waits.push(NonNull::new_unchecked(node));
         }
@@ -331,7 +393,7 @@ impl<F> Drop for Wait<'_, F> {
         // SAFETY: The node is listed or was taken off by a notification, which
         // took its waker, and the lock is held.
         unsafe {
-            if (*node).notified {
+            if (*node).notified.load(Ordering::Relaxed) {
                 return;
             }
             waits.unlink(NonNull::new_unchecked(node));
@@ -342,5 +404,7 @@ impl<F> Drop for Wait<'_, F> {
     }
 }
 
+#[cfg(all(test, loom))]
+mod loom;
 #[cfg(test)]
 mod tests;
