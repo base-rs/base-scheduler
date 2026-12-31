@@ -271,7 +271,7 @@ Dropping an ordinary clock wait releases its registration. Reusable timer waits 
 
 The [cooperative budget](#cooperative-budget) is spent asymmetrically: a receive spends one unit per batch, however many values it takes, and a send one per value, only when it finds room at once. A send that waits gives its unit back, and once woken and queued spends none; the `try_` forms spend nothing.
 
-A hand-off across workers waits for the receiver's worker to admit its wake. On Native, a send from another worker wakes the receiving task into the inbox of the worker it last ran on, which that worker admits only at a batch boundary; the timer checks within a batch admit it only while the monitor has marked the worker stuck. So a hand-off can wait up to a whole batch of the receiving worker's other tasks. This latency is shared with the timer and batch work being studied for 0.10.2.
+A hand-off across workers waits for the receiver's worker to admit its wake. On Native, a send from another worker wakes the receiving task into the inbox of the worker it last ran on, which that worker admits at a check every 4 task polls within a batch and at every batch boundary, ahead of its ready queue. So a hand-off waits at most about 4 of the receiving worker's other task polls, while those are short.
 
 ## Cooperative budget
 

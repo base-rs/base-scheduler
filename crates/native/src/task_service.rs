@@ -77,6 +77,10 @@ pub(crate) struct Shared {
     pub(crate) rescue: bool,
     // Whether every task stays on its worker; `TaskPlacement::Exclusive`. Fixed before the workers start.
     pub(crate) exclusive: bool,
+    // What workers' checks within a batch read (`counter`), and the measurement of its rate, which checks write only until it is stable.
+    pub(crate) source: crate::counter::Source,
+    #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
+    pub(crate) calibration: crate::counter::Calibration,
     // Whether any worker's selector worker is affine, so that the stall monitor needs to watch (`design/selector-affinity.md`) and the steal search to check; set as workers enter their drivers.
     pub(crate) affine: std::sync::atomic::AtomicBool,
     pub(crate) monitor: crate::monitor::Monitor,
@@ -150,6 +154,9 @@ impl Shared {
             timer_next: AtomicUsize::new(0),
             rescue,
             exclusive: false,
+            source: crate::counter::Source::detect(),
+            #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
+            calibration: Default::default(),
             affine: std::sync::atomic::AtomicBool::new(false),
             monitor: crate::monitor::Monitor::new(rescue),
             #[cfg(test)]
