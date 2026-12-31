@@ -318,7 +318,14 @@ fn a_panicking_unused_clone_leaves_the_wait_notified() {
     }));
     assert!(panic.is_err());
     // SAFETY: Nothing else reaches the node's `linked` or, off the list, the rest.
-    unsafe { assert!((*nodes[0]).linked && (*nodes[0]).notified) };
+    unsafe {
+        assert!(
+            (*nodes[0]).linked
+                && (*nodes[0])
+                    .notified
+                    .load(std::sync::atomic::Ordering::Relaxed)
+        )
+    };
     drop(waiting);
     drop(behind);
     assert!(event.is_empty());
@@ -447,4 +454,35 @@ fn a_panic_payload_whose_drop_panics_neither_aborts_nor_leaks() {
     assert!(panic.is_err());
     assert_eq!(wakes(&counting), 1);
     assert_eq!(Arc::strong_count(&counting), 2);
+}
+
+// How many times the threaded races below run: few under Miri, which is slow.
+const RACES: usize = if cfg!(miri) { 20 } else { 2_000 };
+
+// A wait polled again and again through the waker it registered, without the
+// lock, while another thread makes its condition hold and notifies: the
+// notification takes and wakes that waker once, and a re-poll then sees it and
+// the condition, so the wait ends.
+#[test]
+fn a_wait_re_polled_while_another_thread_notifies_is_woken_once_and_ends() {
+    for _ in 0..RACES {
+        let event = Event::default();
+        let holds = AtomicBool::new(false);
+        let (counting, waker) = counting();
+        let mut waiting = wait(&event, &holds);
+        assert!(poll(&mut waiting, &waker).is_pending());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        std::thread::scope(|scope| {
+            scope.spawn(|| hold(&event, &holds));
+            while poll(&mut waiting, &waker).is_pending() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the notification was missed"
+                );
+                std::hint::spin_loop();
+            }
+        });
+        assert_eq!(wakes(&counting), 1);
+        assert!(event.is_empty());
+    }
 }
