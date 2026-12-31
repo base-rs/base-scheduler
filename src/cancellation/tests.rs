@@ -76,6 +76,122 @@ fn released_child_slots_are_reused_and_still_receive_cancellation() {
     assert!(node.children.lock().unwrap().slots.is_empty());
 }
 
+mod renew {
+    use super::*;
+
+    fn node(cancellation: &Cancellation) -> *const Node {
+        Arc::as_ptr(cancellation.node.as_ref().unwrap())
+    }
+
+    #[test]
+    fn an_unshared_child_is_kept_and_still_follows_its_parent() {
+        let root = Cancellation::new();
+        let mut child = root.child();
+        let kept = node(&child);
+        for _ in 0..4 {
+            assert!(child.renew());
+            assert_eq!(node(&child), kept);
+        }
+        // It keeps its one place among its parent's children.
+        let parent = root.node.as_ref().unwrap();
+        assert_eq!(parent.children.lock().unwrap().slots.len(), 1);
+        assert!(root.cancel());
+        assert!(child.is_cancelled());
+        assert!(!child.renew());
+    }
+
+    #[test]
+    fn a_child_others_hold_is_kept_only_once_they_are_gone() {
+        let root = Cancellation::new();
+        let mut child = root.child();
+        let clone = child.clone();
+        assert!(!child.renew());
+        drop(clone);
+        let watch = child.watch();
+        assert!(!child.renew());
+        drop(watch);
+        let grandchild = child.child();
+        assert!(!child.renew());
+        drop(grandchild);
+        assert!(child.renew());
+        // A watched value is not kept, though nothing else holds its signal.
+        let mut watched = root.child().watch();
+        assert!(!watched.renew());
+    }
+
+    #[test]
+    fn a_cancelled_or_stopping_signal_is_not_kept() {
+        let root = Cancellation::new();
+        let mut cancelled = root.child();
+        cancelled.cancel();
+        assert!(!cancelled.renew());
+        let mut stopping = root.child();
+        stopping.cancel_by(None);
+        assert!(!stopping.renew());
+        // A parent's stop reaches its children.
+        let mut follows = root.child();
+        root.cancel_by(None);
+        assert!(!follows.renew());
+        // A child of a cancelled parent starts cancelled.
+        root.cancel();
+        assert!(!root.child().renew());
+    }
+
+    #[test]
+    fn a_kept_deferred_child_stays_deferred() {
+        let root = Cancellation::new();
+        let mut deferred = root.deferred_child();
+        assert!(deferred.renew());
+        root.cancel_by(None);
+        assert!(!deferred.is_cancelled());
+        assert!(deferred.node.as_ref().unwrap().is_stop_requested());
+        // A deferred child of a stopping parent is kept as a new one would be.
+        assert!(deferred.renew());
+        root.cancel();
+        assert!(deferred.is_cancelled());
+    }
+
+    #[test]
+    fn new_signals_are_kept_and_never_is_not() {
+        let mut signal = Cancellation::new();
+        assert!(signal.renew());
+        let mut child_of_never = Cancellation::never().child();
+        assert!(child_of_never.renew());
+        assert!(!Cancellation::never().renew());
+    }
+
+    #[test]
+    fn a_cancellation_made_through_a_clone_on_another_thread_is_seen() {
+        for _ in 0..if cfg!(miri) { 20 } else { 2_000 } {
+            let root = Cancellation::new();
+            let mut child = root.child();
+            let clone = child.clone();
+            let cancelling = std::thread::spawn(move || {
+                clone.cancel();
+                drop(clone);
+            });
+            // Until the clone is dropped it is not kept; once it is, its
+            // cancellation is seen.
+            while Arc::strong_count(child.node.as_ref().unwrap()) != 1 {
+                assert!(!child.renew());
+                std::hint::spin_loop();
+            }
+            assert!(!child.renew());
+            cancelling.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn keeping_a_child_allocates_nothing() {
+        let root = Cancellation::new();
+        let mut child = root.child();
+        let made = allocation_counter::measure(|| drop(root.child()));
+        assert!(made.count_total > 0);
+        let kept = allocation_counter::measure(|| assert!(child.renew()));
+        assert_eq!(kept.count_total, 0);
+    }
+}
+
 mod watch {
     use super::*;
     use std::sync::atomic::AtomicUsize;
