@@ -506,7 +506,7 @@ pub(crate) fn timeout(shared: &Arc<Shared>, owner: usize) -> Option<Duration> {
 }
 
 /// Live registrations in `owner`'s queue.
-#[cfg(test)]
+#[cfg(all(test, not(loom)))]
 pub(crate) fn len(shared: &Shared, owner: usize) -> usize {
     lock(&shared.workers[owner]).len()
 }
@@ -553,7 +553,7 @@ impl<S: crate::Selector> Clock for crate::NativeScheduler<S> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(loom)))]
 mod tests;
 
 mod native_timer;

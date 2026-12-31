@@ -16,9 +16,11 @@ mod panic;
 mod rescue_statistics;
 mod selector_operations;
 mod spin_lock;
+mod sync;
 mod task_placement;
 mod task_service;
-#[cfg(test)]
+// The unit tests run on the default selector, which a loom build leaves out; it runs only the models in `worker/loom.rs`.
+#[cfg(all(test, not(loom)))]
 mod test_support;
 mod thread;
 mod worker;

@@ -455,7 +455,7 @@ fn idle_wake_prefers_the_requested_sleeping_worker() {
 
     assert!(shared.workers[0].sleeping.load(Ordering::SeqCst));
     assert!(!shared.workers[1].sleeping.load(Ordering::SeqCst));
-    shared.wake_all();
+    shared.wake_all_fenced();
 }
 
 #[test]

@@ -64,7 +64,7 @@ impl Monitor {
         let _ = self.waker.set(waker);
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, not(loom)))]
     pub(crate) fn registered(&self) -> bool {
         self.waker.get().is_some()
     }
@@ -76,17 +76,17 @@ impl Monitor {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, not(loom)))]
     pub(crate) fn forget_wake_for_timers(&self) {
         self.timers_woken.store(false, Ordering::Relaxed);
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, not(loom)))]
     pub(crate) fn forget_watching(&self) {
         self.watching.store(false, Ordering::Relaxed);
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, not(loom)))]
     pub(crate) fn is_watching(&self) -> bool {
         self.watching.load(Ordering::Relaxed)
     }
@@ -534,7 +534,7 @@ pub(crate) fn start_thread(
     Ok(crate::thread::waker(thread))
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(loom)))]
 mod scenarios;
-#[cfg(test)]
+#[cfg(all(test, not(loom)))]
 mod tests;

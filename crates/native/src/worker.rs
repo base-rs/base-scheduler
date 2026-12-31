@@ -1,6 +1,12 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
+use crate::sync::{
+    fence,
+    thread::{self, Thread},
+};
+#[cfg(all(test, loom))]
+use crate::sync::{thread::LocalCell, thread_local};
 use crate::task_service::CachePadded;
 use crate::task_service::Runnable;
 use crate::task_service::Shared;
@@ -8,7 +14,6 @@ use crossbeam_deque::{Injector, Steal, Stealer, Worker};
 use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
-use std::thread::{self, Thread};
 use std::{task::Waker, time::Duration};
 
 /// A worker's local queues: the two generations of its ready queue, then its urgent queue (`LocalWorker::urgent`).
@@ -65,7 +70,7 @@ pub(crate) struct WorkerState {
     #[cfg(any(test, feature = "diagnostics"))]
     pub(crate) unclassified_rescues: AtomicUsize,
     stealers: [Stealer<Runnable>; 3],
-    sleeping: CachePadded<AtomicBool>,
+    sleeping: CachePadded<crate::sync::SleepingFlag>,
     // Whether this worker's selector worker is affine (`design/selector-affinity.md`): other workers take from its local queues only once it stops reaching turn boundaries. Set when it enters its driver.
     pub(crate) affine: AtomicBool,
     thread: OnceLock<Thread>,
@@ -94,14 +99,14 @@ impl WorkerState {
             #[cfg(any(test, feature = "diagnostics"))]
             unclassified_rescues: AtomicUsize::new(0),
             stealers,
-            sleeping: CachePadded(AtomicBool::new(false)),
+            sleeping: CachePadded(crate::sync::SleepingFlag::new(false)),
             affine: AtomicBool::new(false),
             thread: OnceLock::new(),
             driver_waker: OnceLock::new(),
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, not(loom)))]
     pub(crate) fn set_sleeping(&self, sleeping: bool) {
         self.sleeping.store(sleeping, Ordering::SeqCst);
     }
@@ -341,7 +346,7 @@ fn wake_for_local(shared: &Shared, identifier: usize, preferred: usize) {
         if watched && !stuck {
             return;
         }
-        std::sync::atomic::fence(Ordering::SeqCst);
+        fence(Ordering::SeqCst);
         if !watched {
             shared.monitor.watch();
         }
@@ -349,7 +354,7 @@ fn wake_for_local(shared: &Shared, identifier: usize, preferred: usize) {
             return;
         }
     } else {
-        std::sync::atomic::fence(Ordering::SeqCst);
+        fence(Ordering::SeqCst);
     }
     shared.wake_sleeping(preferred);
 }
@@ -546,6 +551,8 @@ fn run_loop(
         work(&shared, local, driver);
     });
     CURRENT_WORKER.with(|current| current.take());
+    // The worker found the scheduler finished. Another may have read the count of outstanding runnables from before this worker's last retirement, as this one read closure from before it, and gone to sleep. Its wake comes from here, after this worker's retirements, so that it need not come from each retirement, on the run loop.
+    shared.wake_all_fenced();
 }
 
 // The worker loop, with this thread's worker context.
@@ -579,7 +586,7 @@ fn work(
                 worker.heartbeat.idle.store(true, Ordering::Relaxed);
                 asleep(worker);
                 // Pair with the enqueuer's fence: either this search observes its queued work, or the enqueuer observes this worker's flag. No count of idle workers is kept besides: keeping one cost every idle transition two locked writes to a line all the workers share, to spare a wake the loads of each worker's flag.
-                std::sync::atomic::fence(Ordering::SeqCst);
+                fence(Ordering::SeqCst);
                 let rescued = crate::monitor::assist(shared, identifier, &mut expired);
                 // Recheck after publishing the sleeping flag. An unpark token remains available if work arrives immediately before park().
                 let runnable = finish_idle_search(
@@ -715,5 +722,7 @@ fn run_check_within_batch(
     run_urgent(shared, local);
 }
 
-#[cfg(test)]
+#[cfg(all(test, loom))]
+mod loom;
+#[cfg(all(test, not(loom)))]
 mod tests;

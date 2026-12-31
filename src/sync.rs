@@ -2,31 +2,33 @@
 // Copyright, 2026, by Samuel Williams.
 
 // Synchronization primitives for code that loom checks: the standard
-// library's, or loom's when the crate's tests are built with `--cfg loom`, a
-// dev-dependency. The cell takes loom's closure interface in both, so that loom
-// can track each access. `model` holds what loom models share. The queue uses
-// them; other modules can, by importing from here rather than from `std`.
+// library's, or loom's when the crate's own tests are built with `--cfg loom`,
+// a dev-dependency. Built as a dependency, as for Native's models, the crate
+// keeps the standard library's under `--cfg loom` too. The cell takes loom's
+// closure interface in both, so that loom can track each access. `model` holds
+// what loom models share. The queue uses them; other modules can, by importing
+// from here rather than from `std`.
 
-#[cfg(not(loom))]
+#[cfg(not(all(test, loom)))]
 pub(crate) use std::sync::{
     Arc, Mutex, MutexGuard,
     atomic::{AtomicUsize, Ordering, fence},
 };
 
-#[cfg(loom)]
+#[cfg(all(test, loom))]
 pub(crate) use loom::sync::{
     Arc, Mutex, MutexGuard,
     atomic::{AtomicUsize, Ordering, fence},
 };
 
-#[cfg(loom)]
+#[cfg(all(test, loom))]
 pub(crate) use loom::cell::UnsafeCell;
 
-#[cfg(not(loom))]
+#[cfg(not(all(test, loom)))]
 #[derive(Debug)]
 pub(crate) struct UnsafeCell<T>(std::cell::UnsafeCell<T>);
 
-#[cfg(not(loom))]
+#[cfg(not(all(test, loom)))]
 impl<T> UnsafeCell<T> {
     #[inline(always)]
     pub(crate) const fn new(value: T) -> Self {
