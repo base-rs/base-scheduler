@@ -72,7 +72,7 @@ struct Node {
     // owner that reads `true` sees the waker taken even before it takes the
     // lock. The owner takes the lock before it touches the node all the same,
     // so the pair is kept as a guard for a later reader of the node that does
-    // not, at no cost on x86 and an `ldar` on ARM. `poll` says why reading
+    // not, at no cost on x86 and little on ARM. `poll` says why reading
     // `false` is enough, whatever the orderings.
     notified: AtomicBool,
     // Whether the node is listed, or was taken off by a notification its owner
@@ -296,16 +296,19 @@ impl<F: Fn() -> bool> Future for Wait<'_, F> {
             // it linked, comes before that store, and its next comes after this
             // poll. As the `Waker` contract documents, a wake is followed by a
             // poll of its task that it happens before, by whatever route, and
-            // that task's polls of this wait happen one after another. If that
-            // poll were this one or an earlier one, the store would happen
-            // before this read, which would then see `true`, so the poll comes
-            // later. An equal identity wakes the same task, as `will_wake`
-            // guarantees; for wakers that own their task, an identity can be
-            // reused only once the registered waker is dropped, which only the
-            // notification's wake does. An executor whose stale wakers share a
-            // later task's identity breaks that guarantee, and this path,
-            // unlike the lock, does not tolerate it. Reading `true` takes the
-            // lock below.
+            // that task's polls, and so its polls of this wait, happen one
+            // after another. If that poll were this one or an earlier one, the
+            // store would happen before this read, which would then see `true`,
+            // so the poll comes later. An equal identity wakes the same task,
+            // as `will_wake` guarantees; for wakers that own their task, an
+            // identity can be reused only once the registered waker is dropped,
+            // which only the notification's wake does, after its store, so a
+            // poll through a reused identity reads `true`. An executor whose
+            // stale wakers share a later task's identity but may lose their
+            // wakes without ordering a later poll, as a slot pool that discards
+            // a wake meant for a slot's earlier task might, breaks that
+            // guarantee, and this path, unlike the lock, does not tolerate it.
+            // Reading `true` takes the lock below.
             // SAFETY: As for `linked`; the node is alive while pinned.
             unsafe {
                 if (*node).registered == identity(context.waker())
