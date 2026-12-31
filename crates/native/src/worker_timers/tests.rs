@@ -7,7 +7,10 @@ use base_scheduler::Spawn;
 use base_scheduler_conformance::ClockFixture;
 use futures_channel::oneshot;
 use futures_lite::future::{block_on, poll_once};
-use std::task::{Context, Wake};
+use std::{
+    sync::mpsc,
+    task::{Context, Wake},
+};
 
 // Collect expired timers from the calling thread, then count what remains.
 fn inspect(shared: &Arc<Shared>, owner: usize) -> usize {
@@ -385,22 +388,46 @@ fn calls_from_another_scheduler_use_the_explicitly_supplied_scheduler() {
 #[test]
 fn timer_wakers_can_reenter_and_panic_without_stopping_workers() {
     test_support::run(|| {
-        struct Reentrant(Arc<NativeScheduler>);
+        // As a wake ends, whether it ran on a worker, whether it registered a timer from within the wake, and whether it ended by panicking.
+        struct Report<'a> {
+            send: &'a mpsc::Sender<(bool, bool, bool)>,
+            on_worker: bool,
+            reentered: bool,
+        }
+        impl Drop for Report<'_> {
+            fn drop(&mut self) {
+                let _ = self
+                    .send
+                    .send((self.on_worker, self.reentered, std::thread::panicking()));
+            }
+        }
+        struct Reentrant {
+            scheduler: Arc<NativeScheduler>,
+            report: mpsc::Sender<(bool, bool, bool)>,
+        }
         impl Wake for Reentrant {
             fn wake(self: Arc<Self>) {
+                let mut report = Report {
+                    send: &self.report,
+                    on_worker: worker::current(&self.scheduler.tasks.shared).is_some(),
+                    reentered: false,
+                };
                 // This uses the same queue and would fail if the wake retained a TLS borrow.
                 let never = Cancellation::never();
-                let mut sleep = pin!(self.0.sleep(Duration::from_secs(3600), &never));
+                let mut sleep = pin!(self.scheduler.sleep(Duration::from_secs(3600), &never));
                 assert!(
                     sleep
                         .as_mut()
                         .poll(&mut Context::from_waker(Waker::noop()))
                         .is_pending()
                 );
+                report.reentered = true;
                 panic!("timer waker panic");
             }
         }
-        let scheduler = Arc::new(test_support::scheduler());
+        // Without rescue only the worker collects its timers, and on a paused clock only when the test advances it.
+        let scheduler = Arc::new(test_support::scheduler_with_rescue(false));
+        *scheduler.tasks.shared.paused.lock().unwrap() = Some(Instant::now());
         let never = Cancellation::never();
         let mut sleep = Box::pin(scheduler.sleep(Duration::from_millis(10), &never));
         assert!(
@@ -410,14 +437,37 @@ fn timer_wakers_can_reenter_and_panic_without_stopping_workers() {
                 .is_pending()
         );
         assert_eq!(scheduler.registrations(), 1);
-        let waker = Waker::from(Arc::new(Reentrant(Arc::clone(&scheduler))));
+        let (report, reported) = mpsc::channel();
+        let waker = Waker::from(Arc::new(Reentrant {
+            scheduler: Arc::clone(&scheduler),
+            report,
+        }));
         assert!(
             sleep
                 .as_mut()
                 .poll(&mut Context::from_waker(&waker))
                 .is_pending()
         );
+        drop(waker);
+        // Advance the clock without collecting timers on this thread, as `advance` would, and without polling the sleep
+        // again, which would replace its waker: the worker fires it at its next wait.
+        *scheduler
+            .tasks
+            .shared
+            .paused
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap() += Duration::from_millis(10);
+        test_support::step("waiting for the worker to fire the reentrant waker");
+        assert_eq!(
+            reported.recv().unwrap(),
+            (true, true, true),
+            "(on a worker, reentered, panicked)"
+        );
         block_on(sleep).unwrap();
+        assert_eq!(scheduler.registrations(), 0);
+        test_support::step("joining a task spawned after the panic");
         assert_eq!(
             block_on(scheduler.spawn(async { 42 }).unwrap()).unwrap(),
             42

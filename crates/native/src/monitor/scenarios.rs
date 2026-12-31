@@ -85,7 +85,10 @@ where
     F: Future + Send + 'static,
     F::Output: Send + 'static,
 {
-    // Idle workers take spawned tasks; the test watchdog bounds this search.
+    // Idle workers take spawned tasks; the test watchdog bounds this search as a whole.
+    let _retry = test_support::retry(format!(
+        "starting tasks until one starts on worker {target}"
+    ));
     loop {
         let shared = Arc::clone(&scheduler.tasks.shared);
         let (started, start) = mpsc::channel();
@@ -108,7 +111,7 @@ where
     }
 }
 
-// A task that reports its waker and the worker it ran on, waits for one wake, then records when and where it resumed.
+// A task that reports its waker and the worker it ran on, waits for one wake, then records when, on the scheduler's clock, and where it resumed.
 struct Waiter {
     task: NativeTask<Option<(Instant, Option<usize>)>>,
     waker: Waker,
@@ -130,7 +133,7 @@ fn wait_on(scheduler: &Arc<NativeScheduler>, target: usize) -> Waiter {
                 Poll::Pending
             })
             .await;
-            (Instant::now(), worker::current(&shared))
+            (crate::worker_timers::now(&shared), worker::current(&shared))
         }
     });
     step(format!(
@@ -140,7 +143,7 @@ fn wait_on(scheduler: &Arc<NativeScheduler>, target: usize) -> Waiter {
     Waiter { task, waker }
 }
 
-// On `target`, register `timer` with `waker`, then block that worker until released. Returns the registration time.
+// On `target`, register `timer` with `waker`, then block that worker until released. Returns the registration time, on the scheduler's clock.
 fn stall_with_timer(
     scheduler: &Arc<NativeScheduler>,
     target: usize,
@@ -149,14 +152,16 @@ fn stall_with_timer(
     released: &Arc<AtomicBool>,
 ) -> (Instant, NativeTask<Option<()>>) {
     let (send, receive) = mpsc::channel();
+    let shared = Arc::clone(&scheduler.tasks.shared);
     let task = spawn_on(scheduler, target, || {
         let mut timer = timer();
         let waker = waker.clone();
         let send = send.clone();
         let released = Arc::clone(released);
+        let shared = Arc::clone(&shared);
         async move {
             // The sleep fixes its deadline when first polled, so take the start time before that.
-            let registered = Instant::now();
+            let registered = crate::worker_timers::now(&shared);
             assert!(
                 timer
                     .as_mut()
@@ -208,6 +213,9 @@ fn a_timer_left_on_a_worker_that_blocks_fires_for_its_new_waiter() {
             let scheduler = scheduler(workers);
             for timer in [sleep, reusable] {
                 // A waiter that never registered shows nothing, so repeat until one has; the watchdog bounds the repetition.
+                let _retry = test_support::retry(
+                    "repeating until a new waiter registers before the deadline",
+                );
                 let _ = (1..).find(|&attempt| fires_for_its_new_waiter(&scheduler, timer, attempt));
             }
             step(format!("shutting down {workers} workers"));
@@ -321,9 +329,13 @@ fn a_rescued_task_avoids_its_stuck_preferred_worker_while_others_are_saturated()
 #[test]
 fn rescue_wakes_a_task_preferring_an_idle_worker_without_losing_it() {
     // The rescuer is either the monitor or the idle worker's pre-park check, which schedules into its own queue and must retry rather than park. The monitor usually rescues first, so this test reaches the pre-park path only incidentally; `a_rescue_turns_an_empty_idle_search_into_a_retry` in `worker/tests.rs` checks the retry itself.
+    //
+    // The test runs on a paused clock, so that the timer falls due, and worker 0's stall passes the threshold, when the test advances the clock rather than after 51 ms of real time in each iteration.
     test_support::run(|| {
         for workers in [2, 4] {
             let scheduler = scheduler(workers);
+            let shared = &scheduler.tasks.shared;
+            *shared.paused.lock().unwrap() = Some(Instant::now());
             for iteration in 0..20 {
                 let before = rescued(&scheduler);
                 let waiter = wait_on(&scheduler, 1);
@@ -335,6 +347,9 @@ fn rescue_wakes_a_task_preferring_an_idle_worker_without_losing_it() {
                     waiter.waker,
                     &released,
                 );
+                *shared.paused.lock().unwrap().as_mut().unwrap() +=
+                    DELAY + Duration::from_nanos(crate::monitor::STALL);
+                shared.monitor.unpark();
                 // Whichever thread rescues, the task must run while worker 0 is held. If a pre-park rescuer lost it by parking, nothing else would wake that worker.
                 step(format!(
                     "waiting for the woken task while worker 0 is held ({workers} workers, iteration {iteration})"
@@ -347,6 +362,11 @@ fn rescue_wakes_a_task_preferring_an_idle_worker_without_losing_it() {
                 released.store(true, Ordering::Release);
                 step("joining the task that held worker 0");
                 block_on(blocker).unwrap();
+                // On the paused clock the monitor's timer pass never falls due by itself (`State::pass`, `timers_at`), and only it ends the mark of a worker that is not affine. Wake it for timers until a pass ends worker 0's mark, after worker 0's next turn, so that the next iteration can start tasks on worker 0.
+                wait_until("the monitor ends worker 0's mark", || {
+                    shared.monitor.unpark();
+                    shared.workers[0].stuck().is_none()
+                });
             }
             step(format!("shutting down {workers} workers"));
             block_on(scheduler.shutdown());
@@ -685,6 +705,9 @@ fn reentrant_and_panicking_wakers_do_not_stop_rescue() {
             rescued(&scheduler) > 0
         });
         // Rescue continues after the panic: the only worker is still held, so only the monitor can fire this sleep. A sleep that did not register shows nothing, so repeat until one has; the watchdog bounds the repetition.
+        let retry = test_support::retry(
+            "repeating until a later sleep registers while the only worker is held",
+        );
         let _ = (1..).find(|attempt| {
             let before = rescued(&scheduler);
             let start = Instant::now();
@@ -698,6 +721,7 @@ fn reentrant_and_panicking_wakers_do_not_stop_rescue() {
             });
             pending
         });
+        drop(retry);
         released.store(true, Ordering::Release);
         step("joining the task that held the only worker");
         block_on(blocker).unwrap();
