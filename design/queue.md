@@ -72,7 +72,7 @@ Taking values one at a time is the expensive part: on `local`, the queue costs 2
 
 ### Hand-off latency across workers
 
-The queue wakes a waiting receiver at once, but the receiving task runs only when its worker admits the wake. On Native, a send from another worker wakes the receiving task into the inbox of the worker it last ran on (`crates/native/src/worker.rs`, `schedule`), which that worker admits only at a batch boundary; the timer checks every 16 polls within a batch, since 0.10.1, admit it only while the monitor has marked the worker stuck. So a hand-off can wait up to a whole batch of the receiving worker's other tasks, however short the queue. The latency is not the queue's: it is shared with the timer and batch work being studied for 0.10.2, and a change there shortens it for every cross-worker wake, the queue's included.
+The queue wakes a waiting receiver at once, but the receiving task runs only when its worker admits the wake. On Native, a send from another worker wakes the receiving task into the inbox of the worker it last ran on (`crates/native/src/worker.rs`, `schedule`), which that worker admits, since 0.10.2, at a check every 4 task polls within a batch and at every batch boundary, ahead of its ready queue ([stall rescue](stall-rescue.md), checks within a batch). So a hand-off waits at most about 4 of the receiving worker's other task polls, while those are short; before, it could wait for a whole batch of them, however short the queue. The latency is not the queue's: the checks shorten it for every cross-worker wake, the queue's included.
 
 ### Not in this version
 
