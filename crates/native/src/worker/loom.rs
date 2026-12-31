@@ -499,16 +499,18 @@ fn sleep_until_finished(shared: &Shared) {
 
 // Checks the exit wake's fence, which the models with two workers cannot: their
 // swapped stores let a worker's idle fence acquire the waker's swap, so they
-// pass with `run_loop` calling `wake_all` instead. With the scheduler closed and
+// pass with the exit wake unfenced. With the scheduler closed and
 // one runnable outstanding, one thread retires it (`Shared::retire_runnable`,
 // which reads closure and wakes the workers unfenced) and leaves as a worker
 // does on finding the scheduler finished (`Shared::wake_all_fenced`), while the
 // worker goes to sleep (`sleep_until_finished`), real store and all. Without
 // the fence, the worker can read the count from before the retirement while the
 // leaving thread's swaps read its flag from before it stored it, and it sleeps
-// for good. It checks the code from those functions down; `run_loop`'s call of
-// `wake_all_fenced` is the leaving thread's own here, and the rest of either
-// worker's loop is left out.
+// for good. It checks the code from those functions down; the rest of either
+// worker's loop, `run_loop` with it, is left out. `run_loop` cannot leave out
+// the fence on its own: `Shared::wake_all` is private to `task_service`, so a
+// call of it there does not compile, removing the fence from `wake_all_fenced`
+// fails this model, and deleting the call fails the models with two workers.
 #[test]
 fn a_worker_leaving_wakes_one_that_read_the_count_from_before_its_last_retirement() {
     model(3, || {

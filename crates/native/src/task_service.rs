@@ -212,7 +212,8 @@ impl Shared {
         crate::sync::fence(Ordering::SeqCst);
         self.wake_all();
     }
-    pub(crate) fn wake_all(&self) {
+    // Private, so that a worker leaving its loop cannot wake the others without the fence (`wake_all_fenced`).
+    fn wake_all(&self) {
         for worker in &self.workers {
             worker.wake();
         }
