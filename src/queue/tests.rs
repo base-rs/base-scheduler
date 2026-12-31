@@ -656,6 +656,52 @@ fn a_wait_listed_after_one_that_rejoined_an_empty_list_waits_behind_it() {
 }
 
 #[test]
+fn a_woken_send_listing_again_goes_between_older_and_younger_waits() {
+    let (sender, mut receiver) = bounded_queue(2);
+    sender.try_send(0).unwrap();
+    sender.try_send(0).unwrap();
+    let first = Hooks::new();
+    let second = Hooks::new();
+    let third = Hooks::new();
+    let never = Cancellation::never();
+    let mut oldest = pin!(sender.send(1, &never));
+    let mut middle = pin!(sender.send(2, &never));
+    let mut youngest = pin!(sender.send(5, &never));
+    assert!(poll_send(oldest.as_mut(), &first.waker()).is_pending());
+    assert!(poll_send(middle.as_mut(), &second.waker()).is_pending());
+    assert!(poll_send(youngest.as_mut(), &third.waker()).is_pending());
+    // One drain wakes the two oldest, and two sends that had not waited take
+    // both slots.
+    assert_eq!(received(&mut receiver), [0, 0]);
+    assert_eq!((first.wakes(), second.wakes(), third.wakes()), (1, 1, 0));
+    sender.try_send(3).unwrap();
+    sender.try_send(4).unwrap();
+    // The oldest lists itself again at the front, and the middle one between
+    // it and the youngest.
+    assert!(poll_send(oldest.as_mut(), &first.waker()).is_pending());
+    assert!(poll_send(middle.as_mut(), &second.waker()).is_pending());
+    assert_eq!(receiver.try_receive(1, drop), 1);
+    assert_eq!((first.wakes(), second.wakes(), third.wakes()), (2, 1, 0));
+    assert_eq!(
+        poll_send(oldest.as_mut(), &first.waker()),
+        Poll::Ready(Ok(()))
+    );
+    assert_eq!(receiver.try_receive(1, drop), 1);
+    assert_eq!((first.wakes(), second.wakes(), third.wakes()), (2, 2, 0));
+    assert_eq!(
+        poll_send(middle.as_mut(), &second.waker()),
+        Poll::Ready(Ok(()))
+    );
+    assert_eq!(received(&mut receiver), [1, 2]);
+    assert_eq!(third.wakes(), 1);
+    assert_eq!(
+        poll_send(youngest.as_mut(), &third.waker()),
+        Poll::Ready(Ok(()))
+    );
+    assert_eq!(received(&mut receiver), [5]);
+}
+
+#[test]
 fn woken_sends_whose_room_is_taken_keep_their_order() {
     // The younger listing itself again first, and then the oldest.
     for younger_first in [true, false] {
