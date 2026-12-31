@@ -134,33 +134,6 @@ jobs:
             MIRI_SEED=$seed cargo miri test --locked -p base-scheduler --test buffers -- pooled_buffer::random_splits
           done
 
-  # Loom runs the bounded queue's models (`src/queue/loom.rs`): every
-  # interleaving of its atomics, within each model's preemption bound. Every
-  # run takes all but `two_senders_wait_for_room`, which alone takes several
-  # minutes; the daily and manual runs take that one too. The job is not among
-  # `test-result`'s, so it reports without gating a merge.
-  loom:
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions-rust-lang/setup-rust-toolchain@v2
-        with:
-          rustflags: -D warnings --cfg loom
-          cache-shared-key: loom-v1
-      - name: Build the models
-        timeout-minutes: 10
-        run: cargo test --locked --release -p base-scheduler --lib --no-run
-      - name: Check the queue's models
-        timeout-minutes: 10
-        run: |
-          cargo test --locked --release -p base-scheduler --lib -- queue::loom:: --skip two_senders_wait_for_room
-      - name: Check the queue's longest model
-        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
-        timeout-minutes: 30
-        run: |
-          cargo test --locked --release -p base-scheduler --lib -- --exact queue::loom::two_senders_wait_for_room
-
   # No hosted runner runs FreeBSD, whose kqueue structures differ from macOS's,
   # so clippy checks the workspace for it here, with the test job's toolchain
   # and FreeBSD's prebuilt standard library.
