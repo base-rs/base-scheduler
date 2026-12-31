@@ -104,6 +104,21 @@ pub(super) struct Control {
 unsafe impl<T: Send> Send for Shared<T> {}
 unsafe impl<T: Send> Sync for Shared<T> {}
 
+// What one try at claiming a position found.
+enum Claim<'a, T> {
+    // The position is this sender's, in this slot.
+    Won(&'a Slot<T>),
+    // Every slot holds a value or is claimed by a sender that has not yet
+    // published.
+    Full,
+    // Another sender claimed the position, before this try or during it.
+    Taken,
+}
+
+// A sender that finds its position taken spins `1 << step` times before its
+// next try, the step growing by one a try up to this.
+const SPIN_LIMIT: u32 = 6;
+
 impl<T> Shared<T> {
     pub(super) fn new(length_limit: usize) -> Arc<Self> {
         assert!(length_limit != 0, "a queue holds at least one value");
@@ -157,44 +172,93 @@ impl<T> Shared<T> {
 
     // Claim a slot and publish `value` in it, without waking the receiver, or
     // return it if every slot holds a value or is claimed by a sender that has
-    // not yet published.
+    // not yet published. The first try is inline; a sender that finds its
+    // position taken goes on in `push_contended`.
     #[inline]
     pub(super) fn push(&self, value: T) -> Result<(), T> {
-        let mut tail = self.tail.0.load(Ordering::Relaxed);
+        let tail = self.tail.0.load(Ordering::Relaxed);
+        match self.claim(tail) {
+            Claim::Won(slot) => {
+                Self::publish(slot, tail, value);
+                Ok(())
+            }
+            Claim::Full => Err(value),
+            Claim::Taken => self.push_contended(value),
+        }
+    }
+
+    // Go on claiming after another sender took the position first, backing
+    // off before each try, longer each time, as crossbeam's `Backoff::spin`
+    // does, so that senders contending for the tail take turns with its cache
+    // line rather than all losing it at once: see `design/queue.md`. It takes
+    // only the value, so that calling it keeps nothing else of `push`'s first
+    // try live.
+    //
+    // The spin is short enough to run inside a task's poll. It is bounded, at
+    // most `1 << SPIN_LIMIT` spin-loop hints a try, a few microseconds even
+    // where a hint takes over a hundred cycles. And it runs only after a try
+    // found its position taken by a sender that claimed it meanwhile, and so
+    // made progress, or after a spurious failure of the weak compare-and-swap,
+    // never while waiting for the receiver: a full queue returns at once.
+    #[cold]
+    #[inline(never)]
+    fn push_contended(&self, value: T) -> Result<(), T> {
+        let mut step = 0;
         loop {
-            let (slot, next) = self.at(tail);
-            #[cfg(test)]
-            race::at(race::Point::Stamp);
-            // Acquire: the receiver's move out of the slot happened before.
-            let stamp = slot.stamp.load(Ordering::Acquire);
-            if stamp == tail {
-                #[cfg(test)]
-                race::at(race::Point::Claim);
-                match self.tail.0.compare_exchange_weak(
-                    tail,
-                    next,
-                    Ordering::Relaxed,
-                    Ordering::Relaxed,
-                ) {
-                    Ok(_) => {
-                        // SAFETY: The claimed slot is free and this sender's
-                        // alone until it publishes the stamp.
-                        slot.value.with_mut(|cell| unsafe { (*cell).write(value) });
-                        slot.stamp.store(tail.wrapping_add(1), Ordering::Release);
-                        return Ok(());
-                    }
-                    Err(current) => tail = current,
+            for _ in 0..1u32 << step {
+                std::hint::spin_loop();
+            }
+            step = SPIN_LIMIT.min(step + 1);
+            let tail = self.tail.0.load(Ordering::Relaxed);
+            match self.claim(tail) {
+                Claim::Won(slot) => {
+                    Self::publish(slot, tail, value);
+                    return Ok(());
                 }
-            } else if (stamp.wrapping_sub(tail) as isize) < 0 {
-                // The slot is a lap behind: it holds the value of the position
-                // a length before, or that position's sender has claimed it and
-                // not yet published, which the receiver must take first.
-                return Err(value);
-            } else {
-                // Another sender claimed the position: look again.
-                tail = self.tail.0.load(Ordering::Relaxed);
+                Claim::Full => return Err(value),
+                Claim::Taken => {}
             }
         }
+    }
+
+    // One try at claiming the position `tail`.
+    #[inline(always)]
+    fn claim(&self, tail: usize) -> Claim<'_, T> {
+        let (slot, next) = self.at(tail);
+        #[cfg(test)]
+        race::at(race::Point::Stamp);
+        // Acquire: the receiver's move out of the slot happened before.
+        let stamp = slot.stamp.load(Ordering::Acquire);
+        if stamp == tail {
+            #[cfg(test)]
+            race::at(race::Point::Claim);
+            match self.tail.0.compare_exchange_weak(
+                tail,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => Claim::Won(slot),
+                Err(_) => Claim::Taken,
+            }
+        } else if (stamp.wrapping_sub(tail) as isize) < 0 {
+            // The slot is a lap behind: it holds the value of the position
+            // a length before, or that position's sender has claimed it and
+            // not yet published, which the receiver must take first.
+            Claim::Full
+        } else {
+            // Another sender claimed the position.
+            Claim::Taken
+        }
+    }
+
+    // Publish `value` in the slot claimed at position `tail`.
+    #[inline(always)]
+    fn publish(slot: &Slot<T>, tail: usize, value: T) {
+        // SAFETY: The claimed slot is free and this sender's alone until it
+        // publishes the stamp.
+        slot.value.with_mut(|cell| unsafe { (*cell).write(value) });
+        slot.stamp.store(tail.wrapping_add(1), Ordering::Release);
     }
 
     // After publishing: wake the receiver if it parked. The fence pairs with
