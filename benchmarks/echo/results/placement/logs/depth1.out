@@ -1,0 +1,9 @@
+run B1-all4 15:55:44 load 46.29
+run B1-all16 15:58:45 load 36.69
+run P1-all16 16:01:46 load 27.25
+run B1-spread16 16:04:46 load 28.83
+done 16:07:47
+exit 0
+run B1-all64 16:08:28 load 31.84
+run P1-all64 16:11:29 load 36.36
+done 16:14:30

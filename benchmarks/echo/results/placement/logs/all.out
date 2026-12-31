@@ -1,0 +1,36 @@
+run B-all4 12:11:55 load 5.16
+run P-all4 12:14:55 load 12.72
+run PR10-all4 12:17:56 load 20.63
+run PR100-all4 12:20:56 load 38.35
+run AxN-all4 12:23:57 load 22.14
+run B-pair 12:26:57 load 12.45
+run P-pair 12:29:58 load 14.14
+run PR10-pair 12:32:59 load 10.51
+run PR100-pair 12:35:59 load 14.18
+run AxN-pair 12:39:00 load 15.60
+run B-spread 12:42:00 load 6.21
+run P-spread 12:45:01 load 15.57
+run PR10-spread 12:48:01 load 19.28
+run PR100-spread 12:51:02 load 14.55
+run AxN-spread 12:54:02 load 22.97
+done 12:57:02
+run Q-1 12:57:02 load 12.25
+run B0-1 12:58:03 load 12.16
+run PQ-1 12:59:03 load 13.21
+run P0-1 13:00:05 load 25.94
+run PF10-1 13:01:07 load 21.22
+run PF1-1 13:02:07 load 18.07
+run Q-2 13:03:07 load 10.48
+run B0-2 13:04:08 load 10.77
+run PQ-2 13:05:08 load 10.50
+run P0-2 13:06:09 load 12.14
+run PF10-2 13:07:09 load 16.75
+run PF1-2 13:08:10 load 19.69
+run Q-3 13:09:10 load 28.11
+run B0-3 13:10:11 load 38.24
+run PQ-3 13:11:12 load 36.26
+run P0-3 13:12:13 load 36.19
+run PF10-3 13:13:14 load 29.13
+run PF1-3 13:14:14 load 33.94
+done 13:15:15
+all done 13:15:15
