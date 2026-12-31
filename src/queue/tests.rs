@@ -879,3 +879,34 @@ fn hooks_run_only_at_their_point() {
     );
     assert_eq!(values, [9]);
 }
+
+#[test]
+fn a_send_that_loses_twice_backs_off_and_takes_the_third_position() {
+    let (sender, mut receiver) = bounded_queue(4);
+    let (first, second) = (sender.clone(), sender.clone());
+    // Another sender claims the position at this one's first try, and
+    // another at its second, which the cold path makes.
+    race::on(Point::Stamp, move || {
+        first.try_send(1).unwrap();
+        race::on(Point::Stamp, move || second.try_send(2).unwrap());
+    });
+    sender.try_send(3).unwrap();
+    assert_eq!(received(&mut receiver), [1, 2, 3]);
+}
+
+#[test]
+fn a_contended_send_that_finds_the_queue_full_returns_its_value() {
+    let (sender, mut receiver) = bounded_queue(2);
+    let (first, second) = (sender.clone(), sender.clone());
+    // The two other sends fill the queue, the second during the cold path's
+    // retry, which then finds it full.
+    race::on(Point::Stamp, move || {
+        first.try_send(1).unwrap();
+        race::on(Point::Stamp, move || second.try_send(2).unwrap());
+    });
+    assert!(matches!(
+        sender.try_send(3),
+        Err(QueueTrySendError::Full(3))
+    ));
+    assert_eq!(received(&mut receiver), [1, 2]);
+}
