@@ -545,6 +545,8 @@ fn run_loop(
         work(&shared, local, driver);
     });
     CURRENT_WORKER.with(|current| current.take());
+    // The worker found the scheduler finished. Another may have read the count of outstanding runnables from before this worker's last retirement, as this one read closure from before it, and gone to sleep. Its wake comes from here, after this worker's retirements, so that it need not come from each retirement, on the run loop.
+    shared.wake_all_fenced();
 }
 
 // The worker loop, with this thread's worker context.

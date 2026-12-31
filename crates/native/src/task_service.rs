@@ -193,6 +193,13 @@ impl Shared {
             && self.remaining.load(Ordering::Acquire) == 0
             && !self.has_runnables()
     }
+    /// `wake_all` after a `SeqCst` fence, for a thread that has just closed the scheduler or a worker that is leaving because it found it finished: the fence pairs with the one each worker issues after storing its sleeping flag, so either that worker's recheck observes what this thread wrote before it, or this thread's swap observes the flag and unparks it (`design/worker-progress.md`, shutdown).
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn wake_all_fenced(&self) {
+        std::sync::atomic::fence(Ordering::SeqCst);
+        self.wake_all();
+    }
     pub(crate) fn wake_all(&self) {
         for worker in &self.workers {
             worker.wake();
@@ -448,7 +455,8 @@ impl TaskService {
             let _admission = self.shared.admission.lock().unwrap();
             self.shared.closed.store(true, Ordering::Release);
         }
-        self.shared.wake_all();
+        // Without the fence, a worker going to sleep could miss closure, as this thread's swap missed its flag.
+        self.shared.wake_all_fenced();
     }
     pub(crate) async fn drain(&self) {
         self.wait(true).await;
