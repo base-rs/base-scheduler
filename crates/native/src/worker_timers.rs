@@ -41,7 +41,7 @@ pub(crate) fn buffer() -> Vec<Waker> {
 }
 
 // Clock nanoseconds since the scheduler's epoch. Earlier instants are already due; distant ones clamp below `NO_DEADLINE`.
-fn nanos(worker: &WorkerState, instant: Instant) -> u64 {
+pub(crate) fn nanos(worker: &WorkerState, instant: Instant) -> u64 {
     instant
         .saturating_duration_since(worker.timers.epoch)
         .as_nanos()
@@ -236,27 +236,181 @@ pub(crate) fn expire(
     expire_queue(shared, owner, expired, rescue)
 }
 
-/// Whether worker `worker`'s published deadline may have passed, or its queue has closed, for its owner's checks within a batch. It compares instants: `cache` holds the instant of the deadline last compared, so a check while the deadline is unchanged costs a clock read and a comparison, without `nanos`'s arithmetic. `expire` decides precisely.
-#[inline]
-pub(crate) fn may_be_due(
-    shared: &Shared,
-    worker: &WorkerState,
-    cache: &std::cell::Cell<(u64, Option<Instant>)>,
-) -> bool {
+/// The longest interval before a deadline that a check converts into counter ticks (`may_be_due`), 10 ms: a check after
+/// it reads the clock again, so that an error in a measured rate moves a hint by at most that fraction of it.
+#[cfg(any(
+    all(target_arch = "x86_64", target_os = "linux", not(miri)),
+    all(
+        target_arch = "aarch64",
+        any(target_os = "linux", target_os = "android", target_os = "macos"),
+        not(miri)
+    )
+))]
+const HINT: u64 = 10_000_000;
+
+/// The fraction of a counter's rate at which a check converts time into ticks (`read_clock`), so that a hint ends early
+/// rather than late: 0.1% below the rate. That exceeds a measured rate's usual error (`counter::Calibration`: about 1e-4;
+/// in the worst case, with every pair's window at its widest, it exceeds the margin below about 1.8 GHz) and the kernel's frequency discipline of the clock against a counter, at most 500 ppm. On a 10 ms hint, 10 µs
+/// early. A faster slew, as chrony applies through the tick to correct a large offset (by default up to 83,333 ppm), can
+/// make a hint end late by up to its rate of `HINT`, about 0.8 ms; the clock still decides, so no timer fires early or
+/// is lost.
+#[cfg(any(
+    all(target_arch = "x86_64", target_os = "linux", not(miri)),
+    all(
+        target_arch = "aarch64",
+        any(target_os = "linux", target_os = "android", target_os = "macos"),
+        not(miri)
+    )
+))]
+const EARLY: f64 = 1.0 - 1e-3;
+
+/// What a worker's checks within a batch remember between them: what they read (`counter::Source`), the published
+/// deadline that the last one compared, and for the clock that deadline's instant, or for a counter the tick from which
+/// a check reads the clock again.
+pub(crate) struct Check {
+    source: crate::counter::Source,
+    deadline: std::cell::Cell<u64>,
+    // None for a deadline beyond `Instant`'s range, which never falls due; on the platforms std supports, 2^64
+    // nanoseconds after the epoch are within it.
+    at: std::cell::Cell<Option<Instant>>,
+    #[cfg(any(
+        all(target_arch = "x86_64", target_os = "linux", not(miri)),
+        all(
+            target_arch = "aarch64",
+            any(target_os = "linux", target_os = "android", target_os = "macos"),
+            not(miri)
+        )
+    ))]
+    tick: std::cell::Cell<u64>,
+}
+
+impl Check {
+    pub(crate) fn new(source: crate::counter::Source) -> Self {
+        Self {
+            source,
+            deadline: std::cell::Cell::new(NO_DEADLINE),
+            at: std::cell::Cell::new(None),
+            #[cfg(any(
+                all(target_arch = "x86_64", target_os = "linux", not(miri)),
+                all(
+                    target_arch = "aarch64",
+                    any(target_os = "linux", target_os = "android", target_os = "macos"),
+                    not(miri)
+                )
+            ))]
+            tick: std::cell::Cell::new(0),
+        }
+    }
+
+    /// At a batch's start: its first check reads the clock.
+    #[inline(always)]
+    pub(crate) fn renew(&self) {
+        #[cfg(any(
+            all(target_arch = "x86_64", target_os = "linux", not(miri)),
+            all(
+                target_arch = "aarch64",
+                any(target_os = "linux", target_os = "android", target_os = "macos"),
+                not(miri)
+            )
+        ))]
+        self.tick.set(0);
+    }
+}
+
+/// Whether worker `worker`'s published deadline may have passed, or its queue has closed, for its owner's checks within a
+/// batch. On the clock, every check reads it and compares instants. On a counter, while the published deadline is the
+/// one that the last check compared, a check reads the counter and compares ticks; otherwise, at a batch's first check,
+/// and once the ticks reach the hint, it reads the clock (`read_clock`). `expire` decides precisely.
+#[inline(always)]
+pub(crate) fn may_be_due(shared: &Shared, worker: &WorkerState, check: &Check) -> bool {
     let deadline = worker.timers.deadline.load(Ordering::Relaxed);
     if deadline == NO_DEADLINE {
         return worker.timers.closed.load(Ordering::Relaxed);
     }
-    let (cached, mut at) = cache.get();
-    if cached != deadline {
-        // A deadline beyond `Instant`'s range, `None`, never falls due; on the platforms std supports, 2^64 nanoseconds after the epoch are within it.
-        at = worker
-            .timers
-            .epoch
-            .checked_add(std::time::Duration::from_nanos(deadline));
-        cache.set((deadline, at));
+    match check.source {
+        crate::counter::Source::Clock => clock_may_be_due(shared, worker, check, deadline),
+        #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
+        crate::counter::Source::Tsc => {
+            counter_may_be_due(shared, worker, check, deadline, crate::counter::Tsc)
+        }
+        #[cfg(all(
+            target_arch = "aarch64",
+            any(target_os = "linux", target_os = "android", target_os = "macos"),
+            not(miri)
+        ))]
+        crate::counter::Source::Cntvct => {
+            counter_may_be_due(shared, worker, check, deadline, crate::counter::Cntvct)
+        }
     }
-    at.is_some_and(|at| now(shared) >= at)
+}
+
+// Whether `deadline` has passed by the clock, comparing instants, so that a check while the deadline is unchanged costs a
+// clock read and a comparison, without `nanos`'s arithmetic.
+#[inline(always)]
+fn clock_may_be_due(shared: &Shared, worker: &WorkerState, check: &Check, deadline: u64) -> bool {
+    if deadline != check.deadline.get() {
+        check.deadline.set(deadline);
+        check.at.set(
+            worker
+                .timers
+                .epoch
+                .checked_add(std::time::Duration::from_nanos(deadline)),
+        );
+    }
+    check.at.get().is_some_and(|at| now(shared) >= at)
+}
+
+#[cfg(any(
+    all(target_arch = "x86_64", target_os = "linux", not(miri)),
+    all(
+        target_arch = "aarch64",
+        any(target_os = "linux", target_os = "android", target_os = "macos"),
+        not(miri)
+    )
+))]
+#[inline(always)]
+fn counter_may_be_due<C: crate::counter::Counter>(
+    shared: &Shared,
+    worker: &WorkerState,
+    check: &Check,
+    deadline: u64,
+    counter: C,
+) -> bool {
+    let ticks = counter.read();
+    if deadline == check.deadline.get() && ticks < check.tick.get() {
+        return false;
+    }
+    read_clock(shared, worker, check, deadline, counter, ticks)
+}
+
+// Whether `deadline` has passed by the clock, read after the counter's `ticks`, and the hint for the checks after: the
+// counter's tick when the time left before it, at most `HINT`, will have passed since `ticks`, at a rate a little below
+// the counter's (`EARLY`); or, while the scheduler is
+// still measuring the rate, `ticks`, so that the next check reads the clock too.
+#[cfg(any(
+    all(target_arch = "x86_64", target_os = "linux", not(miri)),
+    all(
+        target_arch = "aarch64",
+        any(target_os = "linux", target_os = "android", target_os = "macos"),
+        not(miri)
+    )
+))]
+#[inline(never)]
+fn read_clock<C: crate::counter::Counter>(
+    shared: &Shared,
+    worker: &WorkerState,
+    check: &Check,
+    deadline: u64,
+    counter: C,
+    ticks: u64,
+) -> bool {
+    let (nanos, rate) = counter.pair(shared, worker, ticks);
+    let ahead = deadline.saturating_sub(nanos).min(HINT);
+    check.deadline.set(deadline);
+    check
+        .tick
+        .set(ticks.saturating_add((ahead as f64 * rate * EARLY) as u64));
+    deadline <= nanos
 }
 
 /// Whether a pass of `expire` would find no deadline published and the queue open, and so return at once.

@@ -4,6 +4,7 @@
 #![doc = include_str!("../readme.md")]
 #![deny(unsafe_op_in_unsafe_fn)]
 
+mod counter;
 mod monitor;
 mod native_executor_options;
 #[cfg(feature = "readiness")]

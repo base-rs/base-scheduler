@@ -253,7 +253,7 @@ Dropping an ordinary clock wait releases its registration. Reusable timer waits 
 
 ## Bounded queues
 
-[`bounded_queue(length_limit)`](https://github.com/base-rs/base-scheduler/blob/main/src/queue.rs) returns a `QueueSender<T>` and a `QueueReceiver<T>`, which carry values from any number of tasks to one, on any threads, holding at most `length_limit` of them. It allocates the ring once; sending, receiving, waiting and waking allocate nothing, and a value moves through without its payload being copied. It panics on a length of zero, or one too large to number the ring's positions. The [design](../design/queue.md) records the protocol and its measurements.
+[`bounded_queue(length_limit)`](https://github.com/base-rs/base-scheduler/blob/main/src/queue.rs) returns a `QueueSender<T>` and a `QueueReceiver<T>`, which carry values from any number of tasks to one, on any threads, holding at most `length_limit` of them. It allocates the ring once; sending, receiving, waiting and waking allocate nothing, and a value moves through without its payload being copied. It panics on a length of zero, or one above `QUEUE_LENGTH_LIMIT`, which a caller taking a length limit of its own can check where the limit is given. The [design](../design/queue.md) records the protocol and its measurements.
 
 | Method | Arguments → result | Semantics |
 | --- | --- | --- |
@@ -271,7 +271,7 @@ Dropping an ordinary clock wait releases its registration. Reusable timer waits 
 
 The [cooperative budget](#cooperative-budget) is spent asymmetrically: a receive spends one unit per batch, however many values it takes, and a send one per value, only when it finds room at once. A send that waits gives its unit back, and once woken and queued spends none; the `try_` forms spend nothing.
 
-A hand-off across workers waits for the receiver's worker to admit its wake. On Native, a send from another worker wakes the receiving task into the inbox of the worker it last ran on, which that worker admits only at a batch boundary; the timer checks within a batch admit it only while the monitor has marked the worker stuck. So a hand-off can wait up to a whole batch of the receiving worker's other tasks. This latency is shared with the timer and batch work being studied for 0.10.2.
+A hand-off across workers waits for the receiver's worker to admit its wake. On Native, a send from another worker wakes the receiving task into the inbox of the worker it last ran on, which that worker admits at a check every 4 task polls within a batch and at every batch boundary, ahead of its ready queue. So a hand-off waits at most about 4 of the receiving worker's other task polls, while those are short.
 
 ## Cooperative budget
 

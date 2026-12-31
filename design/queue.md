@@ -28,7 +28,7 @@ sender.try_send(chunk)?;                           // Full(chunk) or Closed(chun
 let count = receiver.receive(16, |chunk| list.push(chunk), &cancellation).await?; // 0: ended
 ```
 
-- `bounded_queue(length_limit)` allocates the ring and returns the two halves. It panics on a length of zero, or one too large to number the ring's positions.
+- `bounded_queue(length_limit)` allocates the ring and returns the two halves. It panics on a length of zero, or one above `QUEUE_LENGTH_LIMIT`, `usize::MAX >> 2`. That is the longest ring whose lap is at most a quarter of the positions, so that a sender tells a slot a lap ahead from one a lap behind by the sign of their difference. A caller taking a length limit of its own can check it against the constant where the limit is given.
 - `QueueSender`: `try_send`, `send(value, &Cancellation)`, `is_closed`, and `closed()`, which waits for the receiver to go.
 - `QueueReceiver`: `try_receive(count_limit, into)`, `poll_receive(context, count_limit, into)` for hand-written futures, `receive(count_limit, into, &Cancellation)`, `ready_values()`, which lends the values a batch would take, so that a caller can promise exactly what its next read returns, and `is_closed`.
 - `QueueTrySendError<T>` is `Full(T)` or `Closed(T)`, and `QueueSendError<T>` is `Closed(T)` or `Cancelled(T)`. Each has `into_inner`, and formats without `T: Debug`.
@@ -74,7 +74,7 @@ Taking values one at a time is the expensive part: on `local`, the queue costs 2
 
 ### Hand-off latency across workers
 
-The queue wakes a waiting receiver at once, but the receiving task runs only when its worker admits the wake. On Native, a send from another worker wakes the receiving task into the inbox of the worker it last ran on (`crates/native/src/worker.rs`, `schedule`), which that worker admits only at a batch boundary; the timer checks every 16 polls within a batch, since 0.10.1, admit it only while the monitor has marked the worker stuck. So a hand-off can wait up to a whole batch of the receiving worker's other tasks, however short the queue. The latency is not the queue's: it is shared with the timer and batch work being studied for 0.10.2, and a change there shortens it for every cross-worker wake, the queue's included.
+The queue wakes a waiting receiver at once, but the receiving task runs only when its worker admits the wake. On Native, a send from another worker wakes the receiving task into the inbox of the worker it last ran on (`crates/native/src/worker.rs`, `schedule`), which that worker admits, since 0.10.2, at a check every 4 task polls within a batch and at every batch boundary, ahead of its ready queue ([stall rescue](stall-rescue.md), checks within a batch). So a hand-off waits at most about 4 of the receiving worker's other task polls, while those are short; before, it could wait for a whole batch of them, however short the queue. The latency is not the queue's: the checks shorten it for every cross-worker wake, the queue's included.
 
 ### Not in this version
 
@@ -84,7 +84,7 @@ The queue wakes a waiting receiver at once, but the receiving task runs only whe
 
 ## Scope
 
-- `base-scheduler`: `bounded_queue`, `QueueSender`, `QueueReceiver`, `QueueTrySendError` and `QueueSendError`, in `src/queue/`.
+- `base-scheduler`: `bounded_queue`, `QUEUE_LENGTH_LIMIT`, `QueueSender`, `QueueReceiver`, `QueueTrySendError` and `QueueSendError`, in `src/queue/`.
 - `benchmarks/queue`, comparing the queue with Tokio's, kanal's and crossbeam's bounded channels.
 - base-http's bodies and WebSocket senders across workers are to use the queue after a release, and are out of this change.
 
