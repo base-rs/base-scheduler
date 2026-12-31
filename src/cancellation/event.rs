@@ -68,10 +68,11 @@ struct Node {
     // the lock never drops a waker of the executor's.
     waker: Option<Waker>,
     // Set by the notification that took the node off the list, with Release,
-    // once it has unlinked the node and taken its waker, so that an owner that
-    // reads `true` with Acquire sees both done without relying on the lock it
-    // then takes. The owner reads it without the lock in `poll`, which says
-    // why reading `false` there is enough to return.
+    // once it has taken the node's waker, and read with Acquire, so that an
+    // owner that reads `true` sees the waker taken even before it takes the
+    // lock. Nothing relies on that yet: the owner takes the lock before it
+    // touches the node. `poll` says why reading `false` is enough, whatever
+    // the orderings.
     notified: AtomicBool,
     // Whether the node is listed, or was taken off by a notification its owner
     // has not yet seen.
@@ -285,17 +286,24 @@ impl<F: Fn() -> bool> Future for Wait<'_, F> {
         // SAFETY: Only the owner reaches `linked`, through the pin.
         if unsafe { (*node).linked } {
             // Not yet notified, and polled through the waker it registered:
-            // return without the lock. This reads `registered`, which only the
-            // owner writes, and `notified`, and nothing else of the node.
-            // Reading `false` is enough, whatever the orderings: a notification
-            // stores `true` before it wakes the waker it took, which is the one
-            // registered. Either that wake does not happen before this poll,
-            // and the executor polls the wait again after it, or it does,
-            // through the executor that scheduled this poll, and then so does
-            // the store, which this read must then see. A waker that reuses the
-            // registered one's identity can exist only once that one is
-            // dropped, which, while the node holds it, only its wake does, so
-            // the same holds. Reading `true` takes the lock below.
+            // return without the lock. Besides `linked`, this reads
+            // `registered`, which only the owner writes, and `notified`, and
+            // nothing else of the node. Reading `false` is enough, whatever the
+            // orderings. The notification that takes this registration takes
+            // the waker registered, since `registered` changes with the waker,
+            // under the lock, only before a notification, and it stores `true`
+            // before it wakes that waker. The owner's own `false`, stored when
+            // it linked, comes before that store, and its next comes after this
+            // poll. As the `Waker` contract requires, a wake is followed by a
+            // poll that it happens before, by whatever route, and polls of one
+            // future happen one after another. If that poll were this one or an
+            // earlier one, the store would happen before this read, which would
+            // then see `true`, so the poll comes later. A waker equal to the
+            // registered one wakes the same task, as `will_wake` promises. One
+            // that reuses its identity after it is freed, such as a new task's
+            // at the same address, exists only once the registered one is
+            // dropped, which, once registered, only the notification's wake
+            // does, so the same holds. Reading `true` takes the lock below.
             // SAFETY: As for `linked`; the node is alive while pinned.
             unsafe {
                 if (*node).registered == identity(context.waker())

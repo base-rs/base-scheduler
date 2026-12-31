@@ -27,6 +27,8 @@ A `Cancellation` grows from one pointer to two.
 
 Plain waits are nodes in their signal's own list of waiters, held in the wait's future, so they allocate nothing. Until 2026-12-27 they were `event_listener` listeners, also held in the future, which the list replaced so that a signal wakes its waits after releasing its lock ([graceful cancellation](graceful-cancellation.md#escalation)); replacing the listener with a registry, as measured below, had saved nothing. A watch registers with its signal's node once, when `watch()` is called, in slots the node reuses as watches are dropped. Cancelling sets the flag, then takes each watch's wakers under its lock and wakes them. A wait registers before it checks the flag, preserving a racing cancellation: either cancelling finds its waker, or it observes the flag.
 
+Since 2026-12-31 a plain wait polled again through the waker it registered, and not yet notified, returns without its list's lock: it reads a flag the notification sets once it has taken the wait's waker, and a notification it does not see yet wakes that waker. A wait polled through another waker takes the lock, as before. Each wait grows by 16 bytes, the registered waker's identity, from 40 to 56 for its node. Under callgrind an HTTP/1 client request at concurrency 64 took 11 of its signals' list locks rather than 19 and 3–8% fewer instructions, and a server's HTTP/2 requests, which #199 had left few re-polls, changed within noise.
+
 ### Compact paths
 
 Where a backend or library gives `never` a compact path and measurement shows the general path costs a watched wait, a watched cancellation takes the compact path too, checking the watch only when the operation would wait:
