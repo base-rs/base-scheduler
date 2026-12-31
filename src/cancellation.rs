@@ -532,6 +532,8 @@ impl Cancellation {
     ///
     /// A signal is kept only once no clone, watch or child of it is left, and it is not itself watched. It keeps its place among its parent's children, so its parent's cancellation and stop requests still reach it, and stays deferred if it is a [deferred child](Self::deferred_child); a signal made by [`new`](Self::new) is kept as a new one. [`never`](Self::never) is never kept, since a child of it is cancellable.
     ///
+    /// A driver that hands out many children of one parent can keep its finished ones in a [`CancellationPool`](crate::CancellationPool), which renews the oldest for each new job.
+    ///
     /// ```
     /// use base_scheduler::Cancellation;
     ///
@@ -565,6 +567,44 @@ impl Cancellation {
         // kept signal as it would a new child, through its parent's children.
         std::sync::atomic::fence(Ordering::Acquire);
         node.is_active()
+    }
+
+    // For the pool's tests: the node this signal holds, to tell signals apart, and
+    // the number of children registered with it.
+    #[cfg(test)]
+    pub(crate) fn node_address(&self) -> *const () {
+        self.node
+            .as_ref()
+            .map_or(std::ptr::null(), |node| Arc::as_ptr(node).cast())
+    }
+    #[cfg(test)]
+    pub(crate) fn registered_child_count(&self) -> usize {
+        self.node.as_ref().map_or(0, |node| {
+            let children = node.children.lock().unwrap_or_else(PoisonError::into_inner);
+            children.slots.iter().flatten().count()
+        })
+    }
+
+    // What `CancellationPool::recycle` makes of a signal given back to a pool of
+    // `parent`'s children: a spare to keep, a finished signal to drop, or one that
+    // is not a plain, unwatched child of `parent`. A pool must keep none of those:
+    // `renew` would hand out another parent's child or a deferred child as
+    // `parent`'s, and could never renew a watched value or `never`.
+    pub(crate) fn recycled_for(&self, parent: &Self) -> Recycled {
+        let Some(node) = &self.node else {
+            return Recycled::Foreign;
+        };
+        // A child of `never` is an independent signal, with no parent.
+        let address =
+            |node: &Option<Arc<Node>>| node.as_ref().map_or(std::ptr::null(), Arc::as_ptr);
+        let child_of_parent = address(&node.parent) == address(&parent.node);
+        if !child_of_parent || node.deferred || self.watch.is_some() {
+            Recycled::Foreign
+        } else if node.is_active() {
+            Recycled::Spare
+        } else {
+            Recycled::Finished
+        }
     }
 
     /// The same signal, watched: every wait on the returned value shares one
@@ -931,6 +971,17 @@ impl Watch {
             .into_iter()
             .chain(others.into_iter().map(|(_, waker)| waker))
     }
+}
+
+// See `Cancellation::recycled_for`.
+pub(crate) enum Recycled {
+    // An active, plain, unwatched child of the pool's parent.
+    Spare,
+    // Such a child, cancelled or stopping, which can never be renewed.
+    Finished,
+    // Another parent's child or a deferred child, which `renew` would hand out as
+    // the parent's, or a watched value or `never`, which it could never renew.
+    Foreign,
 }
 
 impl Default for Cancellation {

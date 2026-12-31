@@ -128,6 +128,7 @@ jobs:
           cargo miri test --locked -p base-scheduler --test cancellation -- cancellation_wakes::
           cargo miri test --locked -p base-scheduler --test cancellation -- timeouts::
           cargo miri test --locked -p base-scheduler --lib -- cancellation::
+          cargo miri test --locked -p base-scheduler --lib -- cancellation_pool::
           cargo miri test --locked -p base-scheduler --lib -- queue::
           cargo miri test --locked -p base-scheduler --test queue
           for seed in 2 3; do
