@@ -40,6 +40,18 @@ Prepare a release with `cargo bake cargo:release:patch` (or `minor`, `major`, or
 
 See [releases.md](releases.md) for the full release history.
 
+### v0.10.2
+
+- Let a listed cancellation wait, polled again through the waker it registered and not yet notified, return `Pending` without taking its event's lock. ([#244](https://github.com/base-rs/base-scheduler/pull/244))
+- Add `Cancellation::renew`, which keeps a child for new work once nothing else holds it, taking no lock and allocating nothing where a new child takes three locks and an allocation. ([#237](https://github.com/base-rs/base-scheduler/pull/237))
+- Fail a Native test when it makes no progress for 15 s rather than when it runs 15 s, so that a loaded host does not fail a test still making progress, and run two timer tests on the paused clock, one of which never ran the wake it tests. ([#248](https://github.com/base-rs/base-scheduler/pull/248))
+- Native's workers no longer sleep through shutdown when closure or a retirement races a worker going to sleep. ([#241](https://github.com/base-rs/base-scheduler/pull/241))
+- Recommend work stealing for long-lived connections across Native's workers, and record the placement measurements behind it. ([#243](https://github.com/base-rs/base-scheduler/pull/243))
+- Export the queue's length limit as `QUEUE_LENGTH_LIMIT`, so that a caller taking a length limit of its own can check it where it is given. ([#242](https://github.com/base-rs/base-scheduler/pull/242))
+- Check a busy Native worker every 4 task polls within a batch, on the CPU's counter where it is trusted, and run due timers' tasks and wakes from other threads next, so that both wait for at most 4 polls rather than 16 or a batch. ([#239](https://github.com/base-rs/base-scheduler/pull/239))
+- Back off after losing a claim to another sender, so that senders contending for the queue's tail take turns with it. ([#240](https://github.com/base-rs/base-scheduler/pull/240))
+- Add a bounded queue that carries values from any number of senders to one receiver on any threads. ([#236](https://github.com/base-rs/base-scheduler/pull/236))
+
 ### v0.10.1
 
 - Check a busy Native worker's timers every 16 task polls within a batch, and poll the tasks they wake first, so that a sleep beside many ready tasks wakes within 16 polls of its deadline rather than a batch later. ([#234](https://github.com/base-rs/base-scheduler/pull/234))
@@ -81,19 +93,6 @@ See [releases.md](releases.md) for the full release history.
 - Send and receive many datagrams per system call through packet batch readers and writers, with UDP segmentation and opt-in receive coalescing on Linux. ([#212](https://github.com/base-rs/base-scheduler/pull/212))
 - Wait for a process on the blocking pool when a seccomp filter refuses `pidfd_open`, whatever error it refuses with. ([#211](https://github.com/base-rs/base-scheduler/pull/211))
 - Say in base-scheduler-native's documentation which system calls a seccomp filter must allow on Linux, and what refusing each costs. ([#210](https://github.com/base-rs/base-scheduler/pull/210))
-
-### v0.9.2
-
-- Send 64 KiB through the default send buffer in the Tokio admission recheck test, so that it no longer waits on delayed acknowledgements. ([#208](https://github.com/base-rs/base-scheduler/pull/208))
-- Say in the design and context documents that the worker's timer pass, driver turn and heartbeat are in `work`, where #193 moved them. ([#207](https://github.com/base-rs/base-scheduler/pull/207))
-- Keep a readiness direction's first waiter in a slot which needs no lock, and take its waker out when it wakes. ([#205](https://github.com/base-rs/base-scheduler/pull/205))
-- Hold a timeout's operation once and poll it in place. ([#204](https://github.com/base-rs/base-scheduler/pull/204))
-- Publish readiness with one read-modify-write. ([#203](https://github.com/base-rs/base-scheduler/pull/203))
-- Update base-project to 0.2.0 and bake-cargo to 0.16.0. ([#201](https://github.com/base-rs/base-scheduler/pull/201))
-- Pass a timed epoll wait's deadline to `epoll_pwait2`, falling back to `epoll_pwait` rounded up to whole milliseconds, drop the readiness driver's timerfd, and give Native's Linux worker threads 1 ns of timer slack. ([#202](https://github.com/base-rs/base-scheduler/pull/202))
-- Update base-project to 0.1.20, bake-test to 0.4.3 and bake to 0.30.1. ([#199](https://github.com/base-rs/base-scheduler/pull/199))
-- Publish each release when its pull request merges, using Bake Cargo 0.15.0. ([#198](https://github.com/base-rs/base-scheduler/pull/198))
-- Have Native's stall monitor watch affine workers while any is awake, so that idle workers no longer wake to watch the tasks they keep. ([#196](https://github.com/base-rs/base-scheduler/pull/196))
 
 <!-- bake-readme:releases:end -->
 

@@ -1,5 +1,17 @@
 # Releases
 
+## v0.10.2
+
+- Let a listed cancellation wait, polled again through the waker it registered and not yet notified, return `Pending` without taking its event's lock. ([#244](https://github.com/base-rs/base-scheduler/pull/244))
+- Add `Cancellation::renew`, which keeps a child for new work once nothing else holds it, taking no lock and allocating nothing where a new child takes three locks and an allocation. ([#237](https://github.com/base-rs/base-scheduler/pull/237))
+- Fail a Native test when it makes no progress for 15 s rather than when it runs 15 s, so that a loaded host does not fail a test still making progress, and run two timer tests on the paused clock, one of which never ran the wake it tests. ([#248](https://github.com/base-rs/base-scheduler/pull/248))
+- Native's workers no longer sleep through shutdown when closure or a retirement races a worker going to sleep. ([#241](https://github.com/base-rs/base-scheduler/pull/241))
+- Recommend work stealing for long-lived connections across Native's workers, and record the placement measurements behind it. ([#243](https://github.com/base-rs/base-scheduler/pull/243))
+- Export the queue's length limit as `QUEUE_LENGTH_LIMIT`, so that a caller taking a length limit of its own can check it where it is given. ([#242](https://github.com/base-rs/base-scheduler/pull/242))
+- Check a busy Native worker every 4 task polls within a batch, on the CPU's counter where it is trusted, and run due timers' tasks and wakes from other threads next, so that both wait for at most 4 polls rather than 16 or a batch. ([#239](https://github.com/base-rs/base-scheduler/pull/239))
+- Back off after losing a claim to another sender, so that senders contending for the queue's tail take turns with it. ([#240](https://github.com/base-rs/base-scheduler/pull/240))
+- Add a bounded queue that carries values from any number of senders to one receiver on any threads. ([#236](https://github.com/base-rs/base-scheduler/pull/236))
+
 ## v0.10.1
 
 - Check a busy Native worker's timers every 16 task polls within a batch, and poll the tasks they wake first, so that a sleep beside many ready tasks wakes within 16 polls of its deadline rather than a batch later. ([#234](https://github.com/base-rs/base-scheduler/pull/234))
