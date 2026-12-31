@@ -15,7 +15,7 @@ use std::{
     io,
     sync::{
         Arc, Mutex, Weak,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicUsize, Ordering},
     },
 };
 
@@ -84,11 +84,11 @@ pub(crate) struct Shared {
     pub(crate) paused: Mutex<Option<std::time::Instant>>,
     workers_remaining: AtomicUsize,
     pub(crate) workers: Vec<WorkerState>,
-    closed: AtomicBool,
+    closed: crate::sync::AtomicBool,
     // Task-future ownership can retire before its final runnable returns. Shutdown waits for both.
-    remaining: AtomicUsize,
+    remaining: crate::sync::AtomicUsize,
     // Written on every task schedule, by whichever thread wakes the task, and on every runnable retirement, which then reads `closed`. Unpadded, it usually shared a cache line with `closed`, depending on where the allocation started, so that traffic made each retirement's read miss. Padding keeps it off their lines; the remaining fields still share lines with the less frequent spawn and park writes.
-    outstanding: CachePadded<AtomicUsize>,
+    outstanding: CachePadded<crate::sync::AtomicUsize>,
     changed: Event,
 }
 pub(crate) struct TaskService {
@@ -165,9 +165,9 @@ impl Shared {
                     )
                 })
                 .collect(),
-            closed: AtomicBool::new(false),
-            remaining: AtomicUsize::new(0),
-            outstanding: CachePadded(AtomicUsize::new(0)),
+            closed: crate::sync::AtomicBool::new(false),
+            remaining: crate::sync::AtomicUsize::new(0),
+            outstanding: CachePadded(crate::sync::AtomicUsize::new(0)),
             changed: Event::new(),
         }
     }
@@ -197,7 +197,7 @@ impl Shared {
     #[cold]
     #[inline(never)]
     pub(crate) fn wake_all_fenced(&self) {
-        std::sync::atomic::fence(Ordering::SeqCst);
+        crate::sync::fence(Ordering::SeqCst);
         self.wake_all();
     }
     pub(crate) fn wake_all(&self) {
@@ -212,7 +212,7 @@ impl Shared {
         self
     }
     pub(crate) fn wake_idle(&self, preferred: usize) {
-        std::sync::atomic::fence(Ordering::SeqCst);
+        crate::sync::fence(Ordering::SeqCst);
         self.wake_sleeping(preferred);
     }
     /// `wake_idle` for a caller that has issued its fence: each worker's flag, as `wake_if_sleeping` needs it after the fence, the preferred one's first, then the others' from the one after it, so that wakers that miss it do not all wake, and write the flag of, the same worker.
@@ -486,5 +486,5 @@ impl Drop for TaskService {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(loom)))]
 mod tests;

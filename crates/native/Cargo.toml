@@ -34,6 +34,14 @@ futures-lite = "2.6.1"
 tempfile = "3"
 allocation-counter = "0.8.1"
 
+# The models in `src/worker/loom.rs`, run with `RUSTFLAGS="--cfg loom"`. Event-listener's primitives become loom's there, as `--cfg loom` requires of it.
+[target.'cfg(loom)'.dev-dependencies]
+loom = { version = "0.7.2", features = ["futures"] }
+event-listener = { version = "5.4.2", features = ["loom"] }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)'] }
+
 [target.'cfg(windows)'.dev-dependencies]
 windows-sys = { version = "0.61", features = ["Win32_System_Memory"] }
 

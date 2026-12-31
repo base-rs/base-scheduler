@@ -157,7 +157,7 @@ impl<T> QueueReceiver<T> {
                 // Another task's, as after the receiver moved: wake this one,
                 // and look again when polled, which spins until that sender is
                 // done, so loom must let it run.
-                #[cfg(loom)]
+                #[cfg(all(test, loom))]
                 loom::thread::yield_now();
                 context.waker().wake_by_ref();
                 return Poll::Pending;

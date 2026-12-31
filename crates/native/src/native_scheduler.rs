@@ -262,11 +262,11 @@ impl<S: Selector> Spawn for NativeScheduler<S> {
         self.tasks.spawn(future)
     }
 }
-#[cfg(test)]
+#[cfg(all(test, not(loom)))]
 mod tests;
 
-#[cfg(test)]
+#[cfg(all(test, not(loom)))]
 mod driver_tests;
 
-#[cfg(all(test, feature = "readiness"))]
+#[cfg(all(test, feature = "readiness", not(loom)))]
 mod placement_tests;

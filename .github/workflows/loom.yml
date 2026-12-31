@@ -18,10 +18,16 @@ permissions:
   contents: read
 
 jobs:
-  # Loom runs the bounded queue's models (`src/queue/loom.rs`): every
-  # interleaving of its atomics, within each model's preemption bound. Every
-  # run takes all but `two_senders_wait_for_room`, which alone takes several
-  # minutes; the daily and manual runs take that one too.
+  # Loom runs the bounded queue's models (`src/queue/loom.rs`) and Native's
+  # models of its workers' wake, sleep and shutdown protocols
+  # (`crates/native/src/worker/loom.rs`): every interleaving of what they
+  # synchronize through, within each model's preemption bound. Every run takes
+  # all but `two_senders_wait_for_room`, which alone takes several minutes; the
+  # daily and manual runs take that one too. Native's models build without
+  # default features: under `--cfg loom`, event-listener needs its `loom`
+  # feature, which takes from `parking` the timed park that async-io, beneath
+  # the default readiness selector, needs. The selector's and the timers'
+  # loom models are ordinary tests, which the test workflow's coverage runs.
   loom:
     runs-on: ubuntu-latest
     timeout-minutes: 50
@@ -33,11 +39,17 @@ jobs:
           cache-shared-key: loom-v1
       - name: Build the models
         timeout-minutes: 10
-        run: cargo test --locked --release -p base-scheduler --lib --no-run
+        run: |
+          cargo test --locked --release -p base-scheduler --lib --no-run
+          cargo test --locked --release -p base-scheduler-native --no-default-features --lib --no-run
       - name: Check the queue's models
         timeout-minutes: 10
         run: |
           cargo test --locked --release -p base-scheduler --lib -- queue::loom:: --skip two_senders_wait_for_room
+      - name: Check Native's models
+        timeout-minutes: 10
+        run: |
+          cargo test --locked --release -p base-scheduler-native --no-default-features --lib -- worker::loom::
       - name: Check the queue's longest model
         if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
         timeout-minutes: 30

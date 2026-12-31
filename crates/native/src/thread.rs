@@ -1,7 +1,8 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-use std::{io, sync::Arc, task::Waker, thread};
+use crate::sync::thread;
+use std::{io, sync::Arc, task::Waker};
 
 #[cfg(test)]
 thread_local! {
@@ -37,5 +38,27 @@ pub(crate) fn start(name: &str, run: impl FnOnce() + Send + 'static) -> io::Resu
     thread::Builder::new()
         .name(name.into())
         .spawn(run)
-        .map(|handle| handle.thread().clone())
+        .map(|handle| {
+            let thread = handle.thread().clone();
+            #[cfg(all(test, loom))]
+            STARTED.with(|started| started.borrow_mut().push(handle));
+            thread
+        })
+}
+
+// The threads a loom model has started, which it joins before it drops what
+// they shared: loom requires every access to one of its objects to happen
+// before the object is dropped, and the standard library's `Arc` tells it
+// nothing.
+#[cfg(all(test, loom))]
+crate::sync::thread_local! {
+    static STARTED: std::cell::RefCell<Vec<thread::JoinHandle<()>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// In a loom model, join every thread started on this one.
+#[cfg(all(test, loom))]
+pub(crate) fn join_started() {
+    for handle in STARTED.with(|started| started.take()) {
+        handle.join().unwrap();
+    }
 }
