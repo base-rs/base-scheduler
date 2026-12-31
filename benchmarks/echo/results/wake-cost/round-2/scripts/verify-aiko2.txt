@@ -1,0 +1,4 @@
+pingpong@D exclusive 8x50000 futex_wait=4 futex_wake=10 futex_other=0 epoll_wait=488 epoll_poll=8871 write=521 read=502 sched_yield=81
+broadcast@D native b16 125B futex_wait=13 futex_wake=27 futex_other=0 epoll_wait=39791 epoll_poll=5937 write=45495 read=41676 sched_yield=4457
+pingpong@DW exclusive 8x50000 futex_wait=5 futex_wake=11 futex_other=0 epoll_wait=628 epoll_poll=8822 write=666 read=648 sched_yield=0
+broadcast@DW native b16 125B futex_wait=12 futex_wake=24 futex_other=0 epoll_wait=31376 epoll_poll=5234 write=36029 read=32977 sched_yield=3447

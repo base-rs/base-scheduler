@@ -1,0 +1,36 @@
+diff --git a/crates/native/src/worker.rs b/crates/native/src/worker.rs
+index 1434855..d0089b0 100644
+--- a/crates/native/src/worker.rs
++++ b/crates/native/src/worker.rs
+@@ -314,7 +314,8 @@ pub(crate) fn schedule(shared: &Arc<Shared>, runnable: Runnable) {
+                 preferred = worker.identifier;
+                 // During its own timer pass, `urgent`: this worker polls the task before any other, unless an idle worker takes it first.
+                 worker.ready().push(runnable);
+-                lone = worker.lone();
++                // SCRATCH (W′): only where `defer_local` can defer: more than one worker, rescue on, work stealing.
++                lone = shared.rescue && !exclusive && shared.workers.len() > 1 && worker.lone();
+                 return None;
+             }
+         }
+@@ -403,6 +404,9 @@ fn defer_local(shared: &Shared, identifier: usize) {
+     shared.monitor.watch();
+ }
+ 
++// SCRATCH (W′): `Heartbeat::deferred` once a deferral has ended; turns never reach it.
++const NOT_DEFERRED: usize = usize::MAX;
++
+ // The next worker after `preferred` that is not stuck, or `preferred` if every worker is.
+ fn unstuck(shared: &Shared, preferred: usize) -> usize {
+     let count = shared.workers.len();
+@@ -705,6 +709,11 @@ fn run_ready_batch(
+ fn start_batch(shared: &Shared, local: &LocalWorker) {
+     let batch = local.freeze();
+     if batch || !local.urgent().is_empty() {
++        // SCRATCH (W′): a lone task this worker deferred in this turn, in the boundary's timer pass or driver turn, is now in the batch or `urgent`, which this wake covers as it covers a long batch: end the deferral, so that the monitor's look does not hold it for the rest of the batch.
++        let heartbeat = &shared.workers[local.identifier].heartbeat;
++        if heartbeat.deferred.load(Ordering::Relaxed) == heartbeat.turns.load(Ordering::Relaxed) {
++            heartbeat.deferred.store(NOT_DEFERRED, Ordering::Relaxed);
++        }
+         wake_for_local(shared, local.identifier, usize::MAX);
+     }
+     local.check.renew();

@@ -1,0 +1,54 @@
+diff --git a/crates/native/src/worker.rs b/crates/native/src/worker.rs
+index 185cebd..8589d6a 100644
+--- a/crates/native/src/worker.rs
++++ b/crates/native/src/worker.rs
+@@ -618,6 +618,8 @@ fn work(
+     let mut needs_turn = false;
+     // SCRATCH (D): whether this worker's boundary turns are spaced by time (`Check::turn_due`).
+     let spaced = driver.as_ref().is_some_and(|active| active.spaced_turns());
++    // SCRATCH (D′): whether a boundary turn has been skipped (`Check::turn_due`) since this worker's last driver turn.
++    let mut skipped = false;
+     loop {
+         iteration = iteration.wrapping_add(1);
+         worker.beat();
+@@ -632,7 +634,15 @@ fn work(
+             }
+             break;
+         }
+-        let runnable = match search(shared, local, iteration) {
++        let mut found = search(shared, local, iteration);
++        // SCRATCH (D′): a worker about to go idle after skipping a boundary turn makes that turn now, once, before it stores itself asleep, then searches again: the zero-timeout turn that main makes at every boundary, here only where it delays parking, while a remote wake still reaches this worker without waking it.
++        if skipped && matches!(found, Steal::Empty) {
++            skipped = false;
++            needs_turn = false;
++            drive(&mut driver, Some(Duration::ZERO));
++            found = search(shared, local, iteration);
++        }
++        let runnable = match found {
+             Steal::Empty => {
+                 #[cfg(any(test, feature = "diagnostics"))]
+                 worker.heartbeat.idle.store(true, Ordering::Relaxed);
+@@ -647,6 +657,7 @@ fn work(
+                     || !shared.finished(),
+                     || {
+                         needs_turn = false;
++                        skipped = false;
+                         drive(
+                             &mut driver,
+                             crate::worker_timers::timeout(shared, identifier),
+@@ -665,8 +676,13 @@ fn work(
+             continue;
+         };
+         // Publish completions between ready batches. If the queue emptied, the idle path above already collected them with its actual wait timeout.
+-        if needs_turn && (!spaced || local.check.turn_due(shared, worker)) {
+-            drive(&mut driver, Some(Duration::ZERO));
++        if needs_turn {
++            if !spaced || local.check.turn_due(shared, worker) {
++                skipped = false;
++                drive(&mut driver, Some(Duration::ZERO));
++            } else {
++                skipped = true;
++            }
+         }
+         run_ready_batch(shared, local, runnable, &mut expired);
+         needs_turn = true;
