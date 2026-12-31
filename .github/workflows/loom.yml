@@ -18,7 +18,8 @@ permissions:
   contents: read
 
 jobs:
-  # Loom runs the bounded queue's models (`src/queue/loom.rs`) and Native's
+  # Loom runs the bounded queue's and the cancellation event's models
+  # (`src/queue/loom.rs`, `src/cancellation/event/loom.rs`) and Native's
   # models of its workers' wake, sleep and shutdown protocols
   # (`crates/native/src/worker/loom.rs`): every interleaving of what they
   # synchronize through, within each model's preemption bound. Every run takes
@@ -50,6 +51,10 @@ jobs:
         timeout-minutes: 10
         run: |
           cargo test --locked --release -p base-scheduler-native --no-default-features --lib -- worker::loom::
+      - name: Check the cancellation event's models
+        timeout-minutes: 10
+        run: |
+          cargo test --locked --release -p base-scheduler --lib -- cancellation::event::loom::
       - name: Check the queue's longest model
         if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
         timeout-minutes: 30

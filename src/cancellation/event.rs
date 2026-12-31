@@ -305,13 +305,16 @@ impl<F: Fn() -> bool> Future for Wait<'_, F> {
             // for wakers that own their task, an identity can be reused only
             // once the registered waker is dropped, which, while it is
             // registered, only the notification's wake does, after its store,
-            // so a poll through a reused identity reads `true`. An executor
-            // whose stale wakers share a later task's identity but may lose
-            // their wakes without ordering a later poll, as a slot pool that
-            // discards a wake meant for a slot's earlier task might, breaks
-            // that guarantee. The lock's same-waker return missed such a lost
-            // wake after the poll too; this path may also miss one lost before
-            // it, which the lock saw as notified. Reading `true` takes the lock
+            // so a poll through a reused identity reads `true`. This path also
+            // assumes that a waker equal to the registered one wakes, for as
+            // long as it has been registered, the task now polling, which
+            // `will_wake` states only when it compares. An executor that gives
+            // a later task an earlier task's identity, and drops the wakes the
+            // earlier one gets after it finishes, keeps `will_wake`'s
+            // guarantee; but a wait that outlived the earlier task, polled by
+            // the later one, may then miss a notification whose wake went to
+            // the earlier task, which the lock, ordering the notification
+            // before the poll, saw as notified. Reading `true` takes the lock
             // below.
             // SAFETY: As for `linked`; the node is alive while pinned.
             unsafe {
