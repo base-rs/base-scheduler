@@ -71,8 +71,10 @@ fn each_stamp_has_one_meaning() {
     assert!(behind(full, position));
     // Or ahead: another sender claimed the position since this one read the
     // tail, and has published its value, which the receiver may have taken,
-    // and the next lap's sender may have published again. This sender then
-    // reads the tail again.
+    // and the next lap's sender may have published again: up to a lap and one
+    // ahead, which this proof checks. A sender stalled for longer laps finds
+    // a stamp further ahead, which `behind` tells by its sign too, up to half
+    // the positions. This sender then reads the tail again.
     let ahead =
         kani::any_where(|stamp: &usize| (1..=one_lap + 1).contains(&stamp.wrapping_sub(position)));
     assert!(!behind(ahead, position));
@@ -116,7 +118,8 @@ impl Drop for Value {
 // wrap, and any number of values queued, up to the length. One send, or one
 // receive of up to the length, leads to another such state, as `arrange` and
 // `is_arranged` describe them; a new queue is in one. So by induction, every
-// sequence of sends and receives reaches only slots in the ring, each send
+// sequence of sends and receives on one thread that neither waits nor parks,
+// which the stubs below fail, reaches only slots in the ring, each send
 // finds room exactly when fewer than the length are queued, and the receiver
 // takes every value in the order sent. Then both sides' drops, in either
 // order, with a send after the receiver's drop that passed its check of the
@@ -213,7 +216,7 @@ fn no_waker(_waker: &mut Waker) {
 
 // One harness a length: a ring whose length is symbolic has a symbolic
 // allocation, which takes the verifier more memory than CI has. Three slots
-// take about 20 seconds, four nearly a minute, and seven over six. `advance`
+// take about 20 seconds, four nearly a minute, and seven over six minutes. `advance`
 // is replaced by its contract, proved above.
 macro_rules! steps {
     ($($name:ident: $length:literal;)*) => {$(
