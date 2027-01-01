@@ -1,6 +1,10 @@
 // Released under the MIT License.
-// Copyright, 2026, by Samuel Williams.
+// Copyright, 2026-2027, by Samuel Williams.
 
+use crate::sync::{
+    Arc, AtomicBool, AtomicUsize, Mutex, MutexGuard, Ordering,
+    thread::{self, Thread},
+};
 use crate::{SpawnError, TaskError};
 use std::{
     future::Future,
@@ -8,13 +12,12 @@ use std::{
     mem::ManuallyDrop,
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     pin::{Pin, pin},
-    sync::{
-        Arc, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-    },
+    sync::PoisonError,
     task::{Context, Poll, Wake, Waker},
-    thread::{self, Thread},
 };
+
+#[cfg(all(test, loom))]
+mod loom;
 
 /// Run tasks that may borrow from the code which started them, inside a
 /// blocking scope, as `std::thread::scope` does for threads.
@@ -89,7 +92,6 @@ pub unsafe trait SpawnScoped {
             scheduler: self,
             state: Arc::new(ScopeState {
                 live: AtomicUsize::new(0),
-                waiting: AtomicBool::new(false),
                 unobserved_panic: AtomicBool::new(false),
                 waiter: thread::current(),
             }),
@@ -108,11 +110,16 @@ pub unsafe trait SpawnScoped {
     }
 }
 
+/// `live`'s bit set once the root has returned and `waiter` waits for the
+/// count of tasks to reach zero.
+const WAITING: usize = 1;
+
+/// One task in `live`'s count, which sits above `WAITING`.
+const TASK: usize = 2;
+
 struct ScopeState {
-    /// Tasks whose tokens have not been released.
+    /// `TASK` for each task whose token has not been released, and `WAITING`.
     live: AtomicUsize,
-    /// The root has returned and `waiter` is waiting for `live` to reach zero.
-    waiting: AtomicBool,
     unobserved_panic: AtomicBool,
     /// The thread that entered the scope.
     waiter: Thread,
@@ -120,13 +127,23 @@ struct ScopeState {
 
 impl ScopeState {
     fn wait_released(&self) {
-        // Pairs with the release in `ScopeToken::drop`: either this load sees
-        // zero, or the release that reaches zero sees `waiting` and unparks.
+        // Setting `WAITING` and the release that reaches zero, in
+        // `ScopeToken::drop`, modify one word, so one reads the other: either
+        // this sees no task left, or that release sees `WAITING` and unparks.
         // Only the final release unparks, so tasks ending while the root runs
-        // do not wake its thread.
-        self.waiting.store(true, Ordering::SeqCst);
-        while self.live.load(Ordering::SeqCst) != 0 {
+        // do not wake its thread. Nothing else sets the bit, and this runs
+        // once for each scope, so adding it cannot carry into the count.
+        // Acquiring the final release, which continues the release sequence
+        // of every earlier token's release, orders everything each task did
+        // before the scope returns.
+        let previous = self.live.fetch_add(WAITING, Ordering::Acquire);
+        debug_assert_eq!(previous & WAITING, 0, "a scope waits once");
+        let mut live = previous | WAITING;
+        // A wake meant for the root's `block_on`, from a task whose token is
+        // still live, can end the park too, so check the count again.
+        while live != WAITING {
             thread::park();
+            live = self.live.load(Ordering::Acquire);
         }
     }
 }
@@ -142,7 +159,7 @@ impl ScopeToken {
     fn new(state: &Arc<ScopeState>) -> Self {
         // The spawning root or task still holds its own claim, so the count
         // cannot be observed at zero while this task is live.
-        state.live.fetch_add(1, Ordering::Relaxed);
+        state.live.fetch_add(TASK, Ordering::Relaxed);
         Self {
             state: state.clone(),
         }
@@ -151,11 +168,10 @@ impl ScopeToken {
 
 impl Drop for ScopeToken {
     fn drop(&mut self) {
-        // This token's `Arc` keeps the state alive for the unpark, even if the
-        // waiter returns as soon as the count reaches zero.
-        if self.state.live.fetch_sub(1, Ordering::SeqCst) == 1
-            && self.state.waiting.load(Ordering::SeqCst)
-        {
+        // Releases everything this task did to the waiter; see
+        // `wait_released`. This token's `Arc` keeps the state alive for the
+        // unpark, even if the waiter returns as soon as the count reaches zero.
+        if self.state.live.fetch_sub(TASK, Ordering::Release) == TASK | WAITING {
             self.state.waiter.unpark();
         }
     }
@@ -365,7 +381,7 @@ impl<S: SpawnScoped, T> Drop for ScopedTask<'_, S, T> {
 struct Unpark(Thread);
 
 impl Wake for Unpark {
-    fn wake(self: Arc<Self>) {
+    fn wake(self: std::sync::Arc<Self>) {
         self.0.unpark();
     }
 }
@@ -373,7 +389,7 @@ impl Wake for Unpark {
 /// Poll `future` on the calling thread until it completes, parking between
 /// polls.
 fn block_on<F: Future>(future: F) -> F::Output {
-    let waker = Waker::from(Arc::new(Unpark(thread::current())));
+    let waker = Waker::from(std::sync::Arc::new(Unpark(thread::current())));
     let mut context = Context::from_waker(&waker);
     let mut future = pin!(future);
     loop {
