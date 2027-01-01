@@ -11,6 +11,8 @@ type SyscallHook = (&'static str, Box<dyn FnOnce()>);
 thread_local! {
     pub(super) static BEFORE_SYSCALL: RefCell<Option<SyscallHook>> = const { RefCell::new(None) };
     pub(super) static BEFORE_CAPACITY_ADMISSION: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    /// Runs once, when a fixed-file lease next finds itself unregistered, before its worker takes the table lock to claim it.
+    pub(super) static BEFORE_FILE_CLAIM: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
     static FAILURES: RefCell<VecDeque<(&'static str, Option<io::Error>)>> = const { RefCell::new(VecDeque::new()) };
     /// Whether this thread's ring sends never wait, so that on a full send buffer they complete with `EAGAIN`, as a kernel may complete them, rather than as the running kernel does.
     static RING_SENDS_WOULD_BLOCK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -67,6 +69,13 @@ pub(super) fn ordered_entry(kind: usize) {
 
 pub(super) fn before_capacity_admission() {
     let hook = BEFORE_CAPACITY_ADMISSION.with(|hook| hook.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+pub(super) fn before_file_claim() {
+    let hook = BEFORE_FILE_CLAIM.with(|hook| hook.borrow_mut().take());
     if let Some(hook) = hook {
         hook();
     }

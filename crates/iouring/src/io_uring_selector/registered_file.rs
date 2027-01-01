@@ -96,11 +96,13 @@ impl RegisteredFile {
         })
     }
 
-    // Each submission calls this, so a prepared lease costs one relaxed load. Registration and `retire` settle the lease through read-modify-writes of `index`, whose single modification order decides which of them releases it, without relying on the monitor's ordering of submissions and retirement. A lease retired while `PREPARING` is left to this worker, which removes the slot it registered under the same table lock, so the slot is not leaked, and only then publishes retirement, so `closed` never reports success while the kernel still holds the file. The lock is taken before `PREPARING` is set, so a poisoned table cannot strand a lease there.
+    // Each submission calls this, so a prepared lease costs one relaxed load. Installation and `retire` settle the lease against each other through read-modify-writes of `index`, whose single modification order decides which of them releases it, whichever order they come in. A lease retired while `PREPARING` is left to this worker, which removes the slot it registered under the same table lock, so the slot is not leaked, and only then publishes retirement, so `closed` never reports success while the kernel still holds the file. Retiring a lease while an accepted request uses it is a different matter, which the monitor orders: it retires a lease only after the request using it has finished, since a turn can leave that request's entry staged and the next turn processes releases before submitting it, so the entry's fixed-file index could otherwise name a removed or reused slot.
     pub fn prepare(&self, ring: &io_uring::Submitter<'_>) {
-        if self.index.load(Ordering::Relaxed) == UNREGISTERED
-            && let mut files = self.controller.files.lock().unwrap()
-            && self
+        if self.index.load(Ordering::Relaxed) == UNREGISTERED {
+            #[cfg(test)]
+            super::tests::before_file_claim();
+            let mut files = self.controller.files.lock().unwrap();
+            if self
                 .index
                 .compare_exchange(
                     UNREGISTERED,
@@ -109,20 +111,25 @@ impl RegisteredFile {
                     Ordering::Relaxed,
                 )
                 .is_ok()
-        {
-            let index = files.insert(ring, &self.file).unwrap_or(FALLBACK);
-            if self
-                .index
-                .compare_exchange(PREPARING, index, Ordering::Relaxed, Ordering::Relaxed)
-                .is_err()
             {
-                let result = if index == FALLBACK {
-                    Ok(())
+                let registering = Registering(self);
+                let index = files.insert(ring, &self.file).unwrap_or(FALLBACK);
+                if self
+                    .index
+                    .compare_exchange(PREPARING, index, Ordering::Relaxed, Ordering::Relaxed)
+                    .is_err()
+                {
+                    let result = if index == FALLBACK {
+                        Ok(())
+                    } else {
+                        files.remove(ring, index)
+                    };
+                    drop(files);
+                    std::mem::forget(registering);
+                    self.retirement.publish(result);
                 } else {
-                    files.remove(ring, index)
-                };
-                drop(files);
-                self.retirement.publish(result);
+                    std::mem::forget(registering);
+                }
             }
         }
     }
@@ -177,6 +184,17 @@ impl RegisteredFile {
 impl Drop for RegisteredFile {
     fn drop(&mut self) {
         self.retire();
+    }
+}
+
+// Unwinding out of registration would otherwise leave the lease `PREPARING`, which no retirement publishes, so `closed` would never return. Retire it instead, with its slot's fate unknown, as a vanished driver's release is reported.
+struct Registering<'a>(&'a RegisteredFile);
+impl Drop for Registering<'_> {
+    fn drop(&mut self) {
+        self.0.index.store(RETIRED, Ordering::Relaxed);
+        self.0
+            .retirement
+            .publish(Err(io::ErrorKind::BrokenPipe.into()));
     }
 }
 
