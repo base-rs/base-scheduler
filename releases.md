@@ -1,5 +1,14 @@
 # Releases
 
+## v0.10.3
+
+- Prove with Kani the bounded queue's ring arithmetic, the io_uring completion tags, and the readiness selector's packed readiness and notification words. ([#254](https://github.com/base-rs/base-scheduler/pull/254))
+- Settle a fixed-file lease's registration and retirement by compare-and-swap, so a retirement during registration releases the slot before reporting closure. ([#253](https://github.com/base-rs/base-scheduler/pull/253))
+- Model the scoped spawn's join with Loom, folding the waiting flag into the task count so that the handshake uses read-modify-writes of one word, which Loom checks exactly. ([#252](https://github.com/base-rs/base-scheduler/pull/252))
+- Update bake-license to 0.4.0, which takes copyright years in UTC, credits co-authors, and checks a pull request as the squash merge that merging it makes. ([#251](https://github.com/base-rs/base-scheduler/pull/251))
+- Add `CancellationPool`, which keeps one parent's finished children and renews the oldest for each new job, so that an owner giving each job a child, such as a connection's driver its streams, takes no lock and allocates nothing for a job whose spare is free. ([#250](https://github.com/base-rs/base-scheduler/pull/250))
+- The refusal tests hold the port they send to with a socket connected to its own address, so that a parallel test binding an ephemeral port can no longer take it and receive the datagram meant to be refused. ([#245](https://github.com/base-rs/base-scheduler/pull/245))
+
 ## v0.10.2
 
 - Let a listed cancellation wait, polled again through the waker it registered and not yet notified, return `Pending` without taking its event's lock. ([#244](https://github.com/base-rs/base-scheduler/pull/244))
