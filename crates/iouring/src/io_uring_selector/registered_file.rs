@@ -1,12 +1,14 @@
 // Released under the MIT License.
-// Copyright, 2026, by Samuel Williams.
+// Copyright, 2026-2027, by Samuel Williams.
 
 use super::*;
 use std::sync::{Mutex, atomic::AtomicU32};
 
+// A lease's index is a fixed-file slot below `PREPARING`, or one of these states.
 const UNREGISTERED: u32 = u32::MAX;
 const FALLBACK: u32 = u32::MAX - 1;
 const RETIRED: u32 = u32::MAX - 2;
+const PREPARING: u32 = u32::MAX - 3;
 
 // Only the owning worker accesses this table, under its controller's cold-path lock. Slots are recycled after the kernel removes their registered file.
 pub(super) struct Files {
@@ -20,7 +22,7 @@ pub(super) struct Files {
 impl Files {
     pub fn new(capacity: u32) -> Self {
         Self {
-            capacity: capacity.min(RETIRED),
+            capacity: capacity.min(PREPARING),
             initialized: false,
             disabled: capacity == 0,
             next: 0,
@@ -94,34 +96,61 @@ impl RegisteredFile {
         })
     }
 
+    // Each submission calls this, so a prepared lease costs one relaxed load. Installation and `retire` settle the lease against each other through read-modify-writes of `index`, whose single modification order decides which of them releases it, whichever order they come in. A lease retired while `PREPARING` is left to this worker, which removes the slot it registered under the same table lock, so the slot is not leaked, and only then publishes retirement, so `closed` never reports success while the kernel still holds the file. Retiring a lease while an accepted request uses it is a different matter, which the monitor orders: it retires a lease only after the request using it has finished, since a turn can leave that request's entry staged and the next turn processes releases before submitting it, so the entry's fixed-file index could otherwise name a removed or reused slot.
     pub fn prepare(&self, ring: &io_uring::Submitter<'_>) {
         if self.index.load(Ordering::Relaxed) == UNREGISTERED {
-            let index = self
-                .controller
-                .files
-                .lock()
-                .unwrap()
-                .insert(ring, &self.file)
-                .unwrap_or(FALLBACK);
-            self.index.store(index, Ordering::Relaxed);
+            #[cfg(test)]
+            super::tests::before_file_claim();
+            let mut files = self.controller.files.lock().unwrap();
+            if self
+                .index
+                .compare_exchange(
+                    UNREGISTERED,
+                    PREPARING,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                )
+                .is_ok()
+            {
+                let registering = Registering(self);
+                let index = files.insert(ring, &self.file).unwrap_or(FALLBACK);
+                if self
+                    .index
+                    .compare_exchange(PREPARING, index, Ordering::Relaxed, Ordering::Relaxed)
+                    .is_err()
+                {
+                    let result = if index == FALLBACK {
+                        Ok(())
+                    } else {
+                        files.remove(ring, index)
+                    };
+                    drop(files);
+                    std::mem::forget(registering);
+                    self.retirement.publish(result);
+                } else {
+                    std::mem::forget(registering);
+                }
+            }
         }
     }
 
     pub fn index(&self) -> Option<types::Fixed> {
         let index = self.index.load(Ordering::Relaxed);
-        (index < RETIRED).then_some(types::Fixed(index))
+        (index < PREPARING).then_some(types::Fixed(index))
     }
 
     pub fn retire(&self) {
-        let index = self.index.swap(RETIRED, Ordering::Relaxed);
-        if index < RETIRED {
-            let _ = self.controller.send(Command::FileRelease(Release {
-                index,
-                file: Some(Arc::clone(&self.file)),
-                retirement: Some(Arc::clone(&self.retirement)),
-            }));
-        } else if index != RETIRED {
-            self.retirement.publish(Ok(()));
+        match self.index.swap(RETIRED, Ordering::Relaxed) {
+            // The preparing worker publishes retirement once it has removed any slot it registered.
+            RETIRED | PREPARING => {}
+            UNREGISTERED | FALLBACK => self.retirement.publish(Ok(())),
+            index => {
+                let _ = self.controller.send(Command::FileRelease(Release {
+                    index,
+                    file: Some(Arc::clone(&self.file)),
+                    retirement: Some(Arc::clone(&self.retirement)),
+                }));
+            }
         }
     }
 
@@ -158,6 +187,17 @@ impl Drop for RegisteredFile {
     }
 }
 
+// Unwinding out of registration would otherwise leave the lease `PREPARING`, which no retirement publishes, so `closed` would never return. Retire it instead, with its slot's fate unknown, as a vanished driver's release is reported.
+struct Registering<'a>(&'a RegisteredFile);
+impl Drop for Registering<'_> {
+    fn drop(&mut self) {
+        self.0.index.store(RETIRED, Ordering::Relaxed);
+        self.0
+            .retirement
+            .publish(Err(io::ErrorKind::BrokenPipe.into()));
+    }
+}
+
 struct Retirement {
     result: Mutex<Option<io::Result<()>>>,
     ready: AtomicBool,
@@ -191,3 +231,6 @@ impl Drop for Release {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;
