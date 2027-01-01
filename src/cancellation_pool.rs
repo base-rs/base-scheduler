@@ -1,5 +1,5 @@
 // Released under the MIT License.
-// Copyright, 2026, by Samuel Williams.
+// Copyright, 2026-2027, by Samuel Williams.
 
 use crate::Cancellation;
 use crate::cancellation::Recycled;
@@ -49,6 +49,7 @@ impl CancellationPool {
     /// A child of the pool's parent for new work: the oldest spare, renewed, or a new child of the parent.
     ///
     /// It tries one spare. A spare that is still held goes to the back to be tried again later, unless the pool is full: then it is dropped, so that a signal held for good, as by a long-lived task, cannot keep a slot forever. A spare cancelled or stopped meanwhile, as by its parent, is dropped, since it can never be renewed. Either way the parent's new child is returned, which starts cancelled or stopping if the parent is. Renewing allocates nothing.
+    #[inline]
     pub fn child(&mut self) -> Cancellation {
         if let Some(mut spare) = self.spares.pop_front() {
             if spare.renew() {
@@ -66,6 +67,7 @@ impl CancellationPool {
     /// Keep a finished child of the pool's parent for new work, dropping the oldest spare when the pool is full. Clones of it may still be held: it is renewed only once they are gone.
     ///
     /// A cancelled or stopping child, such as a reset stream's, is dropped, since it can never be renewed. Only a plain, unwatched, active child of the pool's parent, as [`child`](Self::child) gives out, is kept: another parent's child, a deferred child, a watched value or [`never`](Cancellation::never) is dropped too, and fails a debug assertion, since `child` would hand out another parent's child or a deferred child as this parent's, and could never renew a watched value or `never`. Keeping a spare allocates only while the pool grows towards its largest size.
+    #[inline]
     pub fn recycle(&mut self, signal: Cancellation) {
         match signal.recycled_for(&self.parent) {
             Recycled::Spare => {
