@@ -1,5 +1,5 @@
 // Released under the MIT License.
-// Copyright, 2026, by Samuel Williams.
+// Copyright, 2026-2027, by Samuel Williams.
 
 use crate::{Cancelled, Clock};
 use event::Event;
@@ -161,6 +161,7 @@ impl Node {
         }
     }
 
+    #[inline]
     fn is_active(&self) -> bool {
         self.state.load(Ordering::Acquire) == ACTIVE
     }
@@ -552,6 +553,7 @@ impl Cancellation {
     /// assert!(!stream.is_cancelled());
     /// ```
     #[must_use = "a signal that is not kept may be cancelled or shared; make a new child instead"]
+    #[inline]
     pub fn renew(&mut self) -> bool {
         let Some(node) = &self.node else {
             return false;
@@ -590,6 +592,7 @@ impl Cancellation {
     // is not a plain, unwatched child of `parent`. A pool must keep none of those:
     // `renew` would hand out another parent's child or a deferred child as
     // `parent`'s, and could never renew a watched value or `never`.
+    #[inline]
     pub(crate) fn recycled_for(&self, parent: &Self) -> Recycled {
         let Some(node) = &self.node else {
             return Recycled::Foreign;
