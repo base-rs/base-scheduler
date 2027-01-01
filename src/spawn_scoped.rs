@@ -1,5 +1,5 @@
 // Released under the MIT License.
-// Copyright, 2026, by Samuel Williams.
+// Copyright, 2026-2027, by Samuel Williams.
 
 use crate::sync::{
     Arc, AtomicBool, AtomicUsize, Mutex, MutexGuard, Ordering,
@@ -131,11 +131,16 @@ impl ScopeState {
         // `ScopeToken::drop`, modify one word, so one reads the other: either
         // this sees no task left, or that release sees `WAITING` and unparks.
         // Only the final release unparks, so tasks ending while the root runs
-        // do not wake its thread. Nothing else sets the bit, so adding it
-        // cannot carry into the count. Acquiring the final release, which
-        // continues the release sequence of every earlier token's release,
-        // orders everything each task did before the scope returns.
-        let mut live = self.live.fetch_add(WAITING, Ordering::Acquire) | WAITING;
+        // do not wake its thread. Nothing else sets the bit, and this runs
+        // once for each scope, so adding it cannot carry into the count.
+        // Acquiring the final release, which continues the release sequence
+        // of every earlier token's release, orders everything each task did
+        // before the scope returns.
+        let previous = self.live.fetch_add(WAITING, Ordering::Acquire);
+        debug_assert_eq!(previous & WAITING, 0, "a scope waits once");
+        let mut live = previous | WAITING;
+        // A wake meant for the root's `block_on`, from a task whose token is
+        // still live, can end the park too, so check the count again.
         while live != WAITING {
             thread::park();
             live = self.live.load(Ordering::Acquire);

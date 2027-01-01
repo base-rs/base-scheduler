@@ -1,20 +1,21 @@
 // Released under the MIT License.
-// Copyright, 2026, by Samuel Williams.
+// Copyright, 2027, by Samuel Williams.
 
 // Loom models of the scope's join: whatever order a scope's tasks finish in,
 // relative to the root and to each other, `scope` returns only after every
 // task's future has been destroyed, and everything a task did happens before
 // the code after `scope`. The tasks borrow loom cells from the model's stack,
 // so loom reports any access that the join does not order before the caller's.
-// Each model is exhaustive, without a preemption bound: the largest, with three
-// threads, takes seconds. Run with `RUSTFLAGS="--cfg loom" cargo test --release --lib spawn_scoped::loom`.
+// Each model is exhaustive, without a preemption bound: the two with three
+// threads take seconds. Run with
+// `RUSTFLAGS="--cfg loom" cargo test --release --lib spawn_scoped::loom`.
 
 use super::{ScopeToken, SpawnScoped};
 use crate::SpawnError;
 use crate::sync::UnsafeCell;
 use crate::sync::model::block_on;
 use loom::{model, thread};
-use std::future::Future;
+use std::future::{Future, poll_fn};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::pin::Pin;
 use std::sync::{Mutex, Once};
@@ -34,8 +35,11 @@ impl Threads {
     // Join every task's thread, once the model has checked what follows the
     // scope, so that the join orders nothing those checks rely on.
     fn join(&self) {
-        // Joined one at a time, since a task may still be starting another.
-        while let Some(handle) = self.started.lock().unwrap().pop() {
+        // Joined one at a time, since a task may still be starting another,
+        // and without the lock, which that task would need.
+        loop {
+            let next = self.started.lock().unwrap().pop();
+            let Some(handle) = next else { break };
             handle.join().unwrap();
         }
     }
@@ -129,6 +133,43 @@ fn a_scope_waits_for_a_task_whose_handle_was_dropped() {
             drop(scope.spawn(Recording(&borrowed)).unwrap());
         });
         assert_eq!(borrowed.count(), 1);
+        threads.join();
+    });
+}
+
+// The root joins two tasks' handles, so a task that has delivered its output
+// may wake the root's waker only after the root has returned and the scope is
+// waiting, while the task's token is still live: the root's thread, which the
+// waker unparks, is the scope's, so the join must check the count again after
+// an unpark that the final release did not make.
+#[test]
+fn a_scope_keeps_waiting_when_a_task_wakes_the_root_late() {
+    model(|| {
+        let threads = Threads::default();
+        let (first, second) = (Record::default(), Record::default());
+        threads.scope(async |scope| {
+            let mut tasks = [
+                Some(scope.spawn(Recording(&first)).unwrap()),
+                Some(scope.spawn(Recording(&second)).unwrap()),
+            ];
+            poll_fn(|context| {
+                for slot in &mut tasks {
+                    if let Some(task) = slot
+                        && let Poll::Ready(output) = Pin::new(task).poll(context)
+                    {
+                        output.unwrap();
+                        *slot = None;
+                    }
+                }
+                if tasks.iter().all(Option::is_none) {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            })
+            .await;
+        });
+        assert_eq!((first.count(), second.count()), (1, 1));
         threads.join();
     });
 }

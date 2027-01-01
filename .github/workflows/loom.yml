@@ -57,7 +57,7 @@ jobs:
         run: |
           cargo test --locked --release -p base-scheduler --lib -- cancellation::event::loom::
       - name: Check the scoped spawn's models
-        timeout-minutes: 2
+        timeout-minutes: 5
         run: |
           cargo test --locked --release -p base-scheduler --lib -- spawn_scoped::loom::
       - name: Check the queue's longest model

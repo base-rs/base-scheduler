@@ -1,5 +1,5 @@
 // Released under the MIT License.
-// Copyright, 2026, by Samuel Williams.
+// Copyright, 2026-2027, by Samuel Williams.
 
 // Synchronization primitives for code that loom checks: the standard
 // library's, or loom's when the crate's own tests are built with `--cfg loom`,
