@@ -2,9 +2,11 @@
 // Copyright, 2027, by Samuel Williams.
 
 // Kani proofs of the ring's position arithmetic, on which its unchecked slot
-// index and its stamps rely: for every length limit the queue accepts and
+// index and its stamps rely, for every length limit the queue accepts and
 // every position, also where positions wrap, rather than the positions a test
-// reaches. Run them with
+// reaches; and, for rings of one to three slots, that each send or receive
+// from any state the ring reaches leads to another, so every sequence of them
+// keeps the ring's values in order, each dropped once. Run them with
 // `cargo kani -p base-scheduler -Z function-contracts -Z stubbing`.
 
 use super::shared::{Shared, advance, behind, one_lap};
@@ -41,11 +43,13 @@ fn each_length_limit_has_a_lap() {
     assert!(one_lap <= 1 << (usize::BITS - 2));
 }
 
-// What a slot's stamp tells each side about a position whose index it has,
-// for each stamp at the distances below from the position, at every position,
-// also where positions wrap: what tells the cases apart is the distance, not
-// the stamp's value. The proofs of rings below imply, for one to three slots
-// and their one sender, that a slot's stamp is only ever at these distances.
+// What a slot's stamp tells a sender at a position whose index it has, for
+// each stamp at the distances below from the position, at every position,
+// also where positions wrap: `behind`, the one function of the ring this
+// proof runs, tells a full slot from a free one or one another sender took,
+// by the distance, not the stamp's value. The rest checks the index
+// arithmetic on which the receiver and the ring's drop tell their cases
+// apart; the proofs of a step below run them.
 #[kani::proof]
 fn each_stamp_has_one_meaning() {
     let (length, one_lap) = ring();
@@ -65,6 +69,13 @@ fn each_stamp_has_one_meaning() {
     });
     // That takes a lap of at most half the positions.
     assert!(behind(full, position));
+    // Or ahead: another sender claimed the position since this one read the
+    // tail, and has published its value, which the receiver may have taken,
+    // and the next lap's sender may have published again. This sender then
+    // reads the tail again.
+    let ahead =
+        kani::any_where(|stamp: &usize| (1..=one_lap + 1).contains(&stamp.wrapping_sub(position)));
+    assert!(!behind(ahead, position));
 
     // The receiver at the position finds the stamp one on once the value is
     // published, and the position itself until then.
@@ -100,47 +111,67 @@ impl Drop for Value {
     }
 }
 
-// A ring of `LENGTH` slots, started at any lap, as the last before its
-// positions wrap, through every sequence of `STEPS` sends and receives, then
-// both sides' drops in either order with a send racing the receiver's: each
-// slot it reaches is in the ring, each send finds room exactly when fewer
-// than the length are queued, the receiver takes the values in order, and
-// each value is dropped once.
-fn carry<const LENGTH: usize, const STEPS: usize>() {
+// A ring of `LENGTH` slots, in any state that sends and receives reach: the
+// receiver's head at any position, also in the last lap before the positions
+// wrap, and any number of values queued, up to the length. One send, or one
+// receive of up to the length, leads to another such state, as `arrange` and
+// `is_arranged` describe them; a new queue is in one. So by induction, every
+// sequence of sends and receives reaches only slots in the ring, each send
+// finds room exactly when fewer than the length are queued, and the receiver
+// takes every value in the order sent. Then both sides' drops, in either
+// order, with a send after the receiver's drop that passed its check of the
+// receiver first, drop each value once.
+fn step<const LENGTH: usize>() {
     let (sender, mut receiver) = bounded_queue::<Value>(LENGTH);
-    receiver.head = receiver.shared.skip(kani::any());
-    let (mut sent, mut received) = (0, 0);
-    for _ in 0..STEPS {
-        if kani::any() {
-            match sender.try_send(Value::new(sent)) {
-                Ok(()) => {
-                    assert!(sent - received < LENGTH);
-                    sent += 1;
-                }
-                Err(QueueTrySendError::Full(value)) => {
-                    assert_eq!(sent - received, LENGTH);
-                    assert_eq!(value.0, sent);
-                }
-                Err(QueueTrySendError::Closed(_)) => unreachable!(),
+    let one_lap = one_lap(LENGTH);
+    assert!(receiver.shared.is_arranged(0, 0, |_, _| false));
+
+    let head = position(LENGTH, one_lap);
+    let mut queued = kani::any_where(|queued: &usize| *queued <= LENGTH);
+    receiver.shared.arrange(head, queued, Value::new);
+    receiver.head = head;
+    // The order of the first value queued after the step.
+    let first = if kani::any() {
+        match sender.try_send(Value::new(queued)) {
+            Ok(()) => {
+                assert!(queued < LENGTH);
+                queued += 1;
             }
-        } else {
-            let limit = kani::any_where(|limit: &usize| *limit <= 2);
-            let queued = sent - received;
-            let count = receiver.try_receive(limit, |value| {
-                assert_eq!(value.0, received);
-                received += 1;
-            });
-            assert_eq!(count, limit.min(queued));
+            Err(QueueTrySendError::Full(value)) => {
+                assert_eq!(queued, LENGTH);
+                assert_eq!(value.0, queued);
+            }
+            Err(QueueTrySendError::Closed(_)) => unreachable!(),
         }
-    }
+        0
+    } else {
+        let limit = kani::any_where(|limit: &usize| *limit <= LENGTH);
+        let mut received = 0;
+        let count = receiver.try_receive(limit, |value| {
+            assert_eq!(value.0, received);
+            received += 1;
+        });
+        assert_eq!(count, limit.min(queued));
+        queued -= count;
+        let mut expected = head;
+        for _ in 0..count {
+            expected = advance(expected, one_lap, LENGTH);
+        }
+        assert_eq!(receiver.head, expected);
+        count
+    };
+    let head = receiver.head;
+    assert!(
+        receiver
+            .shared
+            .is_arranged(head, queued, |order, value| value.0 == first + order)
+    );
+
     if kani::any() {
-        // The receiver goes first, dropping what is queued, and a send racing
-        // it, past its check of the receiver, publishes a value for the
-        // ring's drop.
         let shared = std::sync::Arc::clone(&receiver.shared);
         drop(receiver);
-        let racing = shared.push(Value::new(sent));
-        assert_eq!(racing.is_ok(), sent - received < LENGTH);
+        let racing = shared.push(Value::new(first + queued));
+        assert_eq!(racing.is_ok(), queued < LENGTH);
         drop(racing);
         drop(sender);
         drop(shared);
@@ -158,42 +189,49 @@ fn carry<const LENGTH: usize, const STEPS: usize>() {
 // replaced by what fails the proof if it is reached, as is the drop of the
 // receiver's waker, which is never stored. Each also keeps the verifier from
 // following a waker's function pointers to every function of their type.
+// Kani calls them in place of the functions the harnesses name, which rustc
+// does not see.
+#[allow(dead_code, reason = "Kani calls it as a stub")]
 fn no_room_wait(_registry: &Registry, _count: usize) {
     unreachable!()
 }
 
+#[allow(dead_code, reason = "Kani calls it as a stub")]
 fn close_without_waits(registry: &Registry) {
     assert!(!registry.is_room_awaited());
 }
 
+#[allow(dead_code, reason = "Kani calls it as a stub")]
 fn no_park<T>(_shared: &Shared<T>, _state: usize) {
     unreachable!()
 }
 
+#[allow(dead_code, reason = "Kani calls it as a stub")]
 fn no_waker(_waker: &mut Waker) {
     unreachable!()
 }
 
 // One harness a length: a ring whose length is symbolic has a symbolic
-// allocation, which takes the verifier more memory than CI has. `advance`
+// allocation, which takes the verifier more memory than CI has. Three slots
+// take about 20 seconds, four nearly a minute, and seven over six. `advance`
 // is replaced by its contract, proved above.
-macro_rules! carries {
-    ($($name:ident: $length:literal, $steps:literal, $unwind:literal;)*) => {$(
+macro_rules! steps {
+    ($($name:ident: $length:literal;)*) => {$(
         #[kani::proof]
         #[kani::stub_verified(advance)]
         #[kani::stub(Registry::notify_room, no_room_wait)]
         #[kani::stub(Registry::close, close_without_waits)]
         #[kani::stub(Shared::wake_parked, no_park)]
         #[kani::stub(<Waker as std::ops::Drop>::drop, no_waker)]
-        #[kani::unwind($unwind)]
+        #[kani::unwind(5)]
         fn $name() {
-            carry::<$length, $steps>();
+            step::<$length>();
         }
     )*};
 }
 
-carries! {
-    a_ring_of_one_carries_each_value_once_in_order: 1, 5, 7;
-    a_ring_of_two_carries_each_value_once_in_order: 2, 5, 7;
-    a_ring_of_three_carries_each_value_once_in_order: 3, 5, 7;
+steps! {
+    each_step_keeps_a_ring_of_one_in_order: 1;
+    each_step_keeps_a_ring_of_two_in_order: 2;
+    each_step_keeps_a_ring_of_three_in_order: 3;
 }

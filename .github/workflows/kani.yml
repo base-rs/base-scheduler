@@ -27,7 +27,9 @@ jobs:
   # `crates/selector/src/readiness_driver/notification/proofs.rs`). The proofs
   # run one at a time, as each takes up to a few gigabytes. Each harness
   # must run: a count below `HARNESSES` fails the job, as a proof left out by
-  # a cfg or a renamed package would otherwise pass unnoticed.
+  # a cfg or a renamed package would otherwise pass unnoticed. `cargo kani`
+  # takes no `--locked`, so a change to `Cargo.lock` fails the job instead,
+  # as `--locked` would.
   kani:
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -49,3 +51,4 @@ jobs:
             | tee kani.log
           summary="Complete - $HARNESSES successfully verified harnesses, 0 failures, $HARNESSES total."
           grep -F "$summary" kani.log || { echo "Expected: $summary"; exit 1; }
+          git diff --exit-code Cargo.lock

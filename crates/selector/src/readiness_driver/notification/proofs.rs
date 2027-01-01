@@ -20,18 +20,22 @@ static WOKEN: AtomicUsize = AtomicUsize::new(0);
 // than through its vtable: the verifier would take the vtable's function
 // pointers, read from the slot whether or not it holds a waker, for every
 // function of their type. The vtable, whose functions are never called, and
-// each task's data tell the wakers apart, as `will_wake` does.
+// each task's data tell the wakers apart, as `will_wake` does. Kani calls
+// them in place of the waker's methods, which rustc does not see.
+#[allow(dead_code, reason = "Kani calls it as a stub")]
 fn counted_clone(waker: &Waker) -> Waker {
     CLONED.fetch_add(1, Ordering::Relaxed);
     // SAFETY: The wakers' vtable is never called.
     unsafe { Waker::from_raw(RawWaker::new(waker.data(), waker.vtable())) }
 }
 
+#[allow(dead_code, reason = "Kani calls it as a stub")]
 fn counted_wake(waker: Waker) {
     WOKEN.fetch_add(1, Ordering::Relaxed);
     drop(waker);
 }
 
+#[allow(dead_code, reason = "Kani calls it as a stub")]
 fn counted_drop(_waker: &mut Waker) {
     DROPPED.fetch_add(1, Ordering::Relaxed);
 }

@@ -16,7 +16,9 @@ const STICKY: usize = 2 | 4;
 static NOTIFIED: AtomicUsize = AtomicUsize::new(0);
 
 // Counts a notification, which the notification's own proofs and models
-// follow.
+// follow. Kani calls it in place of `Notification::notify`, which rustc does
+// not see.
+#[allow(dead_code, reason = "Kani calls it as a stub")]
 fn count(_notification: &Notification) {
     NOTIFIED.fetch_add(1, Ordering::Relaxed);
 }

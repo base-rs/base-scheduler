@@ -185,20 +185,71 @@ impl<T> Shared<T> {
         })
     }
 
-    // Move an empty queue's positions on by `laps` laps, as if it had carried
-    // that many lengths of values, all taken, and return the receiver's head,
-    // so that the Kani proofs start the ring at any lap, as the last before
-    // its positions wrap.
+    // Arrange a new queue's ring as it is between sends and receives with the
+    // receiver's head at `head`, whose index must be below the length, and
+    // `queued` values ready from there, `value(0)` first: each of the length's
+    // positions from the head holds its value, or is free for its sender, and
+    // the tail is the first free one, or the head a lap on when the ring is
+    // full. So the Kani proofs take a step from every state that sends and
+    // receives reach, at every position.
     #[cfg(kani)]
-    pub(super) fn skip(&self, laps: usize) -> usize {
-        let ring = &self.ring.0;
-        let start = laps.wrapping_mul(ring.one_lap);
-        for (index, slot) in ring.slots.iter().enumerate() {
-            slot.stamp
-                .store(start.wrapping_add(index), Ordering::Relaxed);
+    pub(super) fn arrange(&self, head: usize, queued: usize, mut value: impl FnMut(usize) -> T) {
+        let mut position = head;
+        for order in 0..self.length() {
+            if order == queued {
+                self.tail.0.store(position, Ordering::Relaxed);
+            }
+            let (slot, next) = self.at(position);
+            if order < queued {
+                // SAFETY: The queue is new, so nothing else reaches the slot.
+                slot.value
+                    .with_mut(|cell| unsafe { (*cell).write(value(order)) });
+                slot.stamp
+                    .store(position.wrapping_add(1), Ordering::Relaxed);
+            } else {
+                slot.stamp.store(position, Ordering::Relaxed);
+            }
+            position = next;
         }
-        self.tail.0.store(start, Ordering::Relaxed);
-        start
+        if queued == self.length() {
+            self.tail.0.store(position, Ordering::Relaxed);
+        }
+    }
+
+    // Whether the ring is as `arrange` leaves it, from `head`, whose index
+    // must be below the length, with `queued` values ready, each one for
+    // which `is_value(order, value)` holds.
+    #[cfg(kani)]
+    pub(super) fn is_arranged(
+        &self,
+        head: usize,
+        queued: usize,
+        mut is_value: impl FnMut(usize, &T) -> bool,
+    ) -> bool {
+        let mut position = head;
+        let mut tail = None;
+        for order in 0..self.length() {
+            if order == queued {
+                tail = Some(position);
+            }
+            let (slot, next) = self.at(position);
+            let stamp = slot.stamp.load(Ordering::Relaxed);
+            let arranged = if order < queued {
+                // SAFETY: The stamp says the slot holds the position's value,
+                // and the proof alone reaches the ring.
+                stamp == position.wrapping_add(1)
+                    && slot
+                        .value
+                        .with(|cell| is_value(order, unsafe { (*cell).assume_init_ref() }))
+            } else {
+                stamp == position
+            };
+            if !arranged {
+                return false;
+            }
+            position = next;
+        }
+        self.tail.0.load(Ordering::Relaxed) == tail.unwrap_or(position)
     }
 
     #[inline(always)]
@@ -217,7 +268,11 @@ impl<T> Shared<T> {
         let ring = &self.ring.0;
         let index = position & (ring.one_lap - 1);
         // SAFETY: A position's index is below the length: positions start at
-        // index zero, and `advance` keeps the next one's below it too.
+        // index zero, and `advance` keeps the next one's below it too. The
+        // tail moves only by a sender's compare-and-swap from the position it
+        // passed here to the one `advance` returned, so each position a sender
+        // reads from the tail is one that `advance` returned, whichever sender
+        // moved it, and the receiver's head moves only as `advance` says.
         let slot = unsafe { ring.slots.get_unchecked(index) };
         (slot, advance(position, ring.one_lap, ring.slots.len()))
     }
