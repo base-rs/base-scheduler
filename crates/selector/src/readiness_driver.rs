@@ -1,5 +1,5 @@
 // Released under the MIT License.
-// Copyright, 2026, by Samuel Williams.
+// Copyright, 2026-2027, by Samuel Williams.
 
 use crate::{Interest, SelectorDriver, SelectorWorker};
 use base_scheduler::Cancellation;
@@ -651,5 +651,10 @@ impl Drop for ReadinessDriver {
     }
 }
 
+// Kani's proofs, named so that the modules importing `super::*` do not take
+// them for the `kani` crate. They take Linux's `publish_readable` and its
+// rule for a short read.
+#[cfg(all(kani, any(target_os = "linux", target_os = "android")))]
+mod proofs;
 #[cfg(test)]
 mod tests;

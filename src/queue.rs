@@ -1,5 +1,5 @@
 // Released under the MIT License.
-// Copyright, 2026, by Samuel Williams.
+// Copyright, 2026-2027, by Samuel Williams.
 
 // A bounded queue from many senders to one receiver, for passing values
 // between tasks on any threads: see `design/queue.md`.
@@ -10,6 +10,8 @@ mod sender;
 mod shared;
 mod waiters;
 
+#[cfg(kani)]
+mod kani;
 #[cfg(all(test, loom))]
 mod loom;
 #[cfg(test)]

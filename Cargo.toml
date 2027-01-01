@@ -41,7 +41,7 @@ notes-exclude = ["benchmarks", "design", "performance", "results.md"]
 base-buffer = "0.5.0"
 
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(coverage)', 'cfg(loom)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(coverage)', 'cfg(kani)', 'cfg(loom)'] }
 
 [dev-dependencies]
 allocation-counter = "0.8.1"

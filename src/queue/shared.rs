@@ -1,5 +1,5 @@
 // Released under the MIT License.
-// Copyright, 2026, by Samuel Williams.
+// Copyright, 2026-2027, by Samuel Williams.
 
 // The ring that a queue's senders and its receiver share: Dmitry Vyukov's
 // bounded queue, as crossbeam's `ArrayQueue` implements it, with its consuming
@@ -133,6 +133,32 @@ pub(super) fn behind(stamp: usize, tail: usize) -> bool {
     (stamp.wrapping_sub(tail) as isize) < 0
 }
 
+// The position after `position` in a ring of `length` slots whose laps are
+// `one_lap` positions apart: the next index in the lap, or the next lap's
+// first. A position whose index is below the length is followed by one whose
+// index is too, also where the positions wrap, which `src/queue/kani.rs`
+// proves: so from the first position, each position's index has a slot.
+#[inline(always)]
+#[cfg_attr(kani, kani::requires(
+    one_lap.is_power_of_two() && length < one_lap && position & (one_lap - 1) < length
+))]
+#[cfg_attr(kani, kani::ensures(|&next: &usize| {
+    let index = position & (one_lap - 1);
+    next & (one_lap - 1) < length
+        && if index + 1 < length {
+            next == position.wrapping_add(1)
+        } else {
+            next & (one_lap - 1) == 0 && next.wrapping_sub(position) == one_lap - index
+        }
+}))]
+pub(super) fn advance(position: usize, one_lap: usize, length: usize) -> usize {
+    if (position & (one_lap - 1)) + 1 < length {
+        position.wrapping_add(1)
+    } else {
+        (position & !(one_lap - 1)).wrapping_add(one_lap)
+    }
+}
+
 impl<T> Shared<T> {
     pub(super) fn new(length_limit: usize) -> Arc<Self> {
         assert!(length_limit != 0, "a queue holds at least one value");
@@ -159,6 +185,22 @@ impl<T> Shared<T> {
         })
     }
 
+    // Move an empty queue's positions on by `laps` laps, as if it had carried
+    // that many lengths of values, all taken, and return the receiver's head,
+    // so that the Kani proofs start the ring at any lap, as the last before
+    // its positions wrap.
+    #[cfg(kani)]
+    pub(super) fn skip(&self, laps: usize) -> usize {
+        let ring = &self.ring.0;
+        let start = laps.wrapping_mul(ring.one_lap);
+        for (index, slot) in ring.slots.iter().enumerate() {
+            slot.stamp
+                .store(start.wrapping_add(index), Ordering::Relaxed);
+        }
+        self.tail.0.store(start, Ordering::Relaxed);
+        start
+    }
+
     #[inline(always)]
     pub(super) fn control(&self) -> &Control {
         &self.control.0
@@ -175,14 +217,9 @@ impl<T> Shared<T> {
         let ring = &self.ring.0;
         let index = position & (ring.one_lap - 1);
         // SAFETY: A position's index is below the length: positions start at
-        // zero, and `next` moves to the next lap after the last index.
+        // index zero, and `advance` keeps the next one's below it too.
         let slot = unsafe { ring.slots.get_unchecked(index) };
-        let next = if index + 1 < ring.slots.len() {
-            position.wrapping_add(1)
-        } else {
-            (position & !(ring.one_lap - 1)).wrapping_add(ring.one_lap)
-        };
-        (slot, next)
+        (slot, advance(position, ring.one_lap, ring.slots.len()))
     }
 
     // Claim a slot and publish `value` in it, without waking the receiver, or

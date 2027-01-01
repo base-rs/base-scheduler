@@ -1,5 +1,5 @@
 // Released under the MIT License.
-// Copyright, 2026, by Samuel Williams.
+// Copyright, 2026-2027, by Samuel Williams.
 
 // The primitives the implementation uses; its loom model provides loom's.
 mod sync {
@@ -26,5 +26,7 @@ pub(super) use implementation::Notification;
 
 #[cfg(test)]
 mod model;
+#[cfg(kani)]
+mod proofs;
 #[cfg(test)]
 mod tests;

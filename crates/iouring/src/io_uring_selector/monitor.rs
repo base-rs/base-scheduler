@@ -1,5 +1,5 @@
 // Released under the MIT License.
-// Copyright, 2026, by Samuel Williams.
+// Copyright, 2026-2027, by Samuel Williams.
 
 use super::ring_binding::RingBinding;
 use super::*;
@@ -8,6 +8,19 @@ use std::sync::{Mutex, atomic::AtomicU8};
 use std::task::Waker;
 
 pub(super) const MONITOR_TAG: u64 = 1;
+
+// The `user_data` of a monitor's polls: its state's address, whose alignment
+// leaves the lowest bit for `MONITOR_TAG`.
+#[inline(always)]
+pub(super) fn token_of(state: *const State) -> u64 {
+    state as u64 | MONITOR_TAG
+}
+
+// The state whose polls carry `token`.
+#[inline(always)]
+pub(super) fn state_of(token: u64) -> *const State {
+    (token & !MONITOR_TAG) as *const State
+}
 const NO_SLOT: usize = usize::MAX;
 // Low bits retain conditions that make a short stream read unsafe to treat as
 // drained. The upper bits identify a notification, including across wraparound.
@@ -204,7 +217,7 @@ impl IoUringSelector {
                     controller,
                     PollRegistration {
                         generation,
-                        token: state as *const State as u64 | MONITOR_TAG,
+                        token: token_of(state),
                     },
                 ));
                 status.retiring = false;
@@ -533,7 +546,7 @@ impl Submission {
         }
     }
     fn token(&self) -> u64 {
-        self.storage.as_ptr() as u64 | MONITOR_TAG
+        token_of(self.storage.as_ptr())
     }
     pub(super) fn finish(mut self, result: io::Result<()>) {
         self.retirement.error = result.err();
@@ -637,7 +650,7 @@ impl Monitors {
     }
     // SAFETY: Only original or cancellation CQEs for our live submissions call this function. The slot owns the published address until both kinds of CQE have retired. The kernel treats user_data as opaque and does not access the pointed-to memory.
     fn slot(&self, token: u64) -> usize {
-        let pointer = (token & !MONITOR_TAG) as *const State;
+        let pointer = state_of(token);
         let slot = unsafe { &*pointer }
             .registration()
             .slot
