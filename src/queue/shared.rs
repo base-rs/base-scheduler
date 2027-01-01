@@ -1,5 +1,5 @@
 // Released under the MIT License.
-// Copyright, 2026, by Samuel Williams.
+// Copyright, 2026-2027, by Samuel Williams.
 
 // The ring that a queue's senders and its receiver share: Dmitry Vyukov's
 // bounded queue, as crossbeam's `ArrayQueue` implements it, with its consuming
@@ -133,6 +133,32 @@ pub(super) fn behind(stamp: usize, tail: usize) -> bool {
     (stamp.wrapping_sub(tail) as isize) < 0
 }
 
+// The position after `position` in a ring of `length` slots whose laps are
+// `one_lap` positions apart: the next index in the lap, or the next lap's
+// first. A position whose index is below the length is followed by one whose
+// index is too, also where the positions wrap, which `src/queue/kani.rs`
+// proves: so from the first position, each position's index has a slot.
+#[inline(always)]
+#[cfg_attr(kani, kani::requires(
+    one_lap.is_power_of_two() && length < one_lap && position & (one_lap - 1) < length
+))]
+#[cfg_attr(kani, kani::ensures(|&next: &usize| {
+    let index = position & (one_lap - 1);
+    next & (one_lap - 1) < length
+        && if index + 1 < length {
+            next == position.wrapping_add(1)
+        } else {
+            next & (one_lap - 1) == 0 && next.wrapping_sub(position) == one_lap - index
+        }
+}))]
+pub(super) fn advance(position: usize, one_lap: usize, length: usize) -> usize {
+    if (position & (one_lap - 1)) + 1 < length {
+        position.wrapping_add(1)
+    } else {
+        (position & !(one_lap - 1)).wrapping_add(one_lap)
+    }
+}
+
 impl<T> Shared<T> {
     pub(super) fn new(length_limit: usize) -> Arc<Self> {
         assert!(length_limit != 0, "a queue holds at least one value");
@@ -159,6 +185,73 @@ impl<T> Shared<T> {
         })
     }
 
+    // Arrange a new queue's ring as it is between sends and receives with the
+    // receiver's head at `head`, whose index must be below the length, and
+    // `queued` values ready from there, `value(0)` first: each of the length's
+    // positions from the head holds its value, or is free for its sender, and
+    // the tail is the first free one, or the head a lap on when the ring is
+    // full. So the Kani proofs take a step from every state that sends and
+    // receives reach, at every position.
+    #[cfg(kani)]
+    pub(super) fn arrange(&self, head: usize, queued: usize, mut value: impl FnMut(usize) -> T) {
+        let mut position = head;
+        for order in 0..self.length() {
+            if order == queued {
+                self.tail.0.store(position, Ordering::Relaxed);
+            }
+            let (slot, next) = self.at(position);
+            if order < queued {
+                // SAFETY: The queue is new, so nothing else reaches the slot.
+                slot.value
+                    .with_mut(|cell| unsafe { (*cell).write(value(order)) });
+                slot.stamp
+                    .store(position.wrapping_add(1), Ordering::Relaxed);
+            } else {
+                slot.stamp.store(position, Ordering::Relaxed);
+            }
+            position = next;
+        }
+        if queued == self.length() {
+            self.tail.0.store(position, Ordering::Relaxed);
+        }
+    }
+
+    // Whether the ring is as `arrange` leaves it, from `head`, whose index
+    // must be below the length, with `queued` values ready, each one for
+    // which `is_value(order, value)` holds.
+    #[cfg(kani)]
+    pub(super) fn is_arranged(
+        &self,
+        head: usize,
+        queued: usize,
+        mut is_value: impl FnMut(usize, &T) -> bool,
+    ) -> bool {
+        let mut position = head;
+        let mut tail = None;
+        for order in 0..self.length() {
+            if order == queued {
+                tail = Some(position);
+            }
+            let (slot, next) = self.at(position);
+            let stamp = slot.stamp.load(Ordering::Relaxed);
+            let arranged = if order < queued {
+                // SAFETY: The stamp says the slot holds the position's value,
+                // and the proof alone reaches the ring.
+                stamp == position.wrapping_add(1)
+                    && slot
+                        .value
+                        .with(|cell| is_value(order, unsafe { (*cell).assume_init_ref() }))
+            } else {
+                stamp == position
+            };
+            if !arranged {
+                return false;
+            }
+            position = next;
+        }
+        self.tail.0.load(Ordering::Relaxed) == tail.unwrap_or(position)
+    }
+
     #[inline(always)]
     pub(super) fn control(&self) -> &Control {
         &self.control.0
@@ -175,14 +268,13 @@ impl<T> Shared<T> {
         let ring = &self.ring.0;
         let index = position & (ring.one_lap - 1);
         // SAFETY: A position's index is below the length: positions start at
-        // zero, and `next` moves to the next lap after the last index.
+        // index zero, and `advance` keeps the next one's below it too. The
+        // tail moves only by a sender's compare-and-swap from the position it
+        // passed here to the one `advance` returned, so each position a sender
+        // reads from the tail is one that `advance` returned, whichever sender
+        // moved it, and the receiver's head moves only as `advance` says.
         let slot = unsafe { ring.slots.get_unchecked(index) };
-        let next = if index + 1 < ring.slots.len() {
-            position.wrapping_add(1)
-        } else {
-            (position & !(ring.one_lap - 1)).wrapping_add(ring.one_lap)
-        };
-        (slot, next)
+        (slot, advance(position, ring.one_lap, ring.slots.len()))
     }
 
     // Claim a slot and publish `value` in it, without waking the receiver, or

@@ -1,5 +1,5 @@
 // Released under the MIT License.
-// Copyright, 2026, by Samuel Williams.
+// Copyright, 2026-2027, by Samuel Williams.
 
 use crate::{IoUringDriver, IoUringOptions};
 use crate::{MonitorStorage, SocketMonitor, retained_socket::SocketSource};
@@ -24,8 +24,55 @@ use std::{
     task::Poll,
     time::Duration,
 };
+// A completion's `user_data` names what completed. A request's identifier is
+// even and below `CANCEL_TAG`, and a monitor's token is its state's address,
+// aligned and below `CANCEL_TAG`, with `MONITOR_TAG`; a cancellation's is its
+// target's with `CANCEL_TAG`, and the notification's is all ones. So each
+// decodes to what it names: `io_uring_selector/proofs.rs` proves it.
 const CANCEL_TAG: u64 = 1 << 63;
 const NOTIFICATION_TAG: u64 = u64::MAX;
+
+// Compared in the proofs.
+#[cfg_attr(kani, derive(Debug, Eq, PartialEq))]
+enum Completed {
+    Notification,
+    // A request's cancellation.
+    Cancellation,
+    // A monitor's cancellation, with the monitor's token.
+    MonitorCancellation(u64),
+    Monitor(u64),
+    Request(u64),
+}
+
+#[inline(always)]
+fn decode(user_data: u64) -> Completed {
+    if user_data == NOTIFICATION_TAG {
+        Completed::Notification
+    } else if user_data & CANCEL_TAG != 0 {
+        if user_data & monitor::MONITOR_TAG != 0 {
+            Completed::MonitorCancellation(user_data & !CANCEL_TAG)
+        } else {
+            Completed::Cancellation
+        }
+    } else if user_data & monitor::MONITOR_TAG != 0 {
+        Completed::Monitor(user_data)
+    } else {
+        Completed::Request(user_data)
+    }
+}
+
+// The identifier after `identifier`, or none once identifiers would reach
+// `CANCEL_TAG`.
+fn following(identifier: u64) -> Option<u64> {
+    (identifier < CANCEL_TAG - 2).then_some(identifier + 2)
+}
+
+// The `user_data` of the cancellation of the request or monitor whose
+// `user_data` is `identifier`.
+#[inline(always)]
+fn cancellation_of(identifier: u64) -> u64 {
+    identifier | CANCEL_TAG
+}
 
 // Keep syscall failures deterministic in unit tests while production calls the OS directly.
 fn syscall<T>(name: &'static str, operation: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
@@ -327,9 +374,7 @@ impl Controller {
     #[allow(deprecated)]
     fn next_identifier(&self) -> io::Result<u64> {
         self.next_identifier
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |identifier| {
-                (identifier < CANCEL_TAG - 2).then_some(identifier + 2)
-            })
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, following)
             .map_err(|_| io::Error::other("io_uring operation identifiers exhausted"))
     }
 
@@ -857,32 +902,29 @@ impl Reactor {
         let (submitter, _, mut completions) = self.ring.split();
         for completion in &mut completions {
             completed = true;
-            let identifier = completion.user_data();
-            if identifier == NOTIFICATION_TAG {
-                self.notification_armed = false;
-                notification_result = Some(completion.result());
-                continue;
-            }
-            if identifier & CANCEL_TAG != 0 {
-                if identifier & monitor::MONITOR_TAG != 0 {
-                    self.monitors.complete(
-                        identifier & !CANCEL_TAG,
-                        completion.result(),
-                        false,
-                        true,
-                    );
+            let identifier = match decode(completion.user_data()) {
+                Completed::Notification => {
+                    self.notification_armed = false;
+                    notification_result = Some(completion.result());
+                    continue;
                 }
-                continue;
-            }
-            if identifier & monitor::MONITOR_TAG != 0 {
-                self.monitors.complete(
-                    identifier,
-                    completion.result(),
-                    io_uring::cqueue::more(completion.flags()),
-                    false,
-                );
-                continue;
-            }
+                Completed::Cancellation => continue,
+                Completed::MonitorCancellation(token) => {
+                    self.monitors
+                        .complete(token, completion.result(), false, true);
+                    continue;
+                }
+                Completed::Monitor(token) => {
+                    self.monitors.complete(
+                        token,
+                        completion.result(),
+                        io_uring::cqueue::more(completion.flags()),
+                        false,
+                    );
+                    continue;
+                }
+                Completed::Request(identifier) => identifier,
+            };
             let result = completion.result();
             let flags = completion.flags();
             if io_uring::cqueue::more(flags) {
@@ -1077,7 +1119,7 @@ impl Reactor {
             while let Some(&identifier) = self.cancellations.front() {
                 let entry = opcode::AsyncCancel::new(identifier)
                     .build()
-                    .user_data(identifier | CANCEL_TAG);
+                    .user_data(cancellation_of(identifier));
                 // SAFETY: cancellation entries contain an opaque request token. Monitor owners remain retained through both original and cancellation CQEs.
                 if unsafe { submissions.push(&entry) }.is_err() {
                     break;
@@ -1251,6 +1293,10 @@ mod buffer_pooling;
 pub(crate) mod message;
 pub(crate) mod monitor;
 pub(crate) mod multishot;
+// Kani's proofs, named so that the modules importing `super::*` do not take
+// them for the `kani` crate.
+#[cfg(kani)]
+mod proofs;
 mod readiness;
 mod registered_file;
 mod ring_binding;
